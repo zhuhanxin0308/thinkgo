@@ -41,6 +41,37 @@ var (
 	migrationChecksumPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
+// RecoveryError 表示指定迁移的目标恢复操作已返回成功，后续全局校验或锁收尾仍有错误。
+// 可通过 errors.Is 或 errors.As 继续检查剩余 dirty 记录、锁错误及数据库原因。
+type RecoveryError struct {
+	Name       string
+	Resolution RecoveryResolution
+	confirmed  bool
+	cause      error
+}
+
+// CommitConfirmed 仅在框架能确认目标恢复已持久提交时返回 true。
+// 返回 false 时应核验真实历史，外部存储可能已提交，也可能已回滚。
+func (e *RecoveryError) CommitConfirmed() bool { return e != nil && e.confirmed }
+
+func (e *RecoveryError) Error() string {
+	if e == nil {
+		return "迁移恢复后续检查或收尾失败"
+	}
+	state := "提交未确认"
+	if e.confirmed {
+		state = "已提交"
+	}
+	return fmt.Sprintf("迁移 %s 恢复为 %s 的目标操作已完成（%s），后续检查或收尾失败: %v", e.Name, e.Resolution, state, e.cause)
+}
+
+func (e *RecoveryError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
 // Executor 是迁移所需的可取消原生数据库执行契约，由 DB 和事务实现。
 type Executor interface {
 	QueryContext(context.Context, string, ...interface{}) ([]map[string]interface{}, error)

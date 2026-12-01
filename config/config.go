@@ -59,6 +59,8 @@ var (
 	ErrConfigInvalidPath = errors.New("invalid config path")
 	// ErrConfigUnsupportedValue 表示程序式配置值无法安全隔离。
 	ErrConfigUnsupportedValue = errors.New("unsupported config snapshot value")
+	// ErrConfigSnapshotNodeLimit 表示 Set 构建快照时耗尽节点预算，返回错误也匹配 ErrConfigUnsupportedValue。
+	ErrConfigSnapshotNodeLimit = snapshot.ErrNodeLimit
 	// ErrConfigInvalidNamespace 表示配置命名空间不是单一的安全路径段。
 	ErrConfigInvalidNamespace = errors.New("invalid config namespace")
 	// ErrConfigPermissionsTooOpen 表示 Unix 配置文件可被组或其他用户改写。
@@ -699,12 +701,13 @@ func normalizeConfigInputValue(value interface{}, depth int, path string) (inter
 }
 
 func (normalizer *configInputNormalizer) normalize(value interface{}, depth int, path string) (interface{}, error) {
-	normalizer.remaining--
-	if normalizer.remaining < 0 {
-		return nil, fmt.Errorf("%w at %s: 配置快照节点数超过上限", ErrConfigUnsupportedValue, path)
+	if err := snapshot.CheckBudget(&normalizer.remaining, 1); err != nil {
+		return nil, fmt.Errorf("%w at %s: %w", ErrConfigUnsupportedValue, path, err)
 	}
+	// 动态容器在本层记账，其他值（含 nil）交给反射复制入口记账。
 	switch typed := value.(type) {
 	case map[string]interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
@@ -741,6 +744,7 @@ func (normalizer *configInputNormalizer) normalize(value interface{}, depth int,
 		}
 		return result, nil
 	case []interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)

@@ -58,8 +58,18 @@ func (app *App) registerApplicationServiceProvider(candidate, previous *applicat
 		lifecycle.lock.Unlock()
 	}()
 
-	if err := safeProviderRegister(candidate, app); err != nil {
-		wrapped := fmt.Errorf("应用服务 %T 注册失败: %w", candidate.service, err)
+	registerErr := candidate.resolveBase()
+	if registerErr == nil {
+		if base := candidate.base; base != nil {
+			if err := base.claimApplication(app); err != nil {
+				return err
+			}
+			defer func() { base.settleRegistration(published) }()
+		}
+		registerErr = safeProviderRegister(candidate, app)
+	}
+	if registerErr != nil {
+		wrapped := fmt.Errorf("应用服务 %T 注册失败: %w", candidate.service, registerErr)
 		if previous == nil {
 			app.recordStartupError(wrapped)
 		}
@@ -106,6 +116,9 @@ func (app *App) registerApplicationServiceProvider(candidate, previous *applicat
 	}
 
 	if previous != nil {
+		if previous.base != nil {
+			defer previous.base.settleRegistration(false)
+		}
 		if err := safeProviderShutdown(previous, app); err != nil {
 			return fmt.Errorf("应用服务 %T 已替换，释放旧实例失败: %w", previous.service, err)
 		}

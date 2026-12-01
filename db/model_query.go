@@ -183,6 +183,7 @@ func (mq *ModelQuery) SelectMaps() ([]map[string]interface{}, error) {
 		return nil, err
 	}
 	if len(mq.relations) > 0 {
+		rows = separateRelationParents(rows)
 		if err := mq.loadRelations(rows); err != nil {
 			return nil, err
 		}
@@ -767,6 +768,7 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		definitions[name] = definition
 	}
 	mq.model.mu.RUnlock()
+	source := relationSourceRows(rows, mq.relations, definitions)
 	loaded := make(map[string]bool, len(mq.relations))
 	for _, relationName := range mq.relations {
 		if loaded[relationName] {
@@ -777,7 +779,7 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		if !ok {
 			return fmt.Errorf("%w: 关联 %q 未定义", ErrInvalidRelation, relationName)
 		}
-		if err := mq.loadRelation(rows, relation); err != nil {
+		if err := mq.loadRelation(rows, source, relation); err != nil {
 			return err
 		}
 	}
@@ -797,11 +799,11 @@ func detachMountedRelationRow(row map[string]interface{}, mounted map[uintptr]bo
 }
 
 // loadRelation 预加载单个关系。
-func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation RelationDefinition) error {
+func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relation RelationDefinition) error {
 	mounted := make(map[uintptr]bool)
 	switch relation.Type {
 	case relationHasOne, relationHasMany:
-		keys, err := collectRelationKeys(rows, relation.LocalKey)
+		keys, err := collectRelationKeys(source, relation.LocalKey)
 		if err != nil {
 			return err
 		}
@@ -818,7 +820,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			value, exists := row[relation.LocalKey]
+			value, exists := source[index][relation.LocalKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}
@@ -857,7 +859,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			row[relation.Name] = detachedList
 		}
 	case relationBelongsTo:
-		keys, err := collectRelationKeys(rows, relation.ForeignKey)
+		keys, err := collectRelationKeys(source, relation.ForeignKey)
 		if err != nil {
 			return err
 		}
@@ -874,7 +876,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			value, exists := row[relation.ForeignKey]
+			value, exists := source[index][relation.ForeignKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少外键 %q", ErrInvalidRelation, index, relation.ForeignKey)
 			}
@@ -893,7 +895,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			}
 		}
 	case relationBelongsToMany:
-		keys, err := collectRelationKeys(rows, relation.LocalKey)
+		keys, err := collectRelationKeys(source, relation.LocalKey)
 		if err != nil {
 			return err
 		}
@@ -957,7 +959,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			localValue, exists := row[relation.LocalKey]
+			localValue, exists := source[index][relation.LocalKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}

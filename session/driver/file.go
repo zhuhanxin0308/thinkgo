@@ -24,9 +24,9 @@ const (
 
 // File 采用受管哈希路径、原子替换和稳定的操作系统文件锁。
 type File struct {
-	path        string
-	operationMu sync.RWMutex
-	keyLocks    [fileSessionLockShardCount]sync.Mutex
+	path         string
+	keyLocksOnce sync.Once
+	keyLocks     [fileSessionLockShardCount]chan struct{}
 }
 
 // NewFile 创建并验证文件 Session 根目录。
@@ -61,11 +61,6 @@ func (f *File) Read(id string) (value string, found bool, result error) {
 	if err := f.validate(id); err != nil {
 		return "", false, err
 	}
-	f.operationMu.RLock()
-	defer f.operationMu.RUnlock()
-	lock := f.keyLock(id)
-	lock.Lock()
-	defer lock.Unlock()
 	result = f.withCrossProcessLock(id, func() error {
 		data, _, exists, err := f.readManagedFile(f.sessionFilePath(id), maxFileSessionEntryBytes)
 		value, found = string(data), exists
@@ -82,11 +77,6 @@ func (f *File) Write(id string, data string) error {
 	if len(data) > maxFileSessionEntryBytes {
 		return fmt.Errorf("%w: %d", ErrSessionEntryTooLarge, len(data))
 	}
-	f.operationMu.RLock()
-	defer f.operationMu.RUnlock()
-	lock := f.keyLock(id)
-	lock.Lock()
-	defer lock.Unlock()
 	return f.withCrossProcessLock(id, func() error {
 		if err := f.validateExistingTarget(f.sessionFilePath(id)); err != nil {
 			return err
@@ -100,11 +90,6 @@ func (f *File) Delete(id string) error {
 	if err := f.validate(id); err != nil {
 		return err
 	}
-	f.operationMu.RLock()
-	defer f.operationMu.RUnlock()
-	lock := f.keyLock(id)
-	lock.Lock()
-	defer lock.Unlock()
 	return f.withCrossProcessLock(id, func() error {
 		_, err := f.removeManagedFile(f.sessionFilePath(id), time.Time{})
 		return err
@@ -116,8 +101,6 @@ func (f *File) Clear() error {
 	if f == nil || f.path == "" {
 		return ErrInvalidSessionPath
 	}
-	f.operationMu.Lock()
-	defer f.operationMu.Unlock()
 	return f.withAllMutationGuards(func() error {
 		entries, err := os.ReadDir(f.path)
 		if err != nil {
@@ -170,11 +153,6 @@ func (f *File) Update(id string, update func(string, bool) (string, bool, error)
 	if update == nil {
 		return ErrInvalidSessionUpdate
 	}
-	f.operationMu.RLock()
-	defer f.operationMu.RUnlock()
-	lock := f.keyLock(id)
-	lock.Lock()
-	defer lock.Unlock()
 	return f.withCrossProcessLock(id, func() error {
 		path := f.sessionFilePath(id)
 		data, info, found, err := f.readManagedFile(path, maxFileSessionEntryBytes)
@@ -207,8 +185,6 @@ func (f *File) GC(maxLifetime time.Duration) (int, error) {
 	if maxLifetime <= 0 {
 		return 0, nil
 	}
-	f.operationMu.Lock()
-	defer f.operationMu.Unlock()
 	removed := 0
 	err := f.withAllMutationGuards(func() error {
 		entries, err := os.ReadDir(f.path)
@@ -262,26 +238,48 @@ func (f *File) sessionFilePath(id string) string {
 }
 
 func (f *File) mutationGuardPath(id string) string {
-	digest := sha256.Sum256([]byte(id))
-	return f.shardGuardPath(int(digest[0]) % fileSessionLockShardCount)
+	return f.shardGuardPath(fileSessionLockShard(id))
 }
 
 func (f *File) shardGuardPath(shard int) string {
 	return filepath.Join(f.path, fmt.Sprintf(".session-mutation-%02x.guard", shard))
 }
 
-func (f *File) keyLock(id string) *sync.Mutex {
+func fileSessionLockShard(id string) int {
 	digest := sha256.Sum256([]byte(id))
-	return &f.keyLocks[int(digest[0])%len(f.keyLocks)]
+	return int(digest[0]) % fileSessionLockShardCount
 }
 
 func (f *File) withCrossProcessLock(id string, operation func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fileSessionLockWait)
 	defer cancel()
-	return sessionGuardError(winfile.WithGuard(ctx, f.mutationGuardPath(id), operation))
+	return sessionGuardError(f.withMutationGuard(ctx, fileSessionLockShard(id), operation))
 }
 
-// 全量操作固定按分片升序获取锁，所有等待共享一个截止时间，避免死锁和超时倍增。
+// 每个本地分片只允许一个内核锁等待者，排队和内核等待共用同一获取期限。
+// 获得所有权后不再用该期限中断业务回调，退出时始终归还本地令牌。
+func (f *File) withMutationGuard(ctx context.Context, shard int, operation func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.keyLocksOnce.Do(func() {
+		for index := range f.keyLocks {
+			f.keyLocks[index] = make(chan struct{}, 1)
+		}
+	})
+	lock := f.keyLocks[shard]
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	// WithGuard 会在打开文件前及取得内核锁后再次检查期限，避免取消竞争漏入回调。
+	return winfile.WithGuard(ctx, f.shardGuardPath(shard), operation)
+}
+
+// 全量操作固定按分片升序获取本地和内核锁，全部获准后才执行读写。
+// 不再另设全局门禁，所有等待共享一个截止时间，避免死锁和超时倍增。
 func (f *File) withAllMutationGuards(operation func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fileSessionLockWait)
 	defer cancel()
@@ -290,7 +288,7 @@ func (f *File) withAllMutationGuards(operation func() error) error {
 		if shard == fileSessionLockShardCount {
 			return operation()
 		}
-		return winfile.WithGuard(ctx, f.shardGuardPath(shard), func() error { return acquire(shard + 1) })
+		return f.withMutationGuard(ctx, shard, func() error { return acquire(shard + 1) })
 	}
 	return sessionGuardError(acquire(0))
 }

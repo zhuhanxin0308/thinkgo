@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/operationctx"
 )
 
@@ -276,7 +277,11 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 				if _, duplicated := row[key]; duplicated {
 					return nil, fmt.Errorf("%w: Neo4j 第 %d 行包含重复字段 %q", ErrInvalidDatabaseRow, index, key)
 				}
-				row[key] = normalizeNeo4jValueInLocation(record.Values[column], location)
+				value, err := normalizeNeo4jValueInLocation(record.Values[column], location)
+				if err != nil {
+					return nil, err
+				}
+				row[key] = value
 			}
 			rows = append(rows, row)
 			continue
@@ -288,63 +293,68 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 		if !ok {
 			return nil, fmt.Errorf("%w: Neo4j 返回值不是节点", ErrInvalidDatabaseRow)
 		}
-		rows = append(rows, normalizeNeo4jMapInLocation(node.Props, c.Location()))
+		row, err := normalizeNeo4jMapInLocation(node.Props, c.Location())
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
 	}
 	return rows, nil
 }
 
 // normalizeNeo4jMapInLocation 递归规范化节点属性中的时间值。
-func normalizeNeo4jMapInLocation(source map[string]interface{}, location *time.Location) map[string]interface{} {
+func normalizeNeo4jMapInLocation(source map[string]interface{}, location *time.Location) (map[string]interface{}, error) {
 	if source == nil {
-		return nil
+		return nil, nil
 	}
 	result := make(map[string]interface{}, len(source))
 	for key, value := range source {
-		result[key] = normalizeNeo4jValueInLocation(value, location)
+		converted, err := normalizeNeo4jValueInLocation(value, location)
+		if err != nil {
+			return nil, err
+		}
+		result[key] = converted
 	}
-	return result
+	return result, nil
 }
 
 // normalizeNeo4jValueInLocation 将 Neo4j 的有时区和无时区时间统一暴露为应用时区下的 time.Time。
-func normalizeNeo4jValueInLocation(value interface{}, location *time.Location) interface{} {
+func normalizeNeo4jValueInLocation(value interface{}, location *time.Location) (interface{}, error) {
 	if location == nil {
 		location = time.UTC
 	}
 	switch typed := value.(type) {
 	case time.Time:
-		return typed.In(location)
+		return typed.In(location), nil
 	case *time.Time:
 		if typed == nil {
-			return (*time.Time)(nil)
+			return (*time.Time)(nil), nil
 		}
 		converted := typed.In(location)
-		return &converted
+		return &converted, nil
 	case neo4j.Date:
-		return neo4jWallClockTime(time.Time(typed), location)
+		return contract.WallClockTime(time.Time(typed), location)
 	case neo4j.LocalDateTime:
-		return neo4jWallClockTime(time.Time(typed), location)
+		return contract.WallClockTime(time.Time(typed), location)
 	case neo4j.Time:
-		return time.Time(typed).In(location)
+		return time.Time(typed).In(location), nil
 	case neo4j.LocalTime:
-		return neo4jWallClockTime(time.Time(typed), location)
+		return contract.WallClockTime(time.Time(typed), location)
 	case map[string]interface{}:
 		return normalizeNeo4jMapInLocation(typed, location)
 	case []interface{}:
 		result := make([]interface{}, len(typed))
 		for index, item := range typed {
-			result[index] = normalizeNeo4jValueInLocation(item, location)
+			converted, err := normalizeNeo4jValueInLocation(item, location)
+			if err != nil {
+				return nil, err
+			}
+			result[index] = converted
 		}
-		return result
+		return result, nil
 	default:
-		return value
+		return value, nil
 	}
-}
-
-func neo4jWallClockTime(value time.Time, location *time.Location) time.Time {
-	return time.Date(
-		value.Year(), value.Month(), value.Day(),
-		value.Hour(), value.Minute(), value.Second(), value.Nanosecond(), location,
-	)
 }
 
 func parseCypherProjection(raw string) (field, alias string, err error) {

@@ -255,13 +255,13 @@ func TestCloneScannedTimeUsesConfiguredLocation(t *testing.T) {
 		t.Fatalf("加载测试时区失败: %v", err)
 	}
 
-	value := cloneScannedValue(
+	value, err := cloneScannedValueWithDatabaseType(
 		time.Date(2026, time.July, 24, 16, 30, 0, 0, time.UTC),
-		location,
+		location, false, "",
 	)
 	converted, ok := value.(time.Time)
-	if !ok {
-		t.Fatalf("查询时间值类型错误: %T", value)
+	if err != nil || !ok {
+		t.Fatalf("查询时间值类型错误: %T, %v", value, err)
 	}
 	if converted.Location().String() != "Asia/Shanghai" || converted.Format("2006-01-02 15:04:05") != "2026-07-25 00:30:00" {
 		t.Fatalf("查询时间值未使用应用时区: %#v", converted)
@@ -275,18 +275,18 @@ func TestPostgresNaiveTemporalScanKeepsWallClock(t *testing.T) {
 
 	for _, databaseType := range []string{"DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE"} {
 		t.Run(databaseType, func(t *testing.T) {
-			converted := cloneScannedValueWithDatabaseType(naive, location, true, databaseType)
+			converted, err := cloneScannedValueWithDatabaseType(naive, location, true, databaseType)
 			actual, ok := converted.(time.Time)
-			if !ok || actual.Location() != location || actual.Format(DefaultTimeFormat) != "2026-07-25 00:30:00" {
-				t.Fatalf("PostgreSQL 无时区值被错误转换: type=%s value=%#v", databaseType, converted)
+			if err != nil || !ok || actual.Location() != location || actual.Format(DefaultTimeFormat) != "2026-07-25 00:30:00" {
+				t.Fatalf("PostgreSQL 无时区值被错误转换: type=%s value=%#v err=%v", databaseType, converted, err)
 			}
 		})
 	}
 
-	absolute := cloneScannedValueWithDatabaseType(naive, location, true, "TIMESTAMPTZ")
+	absolute, err := cloneScannedValueWithDatabaseType(naive, location, true, "TIMESTAMPTZ")
 	actual, ok := absolute.(time.Time)
-	if !ok || !actual.Equal(naive) || actual.Location() != location {
-		t.Fatalf("PostgreSQL 有时区值不应按墙上时间处理: %#v", absolute)
+	if err != nil || !ok || !actual.Equal(naive) || actual.Location() != location {
+		t.Fatalf("PostgreSQL 有时区值不应按墙上时间处理: %#v, %v", absolute, err)
 	}
 }
 

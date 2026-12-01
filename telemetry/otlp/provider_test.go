@@ -6,11 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/config"
+	"github.com/zhuhanxin0308/thinkgo/v3/env"
 	"github.com/zhuhanxin0308/thinkgo/v3/telemetry"
 	"go.opentelemetry.io/otel/baggage"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -26,6 +29,35 @@ func telemetryProviderTestApp(t *testing.T) (*framework.App, *config.Config) {
 		t.Fatalf("解析遥测测试配置失败: %v", err)
 	}
 	return app, configuration
+}
+
+// 从文件读取的采样率允许环境指定小数，随后由实际 Provider 解释和装配。
+func TestProviderAcceptsFractionalSamplingEnvironment(t *testing.T) {
+	app, cfg := telemetryProviderTestApp(t)
+	file := filepath.Join(t.TempDir(), "telemetry.json")
+	if err := os.WriteFile(file, []byte(`{"enable":true,"endpoint":"http://127.0.0.1:4318/v1/traces","sample_ratio":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Load(file, "telemetry"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TELEMETRY_SAMPLE_RATIO", "0.1")
+	if err := cfg.ApplyEnvironment(env.NewEnv()); err != nil {
+		t.Fatal(err)
+	}
+	provider := NewProvider()
+	if err := provider.Initialize(app); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := provider.Shutdown(app); err != nil {
+			t.Error(err)
+		}
+	})
+	tracing, err := framework.ResolveServiceAs[*telemetry.Tracing](app, framework.ServiceTelemetry)
+	if err != nil || !tracing.Enabled() {
+		t.Fatalf("使用环境采样率启动追踪失败：%v", err)
+	}
 }
 
 // TestProviderExportsOTLPTraceAndShutsDown 验证关闭会刷新 Span，外部 Baggage 只进入上下文。

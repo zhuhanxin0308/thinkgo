@@ -66,7 +66,7 @@ var (
 	// ErrInvalidRelation 表示关联定义或关联数据不完整。
 	ErrInvalidRelation = errors.New("数据库关联非法")
 	// ErrInvalidDatabaseRow 表示结果列重复或扫描值不满足行映射约束。
-	ErrInvalidDatabaseRow = errors.New("数据库结果行非法")
+	ErrInvalidDatabaseRow = contract.ErrInvalidDatabaseRow
 	// ErrUnsupportedCursorKey 表示游标类型的顺序依赖数据库类型或 collation，必须显式提供 codec。
 	ErrUnsupportedCursorKey = errors.New("数据库游标键需要显式排序编解码器")
 	// ErrInsertIDUnavailable 表示当前写入没有可证明的真实主键。
