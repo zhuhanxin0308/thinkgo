@@ -88,26 +88,26 @@ func evaluateRule(data map[string]interface{}, field string, value interface{}, 
 		text, valid := scalarText(value)
 		return valid && !containsValue(rule.parameters, text)
 	case "between":
-		return compareRange(value, rule.parameters, true)
+		return compareRange(value, rule.bounds, true)
 	case "notBetween":
-		return compareRange(value, rule.parameters, false)
+		return compareRange(value, rule.bounds, false)
 	case "length":
 		return validateLength(value, rule.parameters)
 	case "max":
-		return compareBoundary(value, rule.param, true)
+		return compareBoundary(value, rule.bounds[0], true)
 	case "min":
-		return compareBoundary(value, rule.param, false)
+		return compareBoundary(value, rule.bounds[0], false)
 	case "eq":
 		text, valid := scalarText(value)
 		return valid && text == rule.param
 	case "gt":
-		return compareNumeric(value, rule.param, 1)
+		return compareNumeric(value, rule.bounds[0], 1)
 	case "lt":
-		return compareNumeric(value, rule.param, -1)
+		return compareNumeric(value, rule.bounds[0], -1)
 	case "egt":
-		return compareNumeric(value, rule.param, 0, 1)
+		return compareNumeric(value, rule.bounds[0], 0, 1)
 	case "elt":
-		return compareNumeric(value, rule.param, -1, 0)
+		return compareNumeric(value, rule.bounds[0], -1, 0)
 	case "regex":
 		text, valid := scalarText(value)
 		return valid && rule.pattern != nil && rule.pattern.MatchString(text)
@@ -386,14 +386,12 @@ func containsValue(values []string, target string) bool {
 	return false
 }
 
-func compareRange(value interface{}, parameters []string, inclusive bool) bool {
+func compareRange(value interface{}, bounds [2]*big.Rat, inclusive bool) bool {
 	current, valid := numericValue(value)
 	if !valid {
 		return false
 	}
-	minimum, _ := parseNumericString(parameters[0])
-	maximum, _ := parseNumericString(parameters[1])
-	inside := current.Cmp(minimum) >= 0 && current.Cmp(maximum) <= 0
+	inside := current.Cmp(bounds[0]) >= 0 && current.Cmp(bounds[1]) <= 0
 	if inclusive {
 		return inside
 	}
@@ -413,8 +411,7 @@ func validateLength(value interface{}, parameters []string) bool {
 	return length >= minimum && length <= maximum
 }
 
-func compareBoundary(value interface{}, parameter string, maximum bool) bool {
-	target, _ := parseNumericString(parameter)
+func compareBoundary(value interface{}, target *big.Rat, maximum bool) bool {
 	if current, numeric := numericValue(value); numeric {
 		if maximum {
 			return current.Cmp(target) <= 0
@@ -433,12 +430,11 @@ func compareBoundary(value interface{}, parameter string, maximum bool) bool {
 	return currentLength.Cmp(boundary) >= 0
 }
 
-func compareNumeric(value interface{}, parameter string, allowedComparisons ...int) bool {
+func compareNumeric(value interface{}, target *big.Rat, allowedComparisons ...int) bool {
 	current, valid := numericValue(value)
 	if !valid {
 		return false
 	}
-	target, _ := parseNumericString(parameter)
 	comparison := current.Cmp(target)
 	for _, allowed := range allowedComparisons {
 		if comparison == allowed {

@@ -162,9 +162,7 @@ func (r *Request) cleanupResources(
 	// 按登记顺序压入 defer，使所有关闭器在 Goexit 时仍按原来的逆序执行；
 	// cleanupDone 的发布位于整条清理链之后，不会越过尚未结束的资源。
 	for _, closer := range serviceClosers {
-		defer cleanup.Run(&cleanupErr, "请求作用域关闭", func() error {
-			return closeRequestService(ctx, closer)
-		})
+		defer cleanup.CloseContext(&cleanupErr, "请求作用域关闭", ctx, closer)
 	}
 	if multipartForm != nil {
 		cleanupErr = errors.Join(cleanupErr, runRequestCleanupTask(multipartForm.RemoveAll))
@@ -215,29 +213,6 @@ func runRequestCleanupTask(task func() error) (taskErr error) {
 		return nil
 	}
 	return task()
-}
-
-func closeRequestService(ctx stdcontext.Context, closer io.Closer) (err error) {
-	if closer == nil {
-		return nil
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("关闭请求作用域 panic: %v", recovered)
-		}
-	}()
-	if contextual, ok := closer.(interface {
-		CloseContext(stdcontext.Context) error
-	}); ok {
-		contextErr := contextual.CloseContext(ctx)
-		if ctx.Err() != nil && errors.Is(contextErr, ctx.Err()) {
-			// CloseContext 只结束当前等待；继续调用幂等 Close，确保后台清理真实完成后
-			// 请求的最终 Cleanup 才报告完成。
-			return closer.Close()
-		}
-		return contextErr
-	}
-	return closer.Close()
 }
 
 func (r *Request) requestCleanupError() error {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
@@ -287,7 +288,7 @@ func writeReport(writer http.ResponseWriter, report Report) {
 }
 
 func validateCheckName(name string) error {
-	if name == "" || name != strings.TrimSpace(name) || len(name) > maxCheckName {
+	if name == "" || name != strings.TrimSpace(name) || len(name) > maxCheckName || !utf8.ValidString(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidCheckName, name)
 	}
 	for _, character := range name {

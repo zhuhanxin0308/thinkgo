@@ -115,8 +115,7 @@ func (provider *Provider) Initialize(app *framework.App) (initializeErr error) {
 		),
 	)
 	if err != nil {
-		_ = exporter.Shutdown(ctx)
-		return fmt.Errorf("创建 OpenTelemetry Resource 失败: %w", err)
+		return provider.rollbackInitialization(fmt.Errorf("创建 OpenTelemetry Resource 失败: %w", err), exporter.Shutdown)
 	}
 	sdk := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(resources),
@@ -139,14 +138,10 @@ func (provider *Provider) Initialize(app *framework.App) (initializeErr error) {
 		InstrumentationVersion: version.Number,
 	})
 	if err != nil {
-		shutdownErr := sdk.Shutdown(ctx)
-		provider.clearSDK(sdk)
-		return errors.Join(err, shutdownErr)
+		return provider.rollbackInitialization(err, sdk.Shutdown)
 	}
 	if err := app.Instance(string(framework.ServiceTelemetry), tracing); err != nil {
-		shutdownErr := sdk.Shutdown(ctx)
-		provider.clearSDK(sdk)
-		return errors.Join(fmt.Errorf("绑定遥测服务失败: %w", err), shutdownErr)
+		return provider.rollbackInitialization(fmt.Errorf("绑定遥测服务失败: %w", err), sdk.Shutdown)
 	}
 	return nil
 }
@@ -183,12 +178,20 @@ func (provider *Provider) finishInitialization(initializeErr error) {
 	provider.mu.Unlock()
 }
 
-func (provider *Provider) clearSDK(sdk *sdktrace.TracerProvider) {
+// 回收预算从实际开始关闭时计算。SDK 只接受首次关闭，不能用已耗尽的创建预算尝试后重试。
+func shutdownWithTimeout(shutdown func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), providerShutdownTimeout)
+	defer cancel()
+	return shutdown(ctx)
+}
+
+func (provider *Provider) rollbackInitialization(cause error, shutdown func(context.Context) error) error {
+	shutdownErr := shutdownWithTimeout(shutdown)
 	provider.mu.Lock()
-	if provider.sdk == sdk {
-		provider.sdk = nil
-	}
+	provider.sdk = nil
+	provider.shutdownErr = shutdownErr
 	provider.mu.Unlock()
+	return errors.Join(cause, shutdownErr)
 }
 
 // Boot 不执行网络探测；Exporter 在批次导出时按 SDK 重试策略连接 Collector。
@@ -231,14 +234,12 @@ func (provider *Provider) Shutdown(*framework.App) error {
 			provider.state = providerClosing
 			provider.shutdownDone = make(chan struct{})
 			sdk := provider.sdk
+			shutdownErr := provider.shutdownErr
 			provider.sdk = nil
 			provider.mu.Unlock()
 
-			var shutdownErr error
 			if sdk != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), providerShutdownTimeout)
-				shutdownErr = sdk.Shutdown(ctx)
-				cancel()
+				shutdownErr = shutdownWithTimeout(sdk.Shutdown)
 			}
 			provider.mu.Lock()
 			provider.shutdownErr = shutdownErr

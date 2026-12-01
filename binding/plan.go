@@ -31,8 +31,15 @@ var (
 )
 
 type planKey struct {
-	typ  reflect.Type
-	root bool
+	typ         reflect.Type
+	root        bool
+	addressable bool
+}
+
+type nodeCompiler struct {
+	output    bool
+	nodes     map[planKey]*node
+	sensitive map[reflect.Type]bool
 }
 
 // elementCycle 区分需要组件引用的容器环和只能编码为 null 的解包环。
@@ -59,6 +66,8 @@ type node struct {
 	optional        bool
 	wrappedOptional bool
 	text            bool
+	schemaText      bool
+	addressable     bool
 	binary          bool
 	number          bool
 	rawJSON         bool
@@ -71,9 +80,11 @@ type field struct {
 	rootPath                         string
 	node                             *node
 	defaultValue                     any
+	defaultProbe                     *reflect.Value
 	hasDefault                       bool
 	omitEmpty                        bool
 	quoted                           bool
+	schemaQuoted                     bool
 	optionalParents                  []string
 }
 type compiledPlan struct {
@@ -110,16 +121,17 @@ func planFor(typ reflect.Type) (*node, error) {
 	return stored.root, stored.err
 }
 
-func compileNode(typ reflect.Type, root, output bool, building map[planKey]*node, depth int) (*node, error) {
-	key := planKey{typ, root}
-	if cached := building[key]; cached != nil {
+func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bool, depth int) (*node, error) {
+	addressable = compiler.output && addressable && compiler.addressChangesEncoding(typ)
+	key := planKey{typ, root, addressable}
+	if cached := compiler.nodes[key]; cached != nil {
 		return cached, nil
 	}
 	if depth > maximumDepth {
 		return nil, fmt.Errorf("%w: 类型嵌套过深", ErrDefinition)
 	}
-	result := &node{typ: typ}
-	building[key] = result
+	result := &node{typ: typ, addressable: addressable}
+	compiler.nodes[key] = result
 	if typ == reflect.TypeFor[json.Number]() {
 		result.number = true
 		return result, nil
@@ -136,7 +148,7 @@ func compileNode(typ reflect.Type, root, output bool, building map[planKey]*node
 			return nil, fmt.Errorf("%w: %s 的零值缺少 Optional 存储", ErrDefinition, typ)
 		}
 		result.wrappedOptional = native != typ
-		return result.withElement(compileNode(element, false, output, building, depth+1))
+		return result.withElement(compiler.compileNode(element, false, false, depth+1))
 	}
 	if typ.Kind() != reflect.Pointer && (typ.PkgPath() != "time" || typ.Name() != "Time") {
 		pointer := reflect.PointerTo(typ)
@@ -144,22 +156,37 @@ func compileNode(typ reflect.Type, root, output bool, building map[planKey]*node
 			return nil, fmt.Errorf("%w: 自定义 JSON 类型 %s 无法自动推导字段契约", ErrDefinition, typ)
 		}
 	}
-	if typ.Kind() != reflect.Pointer && reflect.PointerTo(typ).Implements(textUnmarshalerInterface) {
-		result.text = true
+	result.text = typ.Kind() != reflect.Pointer && reflect.PointerTo(typ).Implements(textUnmarshalerInterface)
+	result.schemaText = result.text
+	if compiler.output && scalarJSONKind(typ.Kind()) {
+		receiver := typ
+		if addressable {
+			receiver = reflect.PointerTo(typ)
+		}
+		if hasStreamJSONEncoder(receiver) {
+			return nil, fmt.Errorf("%w: 自定义 JSON 类型 %s 无法自动推导响应契约", ErrDefinition, typ)
+		}
+		result.schemaText = hasScalarTextEncoder(receiver)
+	}
+	if result.text || result.schemaText {
 		return result, nil
 	}
 	if typ.Kind() == reflect.Slice && typ.Elem().Kind() == reflect.Uint8 {
 		result.binary = true
-		return result, nil
+		element := reflect.PointerTo(typ.Elem())
+		if !compiler.output || !(hasScalarTextEncoder(element) || hasStreamJSONEncoder(element) || element.Implements(reflect.TypeFor[json.Marshaler]())) {
+			return result, nil
+		}
 	}
 	switch typ.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
 		if typ.Kind() == reflect.Map && typ.Key().Kind() != reflect.String {
 			return nil, fmt.Errorf("%w: map 键必须是字符串", ErrDefinition)
 		}
-		return result.withElement(compileNode(typ.Elem(), root && typ.Kind() == reflect.Pointer, output, building, depth+1))
+		elementAddressable := typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array && addressable
+		return result.withElement(compiler.compileNode(typ.Elem(), root && typ.Kind() == reflect.Pointer, elementAddressable, depth+1))
 	case reflect.Struct:
-		fields, err := compileFields(typ, root, output, building, depth, nil, make(map[reflect.Type]bool))
+		fields, err := compiler.compileFields(typ, root, addressable, depth, nil, make(map[reflect.Type]bool))
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +242,7 @@ func compileNode(typ reflect.Type, root, output bool, building map[planKey]*node
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
 	case reflect.Interface:
 		// 仅输出允许任意 JSON 值，例如驱动决定类型的分页游标；请求仍要求明确类型。
-		if !output || typ.NumMethod() != 0 {
+		if !compiler.output || typ.NumMethod() != 0 {
 			return nil, fmt.Errorf("%w: 不支持类型 %s", ErrDefinition, typ)
 		}
 	default:
@@ -224,7 +251,7 @@ func compileNode(typ reflect.Type, root, output bool, building map[planKey]*node
 	return result, nil
 }
 
-func compileFields(typ reflect.Type, root, output bool, building map[planKey]*node, depth int, prefix []int, embedded map[reflect.Type]bool) ([]field, error) {
+func (compiler *nodeCompiler) compileFields(typ reflect.Type, root, addressable bool, depth int, prefix []int, embedded map[reflect.Type]bool) ([]field, error) {
 	if embedded[typ] {
 		return nil, fmt.Errorf("%w: 匿名字段形成循环", ErrDefinition)
 	}
@@ -290,11 +317,11 @@ func compileFields(typ reflect.Type, root, output bool, building map[planKey]*no
 			element = element.Elem()
 		}
 		if spec.Anonymous && jsonName == "" && declared == 0 && element.Kind() == reflect.Struct {
-			children, err := compileFields(element, root, output, building, depth+1, indices, embedded)
+			children, err := compiler.compileFields(element, root, addressable || spec.Type.Kind() == reflect.Pointer, depth+1, indices, embedded)
 			if err != nil {
 				return nil, err
 			}
-			if output && spec.Type.Kind() == reflect.Pointer {
+			if compiler.output && spec.Type.Kind() == reflect.Pointer {
 				// 匿名指针为空时，JSON 编码会省略全部提升字段；保留各层父节点以描述成组出现约束。
 				parent := fmt.Sprint(indices)
 				for index := range children {
@@ -304,7 +331,7 @@ func compileFields(typ reflect.Type, root, output bool, building map[planKey]*no
 			result = append(result, children...)
 			continue
 		}
-		child, err := compileNode(spec.Type, false, output, building, depth+1)
+		child, err := compiler.compileNode(spec.Type, false, addressable, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("字段 %s: %w", spec.Name, err)
 		}
@@ -319,8 +346,14 @@ func compileFields(typ reflect.Type, root, output bool, building map[planKey]*no
 		for _, option := range strings.Split(spec.Tag.Get("json"), ",")[1:] {
 			item.omitEmpty = item.omitEmpty || option == "omitempty" || option == "omitzero"
 			if option == "string" && source == "body" {
-				kind := underlyingNode(child).typ.Kind()
-				item.quoted = !child.optional && !child.text && (kind == reflect.String || kind >= reflect.Bool && kind <= reflect.Float64)
+				leaf := underlyingNode(child)
+				kind := leaf.typ.Kind()
+				canQuote := !child.optional && (kind == reflect.String || kind >= reflect.Bool && kind <= reflect.Float64)
+				item.quoted = canQuote && !child.text
+				item.schemaQuoted = item.quoted
+				if compiler.output {
+					item.schemaQuoted = canQuote && !leaf.schemaText
+				}
 			}
 		}
 		if raw, exists := spec.Tag.Lookup("default"); exists {
@@ -384,6 +417,9 @@ func compileFields(typ reflect.Type, root, output bool, building map[planKey]*no
 						}
 					}
 				}
+			}
+			if compiler.output {
+				item.defaultProbe = &probe
 			}
 		}
 		result = append(result, item)

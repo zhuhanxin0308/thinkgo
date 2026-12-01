@@ -170,6 +170,12 @@ func (app *App) bindDeferredManagedService(abstract string, concrete interface{}
 }
 
 func (app *App) validateContainerMutation(mutation containerMutation) error {
+	// 新写入必须能由应用按同一名称解析；保留删除历史字面键的能力。
+	if mutation.typeName != containerMutationDelete {
+		if err := validateServiceName(ServiceName(mutation.abstract)); err != nil {
+			return err
+		}
+	}
 	expectedType, managed := managedServiceType(mutation.abstract)
 	if !managed {
 		return nil

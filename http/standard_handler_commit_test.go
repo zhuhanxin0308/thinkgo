@@ -110,7 +110,7 @@ func TestServeHTTPStandardHandlerSeesOnlyRealWriterCapabilities(t *testing.T) {
 	var hasHijacker bool
 	var hasPusher bool
 	var flushErr error
-	if _, err := router.Get("/capabilities", stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, _ *stdhttp.Request) {
+	if _, err := router.Any("/capabilities", stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, _ *stdhttp.Request) {
 		_, hasFlusher = writer.(stdhttp.Flusher)
 		_, hasHijacker = writer.(stdhttp.Hijacker)
 		_, hasPusher = writer.(stdhttp.Pusher)
@@ -123,16 +123,20 @@ func TestServeHTTPStandardHandlerSeesOnlyRealWriterCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("创建 HTTP 内核失败: %v", err)
 	}
-	recorder := &responseProtocolRecorder{}
-	handler.ServeHTTP(recorder, httptest.NewRequest(stdhttp.MethodGet, "http://127.0.0.1/capabilities", nil))
-	if hasFlusher || hasHijacker || hasPusher {
-		t.Fatalf("标准 Handler 不得看到底层不存在的接口: flush=%t hijack=%t push=%t", hasFlusher, hasHijacker, hasPusher)
-	}
-	if !errors.Is(flushErr, stdhttp.ErrNotSupported) {
-		t.Fatalf("ResponseController 不得命中旧包装器的伪能力: %v", flushErr)
-	}
-	if len(recorder.statuses) != 1 || recorder.statuses[0] != stdhttp.StatusNoContent {
-		t.Fatalf("能力探针响应错误: %#v", recorder.statuses)
+	for _, method := range []string{stdhttp.MethodGet, stdhttp.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			recorder := &responseProtocolRecorder{}
+			handler.ServeHTTP(recorder, httptest.NewRequest(method, "http://127.0.0.1/capabilities", nil))
+			if hasFlusher || hasHijacker || hasPusher {
+				t.Fatalf("标准 Handler 不得看到底层不存在的接口: flush=%t hijack=%t push=%t", hasFlusher, hasHijacker, hasPusher)
+			}
+			if !errors.Is(flushErr, stdhttp.ErrNotSupported) {
+				t.Fatalf("ResponseController 不得命中旧包装器的伪能力: %v", flushErr)
+			}
+			if len(recorder.statuses) != 1 || recorder.statuses[0] != stdhttp.StatusNoContent {
+				t.Fatalf("能力探针响应错误: %#v", recorder.statuses)
+			}
+		})
 	}
 }
 

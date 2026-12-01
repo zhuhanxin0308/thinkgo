@@ -81,6 +81,7 @@ const (
 
 type requestServeState struct {
 	raw               *http.Request
+	traceContext      stdcontext.Context
 	req               *context.Request
 	response          *context.Response
 	statusWriter      *statusTrackingResponseWriter
@@ -323,8 +324,9 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 		return
 	}
 	if h.telemetry != nil && h.telemetry.Enabled() {
-		traceContext, _ := h.telemetry.StartServer(raw.Context(), raw.Header, raw.Method, "", "")
-		raw = raw.WithContext(traceContext)
+		// 仅保存本次启动的服务端 Span 所在的上下文，早退时保留调用方的 Span。
+		state.traceContext, _ = h.telemetry.StartServer(raw.Context(), raw.Header, raw.Method, "", "")
+		raw = raw.WithContext(state.traceContext)
 		state.raw = raw
 	}
 	if !h.isAllowedHost(raw.Host) {
@@ -527,11 +529,14 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 				state.metricsRegistry.End(state.metricsActive, status, duration)
 			}
 		}
-		if h != nil && h.telemetry != nil && h.telemetry.Enabled() && state.raw != nil {
+		if state.traceContext != nil {
+			if state.abortResponse && requestErr == nil {
+				requestErr = http.ErrAbortHandler
+			}
 			if hijacked {
-				telemetry.EndHijackedHTTPServer(state.raw.Context(), status, requestErr)
+				telemetry.EndHijackedHTTPServer(state.traceContext, status, requestErr)
 			} else {
-				telemetry.EndHTTPServer(state.raw.Context(), status, requestErr)
+				telemetry.EndHTTPServer(state.traceContext, status, requestErr)
 			}
 		}
 	}()

@@ -70,13 +70,11 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 		return nil
 	}
 
+	bindings := make(map[string][]configEnvironmentBinding)
 	c.lock.RLock()
-	working := deepCopyMap(c.config)
+	collectConfigEnvironmentBindings(c.config, nil, bindings)
 	revision := c.revision
 	c.lock.RUnlock()
-	// 来源可能回读或修改本配置，不能在持有内部锁时调用，也不能自动重放有副作用的回调。
-	bindings := make(map[string][]configEnvironmentBinding)
-	collectConfigEnvironmentBindings(working, nil, bindings)
 
 	environmentNames := make([]string, 0, len(bindings))
 	for name := range bindings {
@@ -84,7 +82,12 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 	}
 	sort.Strings(environmentNames)
 
-	changed := false
+	// 解锁后只用声明类型及数字原型解释输入；原容器只在版本一致的提交锁内访问。
+	type environmentUpdate struct {
+		binding configEnvironmentBinding
+		value   any
+	}
+	var updates []environmentUpdate
 	for _, environmentName := range environmentNames {
 		lookupName := environmentName
 		raw, exists := source.Lookup(environmentName)
@@ -115,17 +118,18 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 		if err != nil {
 			return attachConfigEnvironmentName(lookupName, err)
 		}
-		binding.container[binding.key] = value
-		changed = true
+		updates = append(updates, environmentUpdate{binding, value})
 	}
 
-	if changed {
+	if len(updates) != 0 {
 		c.lock.Lock()
 		defer c.lock.Unlock()
 		if c.revision != revision {
 			return ErrConfigEnvironmentConflict
 		}
-		c.config = working
+		for _, update := range updates {
+			update.binding.container[update.binding.key] = update.value
+		}
 		c.invalidateLookupCacheLocked()
 	}
 	return nil
@@ -133,14 +137,8 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 
 // collectConfigEnvironmentBindings 绑定声明过的叶子节点；空对象作为显式动态配置节点可整体覆盖。
 func collectConfigEnvironmentBindings(current map[string]interface{}, prefix []string, bindings map[string][]configEnvironmentBinding) {
-	keys := make([]string, 0, len(current))
-	for key := range current {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	for _, key := range keys {
-		value := current[key]
+	// 查询顺序由最终环境键统一排序，持读锁收集声明时无需逐层排序。
+	for key, value := range current {
 		pathParts := appendConfigPath(prefix, key)
 		if nested, ok := value.(map[string]interface{}); ok {
 			if len(nested) == 0 && len(prefix) > 0 {
@@ -188,7 +186,7 @@ func parseConfigEnvironmentValue(path, raw string, prototype interface{}) (inter
 	case string:
 		return raw, nil
 	case bool:
-		return parseConfigEnvironmentBool(path, raw)
+		return parseConfigEnvironmentBool(path, raw, "boolean")
 	case json.Number:
 		return parseConfigEnvironmentNumber(path, raw, typedPrototype)
 	case nil:
@@ -204,6 +202,14 @@ func parseConfigEnvironmentValue(path, raw string, prototype interface{}) (inter
 		return raw, nil
 	}
 	switch typeOf.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(raw).Convert(typeOf).Interface(), nil
+	case reflect.Bool:
+		parsed, err := parseConfigEnvironmentBool(path, raw, typeOf.String())
+		if err != nil {
+			return nil, err
+		}
+		return reflect.ValueOf(parsed).Convert(typeOf).Interface(), nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, typeOf.Bits())
 		if err != nil {
@@ -251,14 +257,14 @@ func parseConfigEnvironmentJSONObject(path, raw string) (map[string]interface{},
 	return normalized.(map[string]interface{}), nil
 }
 
-func parseConfigEnvironmentBool(path, raw string) (bool, error) {
+func parseConfigEnvironmentBool(path, raw, expected string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "true", "1", "on":
 		return true, nil
 	case "false", "0", "off":
 		return false, nil
 	default:
-		return false, configEnvironmentTypeError(path, "boolean")
+		return false, configEnvironmentTypeError(path, expected)
 	}
 }
 

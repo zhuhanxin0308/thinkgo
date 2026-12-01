@@ -17,6 +17,7 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
 
 const maxIdleCompressionWritersPerPool = 64
@@ -392,6 +393,9 @@ func (w *CompressionResponseWriter) Flush() {
 	_ = w.flushResponse()
 }
 
+// FlushError 同时返回压缩及底层刷新错误，供标准控制器和直接调用者使用。
+func (w *CompressionResponseWriter) FlushError() error { return w.flushResponse() }
+
 // flushResponse 保留压缩错误，供自适应 facade 的 FlushError 返回给 ResponseController。
 func (w *CompressionResponseWriter) flushResponse() error {
 	if w.closed {
@@ -418,14 +422,19 @@ func (w *CompressionResponseWriter) flushResponse() error {
 		}
 	}
 	// 压缩器只负责把数据推到 ResponseWriter，还必须继续刷新网络层缓冲。
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	flushTarget := w.ResponseWriter
+	if w.bodyPolicy != nil {
+		// 提交失败已由共同状态写入器单独报告，不能将其再次存成压缩流损坏。
+		flushTarget = w.bodyPolicy.ResponseWriter
 	}
-	if w.bodyPolicy != nil && w.BodySuppressed() {
-		// HEAD 首次刷新也可能才执行提交钩子，应在本次刷新中返回错误。
+	if err := httpwriter.Flush(flushTarget); err != nil && !httpwriter.IsOnlyUnsupported(err) {
+		w.compressionErr = errors.Join(w.compressionErr, err)
+	}
+	if w.bodyPolicy != nil {
+		// 任意方法首次刷新都可能才执行提交钩子，应同步返回但不存成压缩错误。
 		return errors.Join(w.compressionErr, w.bodyPolicy.CommitError())
 	}
-	return w.compressionErr
+	return errors.Join(w.compressionErr, commitErrorThrough(w.ResponseWriter))
 }
 
 // shouldBypassCompression 判断当前响应是否应该跳过压缩。

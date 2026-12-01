@@ -52,25 +52,9 @@ func (producer *Producer) Enqueue(ctx context.Context, task queue.Task, options 
 	if producer.closed {
 		return queue.Info{}, fmt.Errorf("%w: %w", queue.ErrBackendUnavailable, queue.ErrClosed)
 	}
-	backendTaskValue, err := backendTask(task)
+	backendTaskValue, resolvedOptions, err := prepareBackendTask(task, options, producer.signing, time.Now())
 	if err != nil {
 		return queue.Info{}, err
-	}
-	backendOptionValues := options
-	if producer.signing != nil {
-		backendOptionValues = signedScheduleOptions(options)
-	}
-	resolvedOptions, err := backendOptions(backendOptionValues, time.Now())
-	if err != nil {
-		return queue.Info{}, err
-	}
-	if producer.signing != nil {
-		var id string
-		backendTaskValue, id, err = producer.signing.task(task, options, time.Now())
-		if err != nil {
-			return queue.Info{}, err
-		}
-		resolvedOptions = append(resolvedOptions, backend.TaskID(id))
 	}
 	info, err := producer.client.EnqueueContext(ctx, backendTaskValue, resolvedOptions...)
 	if err != nil {

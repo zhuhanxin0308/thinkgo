@@ -28,7 +28,7 @@ func TestRecursiveElementClassification(t *testing.T) {
 		{reflect.TypeFor[*TreeInput](), noElementCycle},
 		{reflect.TypeFor[[]*int](), noElementCycle},
 	} {
-		plan, err := compileNode(test.typ, false, true, make(map[planKey]*node), 0)
+		plan, err := compileRootNode(test.typ, false, true)
 		if err != nil {
 			t.Fatal(err)
 		}

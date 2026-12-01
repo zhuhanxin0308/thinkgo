@@ -239,9 +239,7 @@ func (s *ContainerScope) close(ctx context.Context, done chan struct{}) {
 	// 也会继续执行余下资源，最后才由上方的完成 defer 发布结果。
 	for index := len(closers) - 1; index >= 0; index-- {
 		closer := closers[index].(io.Closer)
-		defer cleanup.Run(&closeErr, "作用域服务关闭", func() error {
-			return closeScopedServiceContext(ctx, closer)
-		})
+		defer cleanup.CloseContext(&closeErr, "作用域服务关闭", ctx, closer)
 	}
 }
 
@@ -373,22 +371,4 @@ func removeScopeWaitEdgesLocked(state *containerScopeState, fromNodes []string, 
 			delete(state.waiting, from)
 		}
 	}
-}
-
-func closeScopedServiceContext(ctx context.Context, closer io.Closer) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("关闭作用域服务 panic: %v", recovered)
-		}
-	}()
-	if contextual, ok := closer.(interface {
-		CloseContext(context.Context) error
-	}); ok {
-		contextErr := contextual.CloseContext(ctx)
-		if ctx.Err() != nil && errors.Is(contextErr, ctx.Err()) {
-			return closer.Close()
-		}
-		return contextErr
-	}
-	return closer.Close()
 }

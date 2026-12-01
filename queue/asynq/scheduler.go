@@ -135,23 +135,9 @@ func (scheduler *Scheduler) Register(spec string, task queue.Task, options queue
 	if !options.ProcessAt.IsZero() {
 		return "", fmt.Errorf("%w: 周期任务不能设置 ProcessAt", queue.ErrInvalidOptions)
 	}
-	converted, err := backendTask(task)
+	converted, resolvedOptions, err := prepareBackendTask(task, options, scheduler.signing, time.Now())
 	if err != nil {
 		return "", err
-	}
-	resolvedOptions, err := backendOptions(options, time.Now())
-	if err != nil {
-		return "", err
-	}
-	taskIDIndex := -1
-	if scheduler.signing != nil {
-		var initialID string
-		converted, initialID, err = scheduler.signing.task(task, options, time.Now())
-		if err != nil {
-			return "", err
-		}
-		taskIDIndex = len(resolvedOptions)
-		resolvedOptions = append(resolvedOptions, backend.TaskID(initialID))
 	}
 	scheduler.mu.Lock()
 	defer scheduler.mu.Unlock()
@@ -175,7 +161,7 @@ func (scheduler *Scheduler) Register(spec string, task queue.Task, options queue
 		scheduler.signedEntries[converted] = scheduledSignedEntry{
 			task:        task,
 			options:     options,
-			taskIDIndex: taskIDIndex,
+			taskIDIndex: len(resolvedOptions) - 1,
 		}
 	}
 	scheduler.entries++

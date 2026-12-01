@@ -433,6 +433,22 @@ jobs:
           cache-dependency-path: go.sum
           check-latest: false
 
+      - name: Run ARMv7 log driver error counters
+        if: matrix.goarch == 'arm' && matrix.goarm == '7'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y qemu-user
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
+
       - name: Cross-build supported target
         shell: bash
         env:

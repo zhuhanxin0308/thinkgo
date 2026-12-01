@@ -2,10 +2,29 @@ package framework
 
 import (
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
+
+// 配置按 int64 读取，必须在窄化为平台 int 之前验证两个非负参数。
+func TestLogFileIntegerBoundariesBeforeNarrowing(t *testing.T) {
+	for _, field := range []string{"retention_days", "max_files"} {
+		for _, value := range []int64{-1, math.MinInt32 - 1, -1 << 32, -1<<32 + 1, 0, 1, math.MaxInt32, math.MaxInt32 + 1} {
+			options, err := readLogFileOptions(map[string]any{field: value})
+			if value < 0 || value > int64(maxIntValue()) {
+				if err == nil {
+					t.Errorf("%s 意外接受 %d，得到 %+v", field, value, options)
+				}
+				continue
+			}
+			if err != nil || field == "retention_days" && int64(options.RetentionDays) != value || field == "max_files" && int64(options.MaxFiles) != value {
+				t.Errorf("%s 未无损接收 %d: %+v, %v", field, value, options, err)
+			}
+		}
+	}
+}
 
 // TestReadLogOverflowPolicy 验证日志溢出策略配置只接受明确的 sync/drop 值，并保持缺省同步语义。
 func TestReadLogOverflowPolicy(t *testing.T) {

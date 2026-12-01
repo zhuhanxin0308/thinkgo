@@ -1,6 +1,8 @@
 package validate
 
 import (
+	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +34,25 @@ type sharedValidatorCache struct {
 
 var processValidatorCache sharedValidatorCache
 
+// 冷路径将数值本体和分子分母的实际后备容量计入原有单计划预算；过大的规则仍可单独使用。
+func fitsSharedValidationPlan(key string, fields []compiledField) bool {
+	remaining := maxSharedValidationPlanKeyBytes - len(key)
+	const wordBytes = strconv.IntSize / 8
+	for _, field := range fields {
+		for _, rule := range field.rules {
+			for _, bound := range rule.bounds {
+				if bound != nil {
+					remaining -= int(reflect.TypeFor[big.Rat]().Size()) + (cap(bound.Num().Bits())+cap(bound.Denom().Bits()))*wordBytes
+					if remaining < 0 {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return remaining >= 0
+}
+
 func (c *sharedValidationPlanCache) load(key string) ([]compiledField, bool) {
 	value, ok := c.entries.Load(key)
 	if !ok {
@@ -42,7 +63,7 @@ func (c *sharedValidationPlanCache) load(key string) ([]compiledField, bool) {
 }
 
 func (c *sharedValidationPlanCache) store(key string, plan []compiledField) {
-	if key == "" || len(plan) == 0 {
+	if key == "" || len(plan) == 0 || !fitsSharedValidationPlan(key, plan) {
 		return
 	}
 	c.mu.Lock()

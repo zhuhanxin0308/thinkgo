@@ -127,14 +127,13 @@ func (r *Request) BaseFile(complete ...bool) string {
 	}
 	state.mu.RUnlock()
 
-	value := r.resolveBaseFile()
 	state.mu.Lock()
 	if !state.baseFileSet {
-		state.baseFile = value
+		// 首次解析和发布使用同一版来源，SERVER 的替换与失效不能在两者之间插入。
+		state.baseFile = r.resolveBaseFile(state)
 		state.baseFileSet = true
-	} else {
-		value = state.baseFile
 	}
+	value := state.baseFile
 	state.mu.Unlock()
 	return r.completeRequestPath(value, complete)
 }
@@ -340,29 +339,43 @@ var requestMobileUserAgentMarkers = []string{
 	"symbian", "treo", "up.browser", "up.link", "vodafone", "windows ce", "xda ", "xda_",
 }
 
-func (r *Request) resolveBaseFile() string {
+func (r *Request) resolveBaseFile(state *requestThinkPHPState) string {
 	if r.IsCli() {
 		return ""
 	}
-	scriptFilename := strings.ReplaceAll(r.serverValue("SCRIPT_FILENAME"), "\\", "/")
+	headers := r.raw.Header
+	if state.headerSet {
+		headers = state.headerValues
+	}
+	scriptPath := func(key string) string {
+		var value string
+		if state.serverSet {
+			value, _ = stringifyRequestValue(state.serverValues[key])
+		} else {
+			// 脚本元数据在没有 SERVER 覆盖时取同名请求头，保留头值拼接规则。
+			value = strings.Join(headers.Values(strings.ReplaceAll(key, "_", "-")), ", ")
+		}
+		return strings.ReplaceAll(value, "\\", "/")
+	}
+	scriptFilename := scriptPath("SCRIPT_FILENAME")
 	scriptBase := filepath.Base(scriptFilename)
 	if scriptBase == "" || scriptBase == "." {
 		return ""
 	}
 	for _, key := range []string{"SCRIPT_NAME", "PHP_SELF", "ORIG_SCRIPT_NAME"} {
-		candidate := strings.ReplaceAll(r.serverValue(key), "\\", "/")
+		candidate := scriptPath(key)
 		if urlpath.Base(candidate) == scriptBase {
 			return candidate
 		}
 	}
-	phpSelf := strings.ReplaceAll(r.serverValue("PHP_SELF"), "\\", "/")
+	phpSelf := scriptPath("PHP_SELF")
 	if index := strings.Index(phpSelf, "/"+scriptBase); index >= 0 {
-		scriptName := strings.ReplaceAll(r.serverValue("SCRIPT_NAME"), "\\", "/")
+		scriptName := scriptPath("SCRIPT_NAME")
 		if index <= len(scriptName) {
 			return scriptName[:index] + "/" + scriptBase
 		}
 	}
-	documentRoot := strings.TrimRight(strings.ReplaceAll(r.serverValue("DOCUMENT_ROOT"), "\\", "/"), "/")
+	documentRoot := strings.TrimRight(scriptPath("DOCUMENT_ROOT"), "/")
 	if documentRoot != "" && strings.HasPrefix(strings.ToLower(scriptFilename), strings.ToLower(documentRoot)+"/") {
 		return "/" + strings.TrimLeft(scriptFilename[len(documentRoot):], "/")
 	}

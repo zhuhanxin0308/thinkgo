@@ -163,8 +163,9 @@ type RequestSources struct {
 
 // QueryValues 返回覆盖规则生效后的查询参数，严格报告原始查询字符串的编码错误。
 func (r *Request) QueryValues() (url.Values, error) {
-	if values, overridden := r.getSnapshot(); overridden {
-		return sourceValues(values), nil
+	if values, overridden := r.getOverrides(); overridden {
+		// 格式化集合可能调用用户实现的 String 方法，不能把已发布的原始集合交给它。
+		return sourceValues(cloneRequestMap(values)), nil
 	}
 	values, err := r.parsedQuery()
 	if err != nil {

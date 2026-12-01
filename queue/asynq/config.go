@@ -117,9 +117,11 @@ func validateRedisClient(client redis.UniversalClient) error {
 	return nil
 }
 
-func backendOptions(options queue.EnqueueOptions, now time.Time) ([]backend.Option, error) {
-	if err := options.Validate(now); err != nil {
-		return nil, err
+// 生产者和周期注册使用同一条构造路径，每次只为真正送出的任务复制负载和 Header。
+func prepareBackendTask(task queue.Task, options queue.EnqueueOptions, signing *SigningPolicy, now time.Time) (*backend.Task, []backend.Option, error) {
+	wire, id, err := signing.task(task, options, now)
+	if err != nil {
+		return nil, nil, err
 	}
 	result := []backend.Option{
 		backend.Queue(options.NormalizedQueue()),
@@ -127,7 +129,7 @@ func backendOptions(options queue.EnqueueOptions, now time.Time) ([]backend.Opti
 		backend.Timeout(ceilBackendDuration(options.EffectiveTimeout(), queue.MaximumTaskTimeout)),
 	}
 	if !options.ProcessAt.IsZero() {
-		result = append(result, backend.ProcessAt(options.ProcessAt))
+		result = append(result, backend.ProcessAt(backendProcessAt(options.ProcessAt)))
 	}
 	if options.UniqueFor > 0 {
 		result = append(result, backend.Unique(ceilBackendDuration(options.UniqueFor, queue.MaximumRetention)))
@@ -135,7 +137,19 @@ func backendOptions(options queue.EnqueueOptions, now time.Time) ([]backend.Opti
 	if options.Retention > 0 {
 		result = append(result, backend.Retention(ceilBackendDuration(options.Retention, queue.MaximumRetention)))
 	}
-	return result, nil
+	if id != "" {
+		// 周期任务每次触发时替换最后一项的签名 ID。
+		result = append(result, backend.TaskID(id))
+	}
+	return wire, result, nil
+}
+
+// Asynq 按整秒存储就绪时间，向上取整确保普通、唯一及签名任务均不会提前进入待执行队列。
+func backendProcessAt(value time.Time) time.Time {
+	if value.Nanosecond() != 0 {
+		return value.Truncate(time.Second).Add(time.Second)
+	}
+	return value
 }
 
 // ceilBackendDuration 向上取整到 Asynq 存储支持的整秒，避免亚秒或小数秒配置向零截断。
@@ -148,12 +162,4 @@ func ceilBackendDuration(value, maximum time.Duration) time.Duration {
 		return maximum
 	}
 	return rounded
-}
-
-func backendTask(task queue.Task) (*backend.Task, error) {
-	// Task 的字段不可修改，构造器已经完整校验；这里只需拒绝未构造的零值。
-	if task.Type() == "" {
-		return nil, queue.ErrInvalidTask
-	}
-	return backend.NewTaskWithHeaders(task.Type(), task.Payload(), task.Headers()), nil
 }

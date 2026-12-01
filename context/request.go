@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -310,15 +311,11 @@ func (r *Request) All() map[string]interface{} {
 	result := make(map[string]interface{})
 	if r != nil {
 		r.routeMu.RLock()
-		for key, value := range r.routeParams {
-			result[key] = deepCloneRequestValue(value)
-		}
+		maps.Copy(result, r.routeParams)
 		r.routeMu.RUnlock()
 	}
-	if values, configured := r.getSnapshot(); configured {
-		for key, value := range values {
-			result[key] = value
-		}
+	if values, configured := r.getOverrides(); configured {
+		maps.Copy(result, values)
 	} else {
 		for key, values := range r.queryValues() {
 			result[key] = normalizeStringSliceValue(values)
@@ -327,10 +324,8 @@ func (r *Request) All() map[string]interface{} {
 
 	method := r.Method(true)
 	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch {
-		if values, configured := r.postSnapshot(); configured {
-			for key, value := range values {
-				result[key] = value
-			}
+		if values, configured := r.postOverrides(); configured {
+			maps.Copy(result, values)
 		} else {
 			mediaType, _ := r.parsedMediaType()
 			if isFormMediaType(mediaType) {
@@ -340,13 +335,15 @@ func (r *Request) All() map[string]interface{} {
 			}
 			if isJSONMediaType(mediaType) {
 				r.parseJSONBody()
-				for key, value := range r.jsonBody {
-					result[key] = deepCloneRequestValue(value)
-				}
+				maps.Copy(result, r.jsonBody)
 			}
 		}
 	}
-	return r.filteredRequestMap(result)
+	// 只复制最终胜出的值。每个图在复制时过滤，避免改写同一图里不应过滤的强类型视图。
+	for key, value := range result {
+		result[key] = r.filteredRequestValue(value)
+	}
+	return result
 }
 
 // Only 返回指定字段的参数快照，缺失字段使用空字符串保持原 API 语义。
@@ -417,11 +414,8 @@ func (r *Request) BodyReadError() error {
 	if r == nil {
 		return nil
 	}
-	if input, configured := r.inputOverride(); configured {
-		if int64(len(input)) > r.maxBodyBytes {
-			return fmt.Errorf("%w: 上限 %d 字节", ErrRequestBodyTooLarge, r.maxBodyBytes)
-		}
-		return nil
+	if _, err, configured := r.boundedInputOverride(); configured {
+		return err
 	}
 	return r.originalBodyError()
 }
@@ -779,9 +773,9 @@ func (r *Request) readBody() ([]byte, error) {
 	if r == nil {
 		return []byte{}, nil
 	}
-	if input, configured := r.inputOverride(); configured {
-		if int64(len(input)) > r.maxBodyBytes {
-			return nil, fmt.Errorf("%w: 上限 %d 字节", ErrRequestBodyTooLarge, r.maxBodyBytes)
+	if input, err, configured := r.boundedInputOverride(); configured {
+		if err != nil {
+			return nil, err
 		}
 		return []byte(input), nil
 	}

@@ -476,7 +476,8 @@ func (r *Request) applyRequestFilters(value string) string {
 		return value
 	}
 	state.mu.RLock()
-	filters := append([]RequestFilter(nil), state.filters...)
+	// Filter 只发布独占的新切片，当前字符串在锁外执行这一版回调。
+	filters := state.filters
 	state.mu.RUnlock()
 	for _, filter := range filters {
 		if filter != nil {
@@ -502,7 +503,7 @@ func (r *Request) getValue(key string) (interface{}, bool) {
 		if state.getSet {
 			value, ok := state.getValues[key]
 			state.mu.RUnlock()
-			return deepCloneRequestValue(value), ok
+			return value, ok
 		}
 		state.mu.RUnlock()
 	}
@@ -519,7 +520,7 @@ func (r *Request) postValue(key string) (interface{}, bool) {
 		if state.postSet {
 			value, ok := state.postValues[key]
 			state.mu.RUnlock()
-			return deepCloneRequestValue(value), ok
+			return value, ok
 		}
 		state.mu.RUnlock()
 	}
@@ -528,7 +529,7 @@ func (r *Request) postValue(key string) (interface{}, bool) {
 			return nil, false
 		}
 		value, exists := values[key]
-		return deepCloneRequestValue(value), exists
+		return value, exists
 	}
 	mediaType, _ := r.parsedMediaType()
 	if isFormMediaType(mediaType) {
@@ -621,45 +622,35 @@ func parseFormInput(input string) (map[string]interface{}, error) {
 	return result, nil
 }
 
-func (r *Request) getSnapshot() (map[string]interface{}, bool) {
+// 来源由覆盖入口复制后整份替换；内部可以只读，跨出请求所有权边界时再复制。
+func (r *Request) getOverrides() (map[string]interface{}, bool) {
 	state := r.peekThinkPHPState()
 	if state == nil {
 		return nil, false
 	}
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	if !state.getSet {
-		return nil, false
-	}
-	return cloneRequestMap(state.getValues), true
+	return state.getValues, state.getSet
 }
 
-func (r *Request) postSnapshot() (map[string]interface{}, bool) {
+func (r *Request) postOverrides() (map[string]interface{}, bool) {
 	state := r.peekThinkPHPState()
 	if state == nil {
 		return nil, false
 	}
 	state.mu.RLock()
 	if state.postSet {
-		values := cloneRequestMap(state.postValues)
+		values := state.postValues
 		state.mu.RUnlock()
 		return values, true
 	}
 	state.mu.RUnlock()
 	values, _, overridden := r.parsedInputOverride()
-	return cloneRequestMap(values), overridden
+	return values, overridden
 }
 
 func (r *Request) filteredRequestValue(value interface{}) interface{} {
 	return cloneRequestValueGraph(value, r.applyRequestFilters)
-}
-
-func (r *Request) filteredRequestMap(values map[string]interface{}) map[string]interface{} {
-	result := make(map[string]interface{}, len(values))
-	for key, value := range values {
-		result[key] = r.filteredRequestValue(value)
-	}
-	return result
 }
 
 func cloneRequestMap(values map[string]interface{}) map[string]interface{} {

@@ -205,7 +205,7 @@ func ValidateRules(data map[string]interface{}, rules map[string]string, options
 	if err != nil {
 		return result, err
 	}
-	if cacheable {
+	if cacheable && fitsSharedValidationPlan(cacheKey, validator.plans[""].fields) {
 		processValidatorCache.store(cacheKey, validator)
 	}
 	return result, nil
@@ -433,30 +433,22 @@ func buildViolation(config validatorConfig, field compiledField, rule compiledRu
 	if displayField == "" {
 		displayField = field.name
 	}
-	variables := map[string]interface{}{
-		"field": displayField,
-		"rule":  rule.name,
-		"param": rule.param,
-	}
-
 	message := configuredMessage(config.messages, field.name, rule.name)
 	if message != "" && config.language != nil {
-		translated := config.language.Get(message, variables, config.locale)
-		if translated != message {
-			message = translated
-		}
+		message = config.language.Get(message, nil, config.locale)
 	}
 	if message == "" && config.language != nil {
 		defaultKey := "validate.default." + rule.name
-		translated := config.language.Get(defaultKey, variables, config.locale)
+		translated := config.language.Get(defaultKey, nil, config.locale)
 		if translated != defaultKey {
 			message = translated
 		}
 	}
 	if message == "" {
 		message = defaultMessage(displayField, rule.name, rule.param)
+	} else {
+		message = interpolateValidationMessage(message, displayField, rule.name, rule.param)
 	}
-	message = interpolateValidationMessage(message, displayField, rule.name, rule.param)
 	return Violation{
 		Field: field.name, Alias: field.alias, Rule: rule.name, Param: rule.param, Message: message,
 	}
