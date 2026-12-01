@@ -9,6 +9,7 @@ var (
 	jsonTimeType        = reflect.TypeOf(time.Time{})
 	jsonTimePointerType = reflect.TypeOf((*time.Time)(nil))
 	jsonTimeBytesType   = reflect.TypeFor[[]byte]()
+	jsonTimeIsZeroType  = reflect.TypeFor[interface{ IsZero() bool }]()
 )
 
 type jsonTimeVisit struct {
@@ -18,14 +19,24 @@ type jsonTimeVisit struct {
 	capacity int
 }
 
+type jsonTimeCopies struct {
+	refs      map[jsonTimeVisit]reflect.Value
+	fields    map[jsonTimeVisit]reflect.Value
+	onlyTimes bool
+}
+
 // NormalizeJSONTimes 将标准 time.Time 递归转换为 UTC，统一 HTTP JSON 时间协议。
 func NormalizeJSONTimes(value interface{}) interface{} {
 	source := reflect.ValueOf(value)
-	project := source.IsValid() && mayProjectJSONTime(source.Type()) && requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), false, false)
-	var copies map[jsonTimeVisit]reflect.Value
+	project := source.IsValid() && mayProjectJSONTime(source.Type()) && requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), false, false, jsonTimeCopies{})
+	var copies jsonTimeCopies
+	// 可见普通时间沿用公开图快照；只有私有时间时，在其字段位置转换，保留原生接收者。
 	if containsJSONTime(source, make(map[jsonTimeVisit]struct{}), false) {
-		copies = make(map[jsonTimeVisit]reflect.Value)
-		normalized := normalizeJSONTimeValue(source, copies, false)
+		copies.refs = make(map[jsonTimeVisit]reflect.Value)
+		if project {
+			copies.fields = make(map[jsonTimeVisit]reflect.Value)
+		}
+		normalized := copies.clone(source, false)
 		value = normalized.Interface()
 	}
 	if project {
@@ -105,7 +116,7 @@ func containsJSONTime(value reflect.Value, visited map[jsonTimeVisit]struct{}, e
 	return false
 }
 
-func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]reflect.Value, expanded bool) reflect.Value {
+func (copies jsonTimeCopies) clone(value reflect.Value, expanded bool) reflect.Value {
 	if !value.IsValid() {
 		return value
 	}
@@ -116,10 +127,17 @@ func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]refle
 		if value.IsNil() {
 			return value
 		}
-		utc := value.Interface().(*time.Time).UTC()
-		return reflect.ValueOf(&utc)
+		at := value.Interface().(*time.Time).UTC()
+		return reflect.ValueOf(&at)
 	}
 	if !expanded && usesJSONTimeEncoder(value) {
+		return value
+	}
+	if !expanded && copies.fields != nil && jsonTimeKeepsStream(value) {
+		// 无可见时间需要转换的流式业务句柄由原接收者处理，包括它自己的省略方法。
+		return value
+	}
+	if copies.onlyTimes && !containsJSONTime(value, make(map[jsonTimeVisit]struct{}), expanded) {
 		return value
 	}
 
@@ -128,32 +146,33 @@ func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]refle
 		if value.IsNil() {
 			return value
 		}
-		return normalizeJSONTimeValue(value.Elem(), visited, false)
+		return copies.clone(value.Elem(), false)
 	case reflect.Pointer:
 		if value.IsNil() {
 			return value
 		}
 		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if cloned, exists := visited[visit]; exists {
+		if cloned, exists := copies.refs[visit]; exists {
 			return cloned
 		}
 		clone := reflect.New(value.Type().Elem())
-		visited[visit] = clone
-		setNormalizedValue(clone.Elem(), normalizeJSONTimeValue(value.Elem(), visited, expanded), value.Elem())
+		copies.refs[visit] = clone
+		setNormalizedValue(clone.Elem(), copies.clone(value.Elem(), expanded), value.Elem())
+		bindJSONTimeEncoderFields(value.Elem(), clone.Elem(), copies.fields)
 		return clone
 	case reflect.Map:
 		if value.IsNil() {
 			return value
 		}
 		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if cloned, exists := visited[visit]; exists {
+		if cloned, exists := copies.refs[visit]; exists {
 			return cloned
 		}
 		clone := reflect.MakeMapWithSize(value.Type(), value.Len())
-		visited[visit] = clone
+		copies.refs[visit] = clone
 		for _, key := range value.MapKeys() {
 			original := value.MapIndex(key)
-			normalized := normalizeJSONTimeValue(original, visited, false)
+			normalized := copies.clone(original, false)
 			if !normalized.IsValid() || !normalized.Type().AssignableTo(value.Type().Elem()) {
 				normalized = original
 			}
@@ -165,30 +184,32 @@ func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]refle
 			return value
 		}
 		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer(), length: value.Len(), capacity: value.Cap()}
-		if cloned, exists := visited[visit]; exists {
+		if cloned, exists := copies.refs[visit]; exists {
 			return cloned
 		}
+		// 公开快照只包含可见元素，预留区保持既有的截断语义。
 		clone := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
-		visited[visit] = clone
+		copies.refs[visit] = clone
 		if value.Type() == jsonTimeBytesType {
 			reflect.Copy(clone, value)
 			return clone
 		}
 		for index := 0; index < value.Len(); index++ {
-			setNormalizedValue(clone.Index(index), normalizeJSONTimeValue(value.Index(index), visited, false), value.Index(index))
+			setNormalizedValue(clone.Index(index), copies.clone(value.Index(index), false), value.Index(index))
+			bindJSONTimeEncoderFields(value.Index(index), clone.Index(index), copies.fields)
 		}
 		return clone
 	case reflect.Array:
 		clone := reflect.New(value.Type()).Elem()
 		for index := 0; index < value.Len(); index++ {
-			setNormalizedValue(clone.Index(index), normalizeJSONTimeValue(value.Index(index), visited, false), value.Index(index))
+			setNormalizedValue(clone.Index(index), copies.clone(value.Index(index), false), value.Index(index))
 		}
 		return clone
 	case reflect.Struct:
 		clone := reflect.New(value.Type()).Elem()
 		clone.Set(value)
 		visitJSONTimeFields(value, clone, func(source, target reflect.Value, expanded bool) bool {
-			setNormalizedValue(target, normalizeJSONTimeValue(source, visited, expanded), source)
+			setNormalizedValue(target, copies.clone(source, expanded), source)
 			return false
 		})
 		return clone
@@ -199,13 +220,10 @@ func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]refle
 
 // usesJSONTimeEncoder 按原始值的位置判断编码器；映射和接口中的按值元素不可寻址。
 func usesJSONTimeEncoder(value reflect.Value) bool {
-	typ := value.Type()
-	if typ.Kind() == reflect.Interface {
+	if value.Kind() == reflect.Interface {
 		return false
 	}
-	if value.CanAddr() && typ.Kind() != reflect.Pointer {
-		typ = reflect.PointerTo(typ)
-	}
+	typ := jsonTimeEncoderType(value)
 	if typ.NumMethod() == 0 {
 		return false
 	}
@@ -215,6 +233,18 @@ func usesJSONTimeEncoder(value reflect.Value) bool {
 		}
 	}
 	return false
+}
+
+func jsonTimeEncoderType(value reflect.Value) reflect.Type {
+	t := value.Type()
+	if value.CanAddr() && t.Kind() != reflect.Pointer {
+		return reflect.PointerTo(t)
+	}
+	return t
+}
+
+func jsonTimeHasIsZero(t reflect.Type) bool {
+	return t.Implements(jsonTimeIsZeroType) || reflect.PointerTo(t).Implements(jsonTimeIsZeroType)
 }
 
 // visitJSONTimeFields 在两阶段使用同一组字段；探测时没有目标，找到时间后即可返回。
