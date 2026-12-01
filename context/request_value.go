@@ -57,7 +57,7 @@ func (r *Request) ParamBool(key string, defaultValue bool) bool {
 	if typed, valid := value.(bool); valid {
 		return typed
 	}
-	if numeric, valid := requestValueToFloat64(value); valid {
+	if numeric, valid := requestValueToInt64(value); valid {
 		switch numeric {
 		case 0:
 			return false
