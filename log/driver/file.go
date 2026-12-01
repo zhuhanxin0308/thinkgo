@@ -446,7 +446,9 @@ func isLogFileForDate(filename string, date string) bool {
 }
 
 func (d *File) maybeCleanupLocked(now time.Time) error {
-	if !d.lastCleanupTime.IsZero() && !now.Before(d.lastCleanupTime) && now.Sub(d.lastCleanupTime) < fileCleanupInterval {
+	// 目录锁内已同步的活动文件若单独超过总上限，本次就必须执行容量治理。
+	if d.currentSize <= d.maxTotalSize && !d.lastCleanupTime.IsZero() &&
+		!now.Before(d.lastCleanupTime) && now.Sub(d.lastCleanupTime) < fileCleanupInterval {
 		return nil
 	}
 	d.lastCleanupTime = now
