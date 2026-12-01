@@ -138,7 +138,9 @@ func WithLocation(location *time.Location) Option {
 }
 
 // WithNonNullPresenceFields 指定按“存在且非 nil”判定存在性规则（如 json.RawMessage 允许 {}、[]、""）。
+// 创建选项时复制字段清单，调用方随后可继续复用原切片。
 func WithNonNullPresenceFields(fields ...string) Option {
+	fields = append([]string(nil), fields...)
 	return func(options *validationOptions) error {
 		if len(fields) == 0 {
 			return nil

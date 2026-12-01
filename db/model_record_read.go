@@ -95,6 +95,7 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any) ([]map[string]any
 		}
 	}
 	if len(mq.relations) > 0 {
+		rows = separateRelationParents(rows)
 		if err := mq.loadRelations(rows); err != nil {
 			return nil, nil, err
 		}

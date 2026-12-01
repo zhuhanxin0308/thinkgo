@@ -114,7 +114,7 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 		}
 
 		binding := candidates[0]
-		value, err := parseConfigEnvironmentValue(binding.path, raw, binding.prototype)
+		value, err := binding.parseValue(raw)
 		if err != nil {
 			return attachConfigEnvironmentName(lookupName, err)
 		}
@@ -180,15 +180,16 @@ func appendConfigPath(prefix []string, key string) []string {
 	return result
 }
 
-// parseConfigEnvironmentValue 根据默认值类型解析环境文本，避免模块各自实现不一致的转换。
-func parseConfigEnvironmentValue(path, raw string, prototype interface{}) (interface{}, error) {
+// parseValue 根据配置叶子的声明类型解析环境文本。
+func (binding configEnvironmentBinding) parseValue(raw string) (interface{}, error) {
+	path, prototype := binding.path, binding.prototype
 	switch typedPrototype := prototype.(type) {
 	case string:
 		return raw, nil
 	case bool:
 		return parseConfigEnvironmentBool(path, raw, "boolean")
 	case json.Number:
-		return parseConfigEnvironmentNumber(path, raw, typedPrototype)
+		return binding.parseNumber(raw, typedPrototype)
 	case nil:
 		return parseConfigEnvironmentNil(raw), nil
 	case []interface{}:
@@ -268,7 +269,8 @@ func parseConfigEnvironmentBool(path, raw, expected string) (bool, error) {
 	}
 }
 
-func parseConfigEnvironmentNumber(path, raw string, prototype json.Number) (json.Number, error) {
+func (binding configEnvironmentBinding) parseNumber(raw string, prototype json.Number) (json.Number, error) {
+	path := binding.path
 	decoded, err := decodeSingleEnvironmentJSON(raw)
 	if err != nil {
 		return "", configEnvironmentTypeError(path, "number")
@@ -285,7 +287,9 @@ func parseConfigEnvironmentNumber(path, raw string, prototype json.Number) (json
 	if !validPrototype {
 		return "", configEnvironmentTypeError(path, "bounded JSON number prototype")
 	}
-	if exactPrototype.IsInt() {
+	// 采样率的整值和小数是同一种比例。核对叶名以排除包含字面点号的业务键。
+	samplingRatio := path == "telemetry.sample_ratio" && binding.key == "sample_ratio"
+	if exactPrototype.IsInt() && !samplingRatio {
 		// 覆盖成功后必须仍能由公开整数读取入口无损读取。
 		maximum := int64(^uint(0) >> 1)
 		if _, validInteger := configRationalToInt(exactValue, -maximum-1, maximum); !validInteger {

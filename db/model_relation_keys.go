@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -253,6 +254,66 @@ func resolveRelationKeyValue(value interface{}) (interface{}, bool, error) {
 		return nil, false, err
 	}
 	return unwrapped, true, nil
+}
+
+// 驱动可把同一父行映射多次放入结果；每个结果槽仍须能独立挂载关联。
+// 只为重复的行复制映射外壳，首次替换时才分离驱动返回的切片。
+func separateRelationParents(rows []map[string]any) []map[string]any {
+	if len(rows) < 2 {
+		return rows
+	}
+	seen := make(map[uintptr]bool, len(rows))
+	var output []map[string]any
+	for index, row := range rows {
+		identity := reflect.ValueOf(row).Pointer()
+		if seen[identity] {
+			if output == nil {
+				output = slices.Clone(rows)
+			}
+			output[index] = maps.Clone(row)
+		}
+		seen[identity] = true
+	}
+	if output == nil {
+		return rows
+	}
+	return output
+}
+
+// 只有挂载关联可能覆盖后续连接键时，才单独保留主表的原始键槽。
+// 保留不存在与 NULL 的区别，不复制与关联无关的业务列，也不提前求值。
+func relationSourceRows(rows []map[string]any, names []string, definitions map[string]RelationDefinition) []map[string]any {
+	if len(names) < 2 {
+		return rows
+	}
+	fields := make(map[string]bool, len(names))
+	collision := false
+	for index := len(names) - 1; index >= 0; index-- {
+		relation, exists := definitions[names[index]]
+		if !exists {
+			continue
+		}
+		collision = collision || fields[relation.Name]
+		field := relation.LocalKey
+		if relation.Type == relationBelongsTo {
+			field = relation.ForeignKey
+		}
+		fields[field] = true
+	}
+	if !collision {
+		return rows
+	}
+	source := make([]map[string]any, len(rows))
+	for index, row := range rows {
+		keys := make(map[string]any, len(fields))
+		for field := range fields {
+			if value, exists := row[field]; exists {
+				keys[field] = value
+			}
+		}
+		source[index] = keys
+	}
+	return source
 }
 
 func collectRelationKeys(rows []map[string]interface{}, field string) ([]interface{}, error) {

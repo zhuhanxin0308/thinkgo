@@ -101,6 +101,7 @@ type appRegistrationState struct {
 	applicationServiceMu       sync.RWMutex
 	applicationServices        []*applicationServiceProvider
 	applicationServiceInFlight map[reflect.Type]struct{}
+	serviceBindings            map[*Service]applicationServiceBinding
 	providers                  providerLifecycle
 }
 

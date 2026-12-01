@@ -324,6 +324,40 @@ func TestLiveNeoStrictAndDetachDelete(t *testing.T) {
 		t.Skip("THINKGO_LIVE_NEO4J_* 未配置")
 	}
 	database := connectLiveNeo(t, config)
+	t.Run("本地时间空档", func(t *testing.T) {
+		const layout = "2006-01-02T15:04:05"
+		zone, civil := "America/New_York", "2026-03-08T02:30:00"
+		// SDK 用进程本地时区承载无时区值，选用解码时仍能无损传给框架的日历字段。
+		carrier, err := time.ParseInLocation(layout, civil, time.Local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if carrier.Format(layout) != civil {
+			zone, civil = "Pacific/Apia", "2011-12-30T12:00:00"
+		}
+		location, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previous := database.Location()
+		database.SetLocation(location)
+		t.Cleanup(func() { database.SetLocation(previous) })
+		label := liveResourceName("live_wall_clock")
+		t.Cleanup(func() {
+			if err := cleanupLiveNeo(database, label); err != nil {
+				t.Error(err)
+			}
+		})
+		query := "CREATE (n:`" + label + "` {at:localdatetime($at)})"
+		if err := executeLiveNeoWrite(database, query, map[string]any{"at": civil}); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"at", "*"} {
+			if _, err := database.Table(label).Field(field).Select(); !errors.Is(err, db.ErrInvalidDatabaseRow) {
+				t.Fatalf("真实本地时间的 %s 读取应报告空档: %v", field, err)
+			}
+		}
+	})
 	parentLabel := liveResourceName("bench_orm_parent")
 	childLabel := liveResourceName("bench_orm_child")
 	t.Cleanup(func() {

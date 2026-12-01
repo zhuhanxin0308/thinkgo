@@ -27,6 +27,50 @@ func TestWithMessagesKeepsAnIndependentInvocationSnapshot(t *testing.T) {
 	}
 }
 
+func TestNonNullPresenceOptionKeepsFieldSnapshot(t *testing.T) {
+	validator := NewValidator().SetRules(map[string]string{"metadata": "required", "description": "required"})
+	data := map[string]any{"metadata": map[string]any{}, "description": ""}
+	fields := []string{"metadata", ""}
+	original := WithNonNullPresenceFields(fields...)
+	check := func(t *testing.T, missing string, options ...Option) {
+		t.Helper()
+		result, err := validator.Validate(data, append([]Option{CollectAllErrors()}, options...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		violations := result.Violations()
+		if missing == "" {
+			if !result.Valid() {
+				t.Fatalf("合法空值被拒绝：%v", violations)
+			}
+		} else if len(violations) != 1 || violations[0].Rule != "required" || violations[0].Field != missing {
+			t.Fatalf("应只有 %s 违反必填规则，实际为 %v", missing, violations)
+		}
+	}
+	check(t, "description", original)
+
+	// 配置加载器复用同一底层切片，旧选项与重新构造的选项分别对应两批请求。
+	fields[0] = "description"
+	updated := WithNonNullPresenceFields(fields...)
+	check(t, "", original, updated)
+	check(t, "description", original)
+	for _, tt := range []struct {
+		name    string
+		missing string
+		options []Option
+	}{
+		{"旧配置", "description", []Option{original}},
+		{"新配置", "metadata", []Option{updated}},
+		{"重复旧配置", "description", []Option{original, original}},
+		{"合并两批字段", "", []Option{original, updated}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			check(t, tt.missing, tt.options...)
+		})
+	}
+}
+
 // TestValidateReturnsIsolatedConcurrentResults 验证共享验证器的每次调用都返回独立结果。
 func TestValidateReturnsIsolatedConcurrentResults(t *testing.T) {
 	validator := NewValidator().

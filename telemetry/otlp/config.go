@@ -327,5 +327,36 @@ func validateEndpoint(endpoint string) error {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return errors.New("telemetry.endpoint 只支持 http 或 https")
 	}
+	if !preservesCollectorPath(parsed) {
+		return errors.New("telemetry.endpoint 路径无法由当前 OTLP HTTP exporter 无损发送，请使用 Collector 支持的规范路径拼写")
+	}
 	return nil
+}
+
+func preservesCollectorPath(endpoint *url.URL) bool {
+	// SDK 只保存解码后的 Path，去除首尾空白后再构造请求。无路径时双方均发送 /。
+	request := url.URL{Path: strings.TrimSpace(endpoint.Path)}
+	escaped := endpoint.EscapedPath()
+	if escaped != request.EscapedPath() {
+		return false
+	}
+	raw := endpoint.RawPath
+	if raw == "" || escaped == raw {
+		return true
+	}
+	// 字面 UTF-8 等字符会使 net/url 整体放弃 RawPath，连同合法的 %2F 等一并丢弃。
+	// 已解析路径中的百分号必属于有效转义；保留其拼写，仅编码不能原样上网的字节。
+	for index := range len(raw) {
+		part := raw[index : index+1]
+		if part != "%" {
+			literal := url.URL{Path: part, RawPath: part}
+			part = literal.EscapedPath()
+		}
+		var matches bool
+		escaped, matches = strings.CutPrefix(escaped, part)
+		if !matches {
+			return false
+		}
+	}
+	return escaped == ""
 }

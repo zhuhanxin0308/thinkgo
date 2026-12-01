@@ -407,6 +407,37 @@ func TestNativeApplicationEnvironmentOverridesApplicationConfig(t *testing.T) {
 	}
 }
 
+// 项目配置与子应用缓存各自声明整值采样率，两个加载阶段均须采用同一环境小数。
+func TestNativeApplicationCachedTelemetryRatioUsesFrozenEnvironment(t *testing.T) {
+	base := t.TempDir()
+	writeTestAppConfigFiles(t, base)
+	writeNativeApplicationConfig(t, base, "index", "website")
+	if err := os.WriteFile(filepath.Join(base, "config", "telemetry.json"), []byte(`{"sample_ratio":1.0,"service_name":"project"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(base, "runtime", "index")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "config.json"), []byte(`{"telemetry":{"sample_ratio":0,"service_name":"child"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TELEMETRY_SAMPLE_RATIO", "0.125")
+	project := NewConsoleAppUninitialized(base)
+	t.Cleanup(func() { _ = project.Close() })
+	if err := project.RegisterApplications(func(*App) error { return nil }, ApplicationDefinition{Name: "index", Register: func(*App) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if err := project.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	root := project.ProjectConfig()["telemetry"].(map[string]any)
+	child := project.Config().GetMap("telemetry")
+	if root["service_name"] != "project" || child["service_name"] != "child" || root["sample_ratio"] != json.Number("0.125") || child["sample_ratio"] != root["sample_ratio"] {
+		t.Fatalf("项目源文件与子应用缓存的环境覆盖不一致：%v，%v", root, child)
+	}
+}
+
 // TestNativeApplicationRejectsInvalidEnvironmentForOverlayField 验证应用覆盖层
 // 新声明字段的环境类型错误会阻断初始化，而不是静默使用文件值。
 func TestNativeApplicationRejectsInvalidEnvironmentForOverlayField(t *testing.T) {

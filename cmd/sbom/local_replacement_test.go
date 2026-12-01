@@ -29,8 +29,8 @@ func TestLocalModuleDigestUsesSymlinkTargetAndExcludesGitMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 		after, err := digestLocalModule(dir)
-		if err != nil || before != after {
-			t.Errorf("Git 元数据不应改变源码摘要: %q, %q, %v", before, after, err)
+		if err != nil || before.sha256 != after.sha256 || before.hasOmissions || !after.hasOmissions {
+			t.Errorf("Git 元数据应列为省略项并保持归档摘要: %+v, %+v, %v", before, after, err)
 		}
 	})
 	t.Run("根目录链接", func(t *testing.T) {
@@ -42,15 +42,15 @@ func TestLocalModuleDigestUsesSymlinkTargetAndExcludesGitMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 		actual, err := digestLocalModule(link)
-		if err != nil || actual != before {
-			t.Errorf("通过链接计算的摘要应匹配实际源码: %q, %v", actual, err)
+		if err != nil || actual.sha256 != before.sha256 {
+			t.Errorf("通过链接计算的摘要应匹配实际源码: %+v, %v", actual, err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "module.go"), []byte("package lib\nconst Message = \"changed\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		after, err := digestLocalModule(link)
-		if err != nil || after == actual {
-			t.Errorf("修改链接目标源码应改变摘要: %q, %v", after, err)
+		if err != nil || after.sha256 == actual.sha256 {
+			t.Errorf("修改链接目标源码应改变摘要: %+v, %v", after, err)
 		}
 	})
 }
