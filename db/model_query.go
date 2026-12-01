@@ -167,7 +167,7 @@ func (mq *ModelQuery) FindMap() (map[string]interface{}, error) {
 	}
 	if len(mq.relations) > 0 {
 		rows := []map[string]interface{}{row}
-		if err := mq.loadRelations(rows, nil); err != nil {
+		if err := mq.loadRelations(rows); err != nil {
 			return nil, err
 		}
 		row = rows[0]
@@ -183,7 +183,8 @@ func (mq *ModelQuery) SelectMaps() ([]map[string]interface{}, error) {
 		return nil, err
 	}
 	if len(mq.relations) > 0 {
-		if err := mq.loadRelations(rows, nil); err != nil {
+		rows = separateRelationParents(rows)
+		if err := mq.loadRelations(rows); err != nil {
 			return nil, err
 		}
 	}
@@ -755,6 +756,35 @@ func (mq *ModelQuery) Lock(exclusive ...bool) *ModelQuery {
 // ==========================================
 // 关系预加载底层实现
 // ==========================================
+
+// loadRelations 对结果集执行关系预加载。
+func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
+	if mq == nil || mq.model == nil || len(rows) == 0 || len(mq.relations) == 0 {
+		return nil
+	}
+	mq.model.mu.RLock()
+	definitions := make(map[string]RelationDefinition, len(mq.model.relations))
+	for name, definition := range mq.model.relations {
+		definitions[name] = definition
+	}
+	mq.model.mu.RUnlock()
+	source := relationSourceRows(rows, mq.relations, definitions)
+	loaded := make(map[string]bool, len(mq.relations))
+	for _, relationName := range mq.relations {
+		if loaded[relationName] {
+			return fmt.Errorf("%w: 关联 %q 重复预加载", ErrInvalidRelation, relationName)
+		}
+		loaded[relationName] = true
+		relation, ok := definitions[relationName]
+		if !ok {
+			return fmt.Errorf("%w: 关联 %q 未定义", ErrInvalidRelation, relationName)
+		}
+		if err := mq.loadRelation(rows, source, relation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func detachMountedRelationRow(row map[string]interface{}, mounted map[uintptr]bool) (map[string]interface{}, error) {
 	if row == nil {

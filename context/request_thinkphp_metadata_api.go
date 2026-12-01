@@ -206,7 +206,9 @@ func (r *Request) Type() string {
 	return ""
 }
 
-// MimeType 合并资源类型定义。映射按原始键的字典序逐项应用，去除首尾空白后同名的后项覆盖前项。
+// MimeType 按名称和值注册单项，也可批量注册 map 中的字符串定义。
+// 批量更新按去除两端空白后的名称升序合并，同名按原始键升序合并，后者覆盖前者。
+// 已注册的类型保留原位置，依次注册单项可指定新类型的匹配优先级。
 func (r *Request) MimeType(arguments ...interface{}) *Request {
 	state := r.thinkPHPState()
 	if state == nil {
@@ -227,8 +229,11 @@ func (r *Request) MimeType(arguments ...interface{}) *Request {
 				}
 			}
 		}
-		slices.SortFunc(updates, func(left, right requestMIMEType) int {
-			return strings.Compare(left.name, right.name)
+		slices.SortFunc(updates, func(a, b requestMIMEType) int {
+			if order := strings.Compare(strings.TrimSpace(a.name), strings.TrimSpace(b.name)); order != 0 {
+				return order
+			}
+			return strings.Compare(a.name, b.name)
 		})
 	} else if len(arguments) == 2 {
 		name, nameOK := arguments[0].(string)

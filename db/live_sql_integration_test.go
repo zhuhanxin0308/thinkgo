@@ -279,6 +279,20 @@ func testLiveMySQLUnsignedBatch(t *testing.T) {
 
 // TestLivePostgreSQLQueryAndTransactionContract 验证真实 PostgreSQL 的 RETURNING、批量写入、类型映射、流式读取与事务语义。
 func TestLivePostgreSQLQueryAndTransactionContract(t *testing.T) {
+	t.Run("无时区时间读取", func(t *testing.T) {
+		database := connectLiveSQL(t, "pgsql")
+		checkWallClockSQLReads(t, database, liveSQLTableName())
+		location, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Fatal(err)
+		}
+		database.SetLocation(location)
+		rows, err := database.QueryContext(t.Context(), "SELECT TIMESTAMPTZ '2026-03-08 02:30:00.123456+00' AS at")
+		instant := time.Date(2026, time.March, 8, 2, 30, 0, 123456000, time.UTC)
+		if err != nil || len(rows) != 1 || rows[0]["at"] != instant.In(location) {
+			t.Fatalf("有偏移量的同一输入应保留绝对时刻: %v, %v", rows, err)
+		}
+	})
 	assertLiveSQLQueryAndTransactionContract(t, "pgsql")
 	t.Run("wildcard follows live schema", func(t *testing.T) {
 		database := connectLiveSQL(t, "pgsql")

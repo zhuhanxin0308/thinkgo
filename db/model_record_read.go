@@ -66,7 +66,7 @@ func (mq *ModelQuery) findRecordRow() (map[string]any, map[string]any, error) {
 		return nil, nil, err
 	}
 	if len(mq.relations) > 0 {
-		if err := mq.loadRelations([]map[string]any{row}, []map[string]any{raw}); err != nil {
+		if err := mq.loadRelations([]map[string]any{row}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -95,7 +95,8 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any) ([]map[string]any
 		}
 	}
 	if len(mq.relations) > 0 {
-		if err := mq.loadRelations(rows, raw); err != nil {
+		rows = separateRelationParents(rows)
+		if err := mq.loadRelations(rows); err != nil {
 			return nil, nil, err
 		}
 	}

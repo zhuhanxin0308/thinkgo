@@ -31,23 +31,54 @@ func TestContainerBudgetBeforeCopy(t *testing.T) {
 	}
 }
 
-func TestBudgetChargesImmutableDescendants(t *testing.T) {
+// 同一不可变数组处于公开字段、私有字段或映射的键值位置时，应有相同的展开成本。
+func TestBudgetIncludesImmutableDescendants(t *testing.T) {
 	type leaf struct{ code int }
-	value := [2]leaf{{1}, {2}}
-	// 同一分支含数组、两个结构和两个整数；每项标量映射键沿用容器成员的基础成本。
-	for _, input := range []any{
-		struct{ Data [2]leaf }{value}, struct{ data [2]leaf }{value},
-		map[int][2]leaf{0: value}, map[[2]leaf]int{value: 0},
+	data := [2]leaf{{1}, {2}}
+	for _, tc := range []struct {
+		value any
+		nodes int
+	}{
+		{struct{ Data int }{3}, 2},
+		{struct{ data int }{3}, 2},
+		{struct{ Data [2]leaf }{data}, 6},
+		{struct{ data [2]leaf }{data}, 6},
+		{map[int][2]leaf{0: data}, 6},
+		{map[[2]leaf]int{data: 0}, 6},
 	} {
-		const nodes = 6
-		budget := nodes - 1
-		if _, err := CopyAtWithBudget(input, 0, nil, &budget); !errors.Is(err, ErrNodeLimit) {
-			t.Errorf("%T 应因超预算拒绝: %v", input, err)
+		budget := tc.nodes - 1
+		if out, err := CopyAtWithBudget(tc.value, 0, nil, &budget); out != nil || !errors.Is(err, ErrUnsupportedValue) {
+			t.Errorf("少一个节点时应拒绝 %T: %v, %v", tc.value, out, err)
 		}
-		budget = nodes
-		got, err := CopyAtWithBudget(input, 0, nil, &budget)
-		if err != nil || budget != 0 || !reflect.DeepEqual(got, input) {
-			t.Errorf("%T 恰好达到预算应保持值与类型: 剩余=%d 错误=%v", input, budget, err)
+		budget = tc.nodes
+		out, err := CopyAtWithBudget(tc.value, 0, nil, &budget)
+		if err != nil || budget != 0 || !reflect.DeepEqual(out, tc.value) {
+			t.Errorf("恰好足够复制 %T 时应保留类型和值: 剩余 %d, %v", tc.value, budget, err)
+		}
+	}
+}
+
+// 反射图保留实际的接口层，已验证的映射键也遵循相同的递归规则。
+func TestBudgetPreservesReflectedInterfaceLayers(t *testing.T) {
+	type fields []any
+	for _, tc := range []struct {
+		value any
+		nodes int
+	}{
+		{nil, 1},
+		{fields{3, nil}, 4},
+		{struct{ Visible any }{3}, 3},
+		{struct{ hidden any }{3}, 3},
+		{map[any]int{3: 1}, 3},
+	} {
+		budget := tc.nodes - 1
+		if _, err := CopyAtWithBudget(tc.value, 0, nil, &budget); !errors.Is(err, ErrNodeLimit) {
+			t.Fatalf("%T 缺少一个节点应报告预算耗尽: %v", tc.value, err)
+		}
+		budget = tc.nodes
+		out, err := CopyAtWithBudget(tc.value, 0, nil, &budget)
+		if err != nil || budget != 0 || !reflect.DeepEqual(out, tc.value) {
+			t.Fatalf("%T 的接口层计数或值改变: 剩余 %d, %v", tc.value, budget, err)
 		}
 	}
 }

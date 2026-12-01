@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -23,8 +24,9 @@ const (
 
 // File 采用受管哈希路径、原子替换和稳定的操作系统文件锁。
 type File struct {
-	path     string
-	keyLocks [fileSessionLockShardCount]chan struct{}
+	path         string
+	keyLocksOnce sync.Once
+	keyLocks     [fileSessionLockShardCount]chan struct{}
 }
 
 // NewFile 创建并验证文件 Session 根目录。
@@ -51,15 +53,7 @@ func NewFile(path string) (*File, error) {
 	if err = restrictSessionPath(realPath, true); err != nil {
 		return nil, fmt.Errorf("%w: 限制目录权限失败: %v", ErrInvalidSessionPath, err)
 	}
-	return newFileDriver(filepath.Clean(realPath)), nil
-}
-
-func newFileDriver(path string) *File {
-	driver := &File{path: path}
-	for shard := range driver.keyLocks {
-		driver.keyLocks[shard] = make(chan struct{}, 1)
-	}
-	return driver
+	return &File{path: filepath.Clean(realPath)}, nil
 }
 
 // Read 与写入共享同一跨进程边界，避免身份复核观察到协作写者的中间替换。
@@ -244,38 +238,48 @@ func (f *File) sessionFilePath(id string) string {
 }
 
 func (f *File) mutationGuardPath(id string) string {
-	return f.shardGuardPath(fileSessionShard(id))
+	return f.shardGuardPath(fileSessionLockShard(id))
 }
 
 func (f *File) shardGuardPath(shard int) string {
 	return filepath.Join(f.path, fmt.Sprintf(".session-mutation-%02x.guard", shard))
 }
 
-func fileSessionShard(id string) int {
+func fileSessionLockShard(id string) int {
 	digest := sha256.Sum256([]byte(id))
 	return int(digest[0]) % fileSessionLockShardCount
 }
 
-// 本地门禁和内核锁共用一个获取期限，同一分片最多保留一个内核等待句柄。
 func (f *File) withCrossProcessLock(id string, operation func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fileSessionLockWait)
 	defer cancel()
-	return sessionGuardError(f.withMutationGuard(ctx, fileSessionShard(id), operation))
+	return sessionGuardError(f.withMutationGuard(ctx, fileSessionLockShard(id), operation))
 }
 
+// 每个本地分片只允许一个内核锁等待者，排队和内核等待共用同一获取期限。
+// 获得所有权后不再用该期限中断业务回调，退出时始终归还本地令牌。
 func (f *File) withMutationGuard(ctx context.Context, shard int, operation func() error) error {
-	gate := f.keyLocks[shard]
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.keyLocksOnce.Do(func() {
+		for index := range f.keyLocks {
+			f.keyLocks[index] = make(chan struct{}, 1)
+		}
+	})
+	lock := f.keyLocks[shard]
 	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	// WithGuard 在打开文件前再次检查期限，取消与门禁同时就绪也不会放行业务。
+	// WithGuard 会在打开文件前及取得内核锁后再次检查期限，避免取消竞争漏入回调。
 	return winfile.WithGuard(ctx, f.shardGuardPath(shard), operation)
 }
 
-// 全量操作固定按分片升序获取锁，所有等待共享一个截止时间，避免死锁和超时倍增。
+// 全量操作固定按分片升序获取本地和内核锁，全部获准后才执行读写。
+// 不再另设全局门禁，所有等待共享一个截止时间，避免死锁和超时倍增。
 func (f *File) withAllMutationGuards(operation func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fileSessionLockWait)
 	defer cancel()

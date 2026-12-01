@@ -96,6 +96,15 @@ func databaseSingleNodeValue(value any) bool {
 	return databaseScalarKind(typ.Kind()) || databaseTimeType(typ) || databaseByteSequence(typ)
 }
 
+func databaseSingleNodeValues(values []any) bool {
+	for _, value := range values {
+		if !databaseSingleNodeValue(value) {
+			return false
+		}
+	}
+	return true
+}
+
 func (state *databaseValueSnapshot) copy(value reflect.Value, depth int) (copied reflect.Value, copyErr error) {
 	if depth >= maxDatabaseValueDepth || state.remaining <= 0 {
 		return reflect.Value{}, fmt.Errorf("%w: 参数快照超过深度或节点预算", ErrInvalidQuery)

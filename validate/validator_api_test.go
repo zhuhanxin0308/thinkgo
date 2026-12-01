@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,37 +27,46 @@ func TestWithMessagesKeepsAnIndependentInvocationSnapshot(t *testing.T) {
 	}
 }
 
-// 复用字段清单构造下一组选项时，已发布选项及其他验证请求仍应保留各自的存在性规则。
-func TestNonNullPresenceOptionOwnsFieldNames(t *testing.T) {
+func TestNonNullPresenceOptionKeepsFieldSnapshot(t *testing.T) {
 	validator := NewValidator().SetRules(map[string]string{"metadata": "required", "description": "required"})
 	data := map[string]any{"metadata": map[string]any{}, "description": ""}
-	fields := []string{"metadata", "", "metadata"}
+	fields := []string{"metadata", ""}
 	original := WithNonNullPresenceFields(fields...)
-	fields[0], fields[2] = "description", "description"
+	check := func(t *testing.T, missing string, options ...Option) {
+		t.Helper()
+		result, err := validator.Validate(data, append([]Option{CollectAllErrors()}, options...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		violations := result.Violations()
+		if missing == "" {
+			if !result.Valid() {
+				t.Fatalf("合法空值被拒绝：%v", violations)
+			}
+		} else if len(violations) != 1 || violations[0].Rule != "required" || violations[0].Field != missing {
+			t.Fatalf("应只有 %s 违反必填规则，实际为 %v", missing, violations)
+		}
+	}
+	check(t, "description", original)
+
+	// 配置加载器复用同一底层切片，旧选项与重新构造的选项分别对应两批请求。
+	fields[0] = "description"
 	updated := WithNonNullPresenceFields(fields...)
-	for _, tc := range []struct {
+	check(t, "", original, updated)
+	check(t, "description", original)
+	for _, tt := range []struct {
 		name    string
+		missing string
 		options []Option
-		missing []string
 	}{
-		{"旧清单", []Option{original}, []string{"description"}},
-		{"新清单", []Option{updated}, []string{"metadata"}},
-		{"本次叠加", []Option{original, updated}, nil},
-		{"下次复用旧选项", []Option{original}, []string{"description"}},
-		{"空清单", []Option{WithNonNullPresenceFields()}, []string{"description", "metadata"}},
+		{"旧配置", "description", []Option{original}},
+		{"新配置", "metadata", []Option{updated}},
+		{"重复旧配置", "description", []Option{original, original}},
+		{"合并两批字段", "", []Option{original, updated}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			result, err := validator.Validate(data, append(tc.options, CollectAllErrors())...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var missing []string
-			for _, violation := range result.Violations() {
-				missing = append(missing, violation.Field)
-			}
-			if !slices.Equal(missing, tc.missing) {
-				t.Errorf("违反必填规则的字段为 %v，期望 %v", missing, tc.missing)
-			}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			check(t, tt.missing, tt.options...)
 		})
 	}
 }

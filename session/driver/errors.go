@@ -21,7 +21,7 @@ var (
 	ErrUnsafeSessionFile = errors.New("会话文件不安全")
 	// ErrSessionEntryTooLarge 表示单个 Session 文件超过驱动硬上限。
 	ErrSessionEntryTooLarge = errors.New("会话文件超过大小上限")
-	// ErrSessionLockTimeout 表示跨进程原子更新未能在限时内取得锁。
+	// ErrSessionLockTimeout 表示本地排队及内核锁等待未能在共同期限内取得全部所需锁。
 	ErrSessionLockTimeout = errors.New("会话文件锁超时")
 	// ErrInvalidSessionUpdate 表示原子更新回调为空。
 	ErrInvalidSessionUpdate = errors.New("会话原子更新回调非法")

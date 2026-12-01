@@ -37,6 +37,9 @@ func (store *DatabaseStore) WithMigrationReadLock(ctx context.Context, callback 
 
 // withMigrationSession 集中管理锁生命周期，便于验证主错误、解锁错误与会话失效语义。
 func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) (resultErr error) {
+	if store == nil {
+		return fmt.Errorf("%w: 迁移存储为空", ErrInvalidMigration)
+	}
 	bound := &DatabaseStore{
 		database:     store.database,
 		dialect:      store.dialect,
@@ -64,24 +67,6 @@ func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db
 		// 保存点成功回滚的业务错误仍需提交其已经持久化的 failed/applying journal。
 		return true, callbackErr
 	})
-}
-
-const (
-	recoveryUnconfirmed uint32 = iota
-	recoveryDurable
-	recoveryRolledBack
-)
-
-func (store *DatabaseStore) recoveryOutcome() uint32 {
-	if store == nil {
-		// 第三方目标可能借用调用方事务，即使没有实现 LockedStore。
-		return recoveryUnconfirmed
-	}
-	if store.sqliteLocked {
-		return store.sqliteOutcome.Load()
-	}
-	// 其他内置方言逐目标提交，后续协调锁的成败不改变结果。
-	return recoveryDurable
 }
 
 func (store *DatabaseStore) withMigrationReadSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) error {
@@ -133,9 +118,9 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 
 	safeSQLiteCommit := false
 	callbackReturned := false
-	// 只观察跨越本次 Runner 回调的写锁，装饰存储可在回调前后使用其它锁。
+	// 只观察跨越本次 Runner 回调的 SQLite 写锁，装饰存储可在回调前后使用其它锁。
 	observation, _ := ctx.Value(migrationResultKey{}).(*migrationResultObservation)
-	observe := !readOnly && observation != nil && !observation.returned.Load()
+	observe := observation != nil && !observation.returned.Load()
 	defer func() {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), migrationCleanupTimeout)
 		defer cancelCleanup()
@@ -146,15 +131,12 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 		}
 		releaseErr := locker.Release(cleanupCtx, commit)
 		if sqlite, ok := locker.(*sqliteMigrationLocker); ok {
-			if sqlite.committed {
-				store.sqliteOutcome.Store(recoveryDurable)
-			} else {
-				if !errors.Is(releaseErr, ErrMigrationOutcomeUnknown) {
-					store.sqliteOutcome.Store(recoveryRolledBack)
-				}
-				if observe && observation.returned.Load() {
-					observation.unconfirmed.Store(true)
-				}
+			if store.sqliteLocked && sqlite.committed {
+				// SQLite 释放锁时才知道写入是否持久化，回执只属于这次实际绑定的写会话。
+				store.sqliteCommitted.Store(true)
+			}
+			if observe && observation.returned.Load() && !sqlite.committed {
+				observation.unconfirmed.Store(true)
 			}
 		}
 		if releaseErr != nil {

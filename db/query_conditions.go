@@ -96,13 +96,5 @@ func detachBoundValues(args []any) error {
 // SQL 参数个数预算比快照节点预算更低。标量、时间和字节序列都各占一个节点，
 // 其他值仍须在下一次派生时按原有共享节点预算检查整个参数列表。
 func (q *Query) trackComplexArgs(args []any) {
-	if q.complexWhereArgs {
-		return
-	}
-	for _, value := range args {
-		if !databaseSingleNodeValue(value) {
-			q.complexWhereArgs = true
-			return
-		}
-	}
+	q.complexWhereArgs = q.complexWhereArgs || !databaseSingleNodeValues(args)
 }

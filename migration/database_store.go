@@ -27,18 +27,18 @@ const (
 
 // DatabaseStore 使用固定 SQL 会话、方言锁和 durable journal 持久化迁移状态。
 type DatabaseStore struct {
-	database      *db.DB
-	dialect       string
-	executor      Executor
-	session       db.PinnedSQLConnection
-	fencingToken  int64
-	sqliteLocked  bool
-	sqliteOutcome atomic.Uint32
-	savepointMu   sync.Mutex
-	savepointErr  error
-	schemaMu      sync.Mutex
-	appliedTimeMu sync.Mutex
-	lastAppliedAt time.Time
+	database        *db.DB
+	dialect         string
+	executor        Executor
+	session         db.PinnedSQLConnection
+	fencingToken    int64
+	sqliteLocked    bool
+	sqliteCommitted atomic.Bool
+	savepointMu     sync.Mutex
+	savepointErr    error
+	schemaMu        sync.Mutex
+	appliedTimeMu   sync.Mutex
+	lastAppliedAt   time.Time
 }
 
 // NewDatabaseStore 为受支持的 SQL 方言创建迁移存储。
@@ -117,7 +117,8 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 	}
 	query := "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, name ASC"
 	if store.dialect == "sqlite" {
-		query = "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, rowid ASC"
+		// 裸列保留驱动对合法时间和整数时间戳的解码；加号表达式同时提供 SQLite 原始存储值。
+		query = "SELECT name, checksum, batch, applied_at, +applied_at AS stored_time FROM " + migrationHistoryTable + " ORDER BY batch ASC, rowid ASC"
 	}
 	rows, err := store.activeExecutor().QueryContext(ctx, query)
 	if err != nil {
@@ -128,19 +129,18 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		name, nameErr := migrationText(migrationRowValue(row, "name"))
 		checksum, checksumErr := migrationText(migrationRowValue(row, "checksum"))
 		batch, batchErr := migrationInt64(migrationRowValue(row, "batch"))
-		appliedAt, appliedAtErr := migrationText(migrationRowValue(row, "applied_at"))
+		appliedAt, appliedAtErr := store.historyAppliedAt(row)
 		if nameErr != nil || checksumErr != nil || batchErr != nil || appliedAtErr != nil {
 			return nil, fmt.Errorf("%w: 第 %d 条迁移历史字段非法", ErrMigrationDrift, index+1)
 		}
 		history = append(history, History{Name: name, Checksum: checksum, Batch: batch, AppliedAt: appliedAt})
 	}
 	if store.dialect != "sqlite" {
-		// 无物理插入次序的方言继续使用迁移定义的名称次序作为次键。
+		// 没有物理插入次序的方言用迁移名称打破完整时间的平局。
 		slices.SortFunc(history, func(a, b History) int { return compareMigrationNames(a.Name, b.Name) })
 	}
 	incomplete := orderAppliedHistory(history)
 	if batches, _ := ctx.Value(rollbackBatchesKey{}).(int); batches > 0 && store.dialect != "sqlite" && len(incomplete) != 0 {
-		// 名称仅能打破完整时间的平局，不能代替丢失的应用次序。单条记录本身无须排序。
 		for end := len(history); end > 0 && batches > 0; batches-- {
 			batch := history[end-1].Batch
 			start := end - 1
@@ -154,6 +154,32 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		}
 	}
 	return history, nil
+}
+
+func (store *DatabaseStore) historyAppliedAt(row map[string]any) (string, error) {
+	value := migrationRowValue(row, "applied_at")
+	if at, ok := value.(time.Time); ok && at.IsZero() {
+		switch store.dialect {
+		case "mysql":
+			// MySQL TIMESTAMP 不能表示公元一年；驱动把旧库零日期解码成 Go 零时间。
+			return "", nil
+		case "sqlite":
+			// 驱动把无法解析的 DATETIME 文本也解码为零时间。仅在这里重读原文，整数仍沿用驱动解码。
+			if raw, ok := migrationRowValue(row, "stored_time").(string); ok {
+				source := strings.TrimSuffix(raw, "Z")
+				if parsed, ok := parseHistoryAppliedAt(source); ok {
+					return parsed.UTC().Format(time.RFC3339Nano), nil
+				}
+				for _, layout := range []string{time.DateOnly, "2006-01-02 15:04", "2006-01-02T15:04"} {
+					if parsed, err := time.Parse(layout, source); err == nil {
+						return parsed.UTC().Format(time.RFC3339Nano), nil
+					}
+				}
+				return raw, nil
+			}
+		}
+	}
+	return migrationText(value)
 }
 
 // Apply 在逐迁移事务中执行 Up，并仅在成功后写入历史。

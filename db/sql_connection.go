@@ -618,10 +618,11 @@ func walkSQLRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallClock b
 		}
 		entry := make(map[string]interface{}, len(columns))
 		for index, column := range columns {
-			entry[column], err = cloneScannedColumnValue(values[index], columnTypes, index, location, naiveTimeAsWallClock)
+			value, err := cloneScannedColumnValue(values[index], columnTypes, index, location, naiveTimeAsWallClock)
 			if err != nil {
-				return fmt.Errorf("读取列 %q 失败: %w", column, err)
+				return err
 			}
+			entry[column] = value
 		}
 		if !callback(entry) {
 			break
@@ -689,11 +690,11 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 			}
 			fieldValue, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
 			if err != nil {
-				return nil, fmt.Errorf("读取列 %q 失败: %w", field, err)
+				return nil, err
 			}
 			keyValue, err := cloneScannedColumnValue(values[keyIndex], columnTypes, keyIndex, location, naiveTimeAsWallClock)
 			if err != nil {
-				return nil, fmt.Errorf("读取列 %q 失败: %w", key, err)
+				return nil, err
 			}
 			if keyValue == nil {
 				return nil, fmt.Errorf("%w: 第 %d 行缺少 key 或目标字段", ErrInvalidDatabaseRow, rowIndex)
@@ -724,7 +725,7 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 		}
 		value, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
 		if err != nil {
-			return nil, fmt.Errorf("读取列 %q 失败: %w", field, err)
+			return nil, err
 		}
 		resultList = append(resultList, value)
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
 )
@@ -56,5 +57,29 @@ func TestRollbackRejectsUnorderedDatabaseBatchBeforeAnyDown(t *testing.T) {
 	result, err = runner.Rollback(t.Context(), 1)
 	if err != nil || !slices.Equal(result.Names, []string{latest}) || len(session.history) != 2 {
 		t.Fatalf("只有一项的新批次应能独立回滚：%+v，错误 %v，历史 %v", result, err, session.history)
+	}
+}
+
+// MySQL 的零日期可被驱动返回为 Go 零时间；它不是该方言 TIMESTAMP 的合法时刻。
+func TestRollbackRejectsMySQLDriverZeroDate(t *testing.T) {
+	session := newStatefulMigrationSQLSession("mysql")
+	session.tables[migrationHistoryTable] = true
+	session.tables[migrationJournalTable] = true
+	session.tables[migrationFenceTable] = true
+	registry := NewRegistry()
+	for _, name := range []string{firstRecoveryName, secondRecoveryName} {
+		if err := registry.Register(mustMigration(t, name, firstChecksum)); err != nil {
+			t.Fatal(err)
+		}
+		session.history[name] = inMemoryHistoryRow{name: name, checksum: firstChecksum, batch: 1, appliedAt: time.Time{}}
+	}
+	base := &DatabaseStore{database: db.NewDB(nil), dialect: session.dialect, executor: session}
+	runner, err := NewRunner(registry, struct{ Store }{base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Rollback(t.Context(), 1)
+	if !errors.Is(err, ErrMigrationDrift) || len(result.Names) != 0 || len(session.history) != 2 {
+		t.Fatalf("旧库的零日期无法证明回滚次序：%v，%v，历史 %v", result, err, session.history)
 	}
 }

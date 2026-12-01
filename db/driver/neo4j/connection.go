@@ -279,7 +279,7 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 				}
 				value, err := normalizeNeo4jValueInLocation(record.Values[column], location)
 				if err != nil {
-					return nil, fmt.Errorf("Neo4j 第 %d 行字段 %q: %w", index, key, err)
+					return nil, err
 				}
 				row[key] = value
 			}
@@ -295,7 +295,7 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 		}
 		row, err := normalizeNeo4jMapInLocation(node.Props, c.Location())
 		if err != nil {
-			return nil, fmt.Errorf("Neo4j 第 %d 行: %w", index, err)
+			return nil, err
 		}
 		rows = append(rows, row)
 	}
@@ -311,7 +311,7 @@ func normalizeNeo4jMapInLocation(source map[string]interface{}, location *time.L
 	for key, value := range source {
 		converted, err := normalizeNeo4jValueInLocation(value, location)
 		if err != nil {
-			return nil, fmt.Errorf("属性 %q: %w", key, err)
+			return nil, err
 		}
 		result[key] = converted
 	}
@@ -347,7 +347,7 @@ func normalizeNeo4jValueInLocation(value interface{}, location *time.Location) (
 		for index, item := range typed {
 			converted, err := normalizeNeo4jValueInLocation(item, location)
 			if err != nil {
-				return nil, fmt.Errorf("元素 %d: %w", index, err)
+				return nil, err
 			}
 			result[index] = converted
 		}

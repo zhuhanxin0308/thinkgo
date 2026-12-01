@@ -410,7 +410,7 @@ func moduleComponent(module moduleInfo) (component, error) {
 	}
 	source := module
 	properties := make([]property, 0, 4)
-	localDigest := ""
+	var localDigest localArchiveDigest
 	if module.Replace != nil {
 		if strings.TrimSpace(module.Replace.Path) == "" {
 			return component{}, fmt.Errorf("模块 %q 的替换路径为空", originalPath)
@@ -459,11 +459,19 @@ func moduleComponent(module moduleInfo) (component, error) {
 		PURL:       purl,
 		Properties: properties,
 	}
-	if localDigest != "" {
-		// 本地源码没有已发布版本；依赖图使用包含源码摘要的独立引用。
+	if localDigest.sha256 != "" {
+		// 依赖图沿用归档文件集的摘要引用，清单另行标明摘要范围。
 		result.PURL = ""
-		result.BomRef = "urn:thinkgo:go-module:" + path + ":sha256:" + localDigest
-		result.Hashes = []componentHash{{Algorithm: "SHA-256", Content: localDigest}}
+		result.BomRef = "urn:thinkgo:go-module:" + path + ":sha256:" + localDigest.sha256
+		result.Hashes = []componentHash{{Algorithm: "SHA-256", Content: localDigest.sha256}}
+		result.Properties = append(result.Properties, property{Name: "go.module.hash.scope", Value: "go-module-archive-files"})
+		if localDigest.hasOmissions {
+			// 省略项可能是版本库元数据，也可能参与构建；归档枚举不判断编译器使用了哪些输入。
+			result.Properties = append(result.Properties,
+				property{Name: "go.module.local.tree.coverage", Value: "incomplete"},
+				property{Name: "go.module.build.inputs", Value: "unverified"},
+			)
+		}
 	}
 	return result, nil
 }

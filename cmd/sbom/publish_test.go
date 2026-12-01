@@ -97,15 +97,20 @@ func TestWriteJSONConcurrentPublication(t *testing.T) {
 	assertNoSBOMTemporaryFiles(t, output)
 }
 
+// symlinkPermissionError 识别系统拒绝创建链接的权限错误。
+func symlinkPermissionError(err error) bool {
+	// Windows SDK 的 ERROR_PRIVILEGE_NOT_HELD：未开启开发者模式时缺少符号链接权限。
+	const windowsPrivilegeNotHeld = syscall.Errno(1314)
+	return errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld)
+}
+
 // TestWriteJSONPreservesDanglingSymlink 验证目标名称已占用时不能覆盖，即使链接目标尚不存在。
 func TestWriteJSONPreservesDanglingSymlink(t *testing.T) {
 	root := t.TempDir()
 	output := filepath.Join(root, "bom.json")
 	missing := filepath.Join(root, "missing")
 	if err := os.Symlink(missing, output); err != nil {
-		// Windows SDK 的 ERROR_PRIVILEGE_NOT_HELD：未开启开发者模式时缺少符号链接权限。
-		const windowsPrivilegeNotHeld = syscall.Errno(1314)
-		if errors.Is(err, os.ErrPermission) || runtime.GOOS == "windows" && errors.Is(err, windowsPrivilegeNotHeld) {
+		if symlinkPermissionError(err) {
 			t.Skip("当前环境不允许创建符号链接")
 		}
 		t.Fatal(err)

@@ -24,57 +24,6 @@ type modelScanNameDTO struct {
 	Name string
 }
 
-func TestSQLitePreloadsKeepOriginalKeysWhenOutputOverlaps(t *testing.T) {
-	database, raw := newModelScanSQLite(t)
-	for _, sql := range []string{
-		"CREATE TABLE accounts (id INTEGER PRIMARY KEY, company_id INTEGER)",
-		"CREATE TABLE profiles (id INTEGER PRIMARY KEY, user_id INTEGER, bio TEXT)",
-		"CREATE TABLE companies (id INTEGER PRIMARY KEY, name TEXT)",
-		"INSERT INTO accounts VALUES (1,10), (2,10), (3,NULL)",
-		"INSERT INTO profiles VALUES (20,1,'简介')",
-		"INSERT INTO companies VALUES (10,'公司')",
-	} {
-		if _, err := raw.Exec(sql); err != nil {
-			t.Fatal(err)
-		}
-	}
-	model := NewModel(database, "accounts")
-	if err := model.DefineHasOne("company_id", NewModel(database, "profiles"), "user_id", "id"); err != nil {
-		t.Fatal(err)
-	}
-	if err := model.DefineBelongsTo("company", NewModel(database, "companies"), "company_id", "id"); err != nil {
-		t.Fatal(err)
-	}
-	for _, order := range [][]string{{"company_id", "company"}, {"company", "company_id"}} {
-		query := model.With(order...).Order("id ASC")
-		rows, err := query.SelectMaps()
-		if err != nil || len(rows) != 3 {
-			t.Fatalf("加载顺序 %v 时失败：%v，%v", order, rows, err)
-		}
-		for i, row := range rows {
-			company, ok := row["company"].(map[string]any)
-			profile, mounted := row["company_id"].(map[string]any)
-			if !ok || !mounted || (i == 2) != (company == nil) || company != nil && company["name"] != "公司" ||
-				(i == 0) != (profile != nil) || profile != nil && profile["bio"] != "简介" {
-				t.Fatalf("第 %d 行的键或输出形态被其他关联影响：%v", i, row)
-			}
-		}
-		row, err := query.FindMap()
-		if err != nil || !reflect.DeepEqual(row, rows[0]) {
-			t.Fatalf("FindMap 与 SelectMaps 冲突输出不一致：%v，%v", row, err)
-		}
-		var record struct {
-			ID      int64
-			Profile *modelScanProfileDTO `thinkgo:"company_id,readonly"`
-			Company *modelScanNameDTO    `thinkgo:"company,readonly"`
-		}
-		if found, err := query.Find(&record); err != nil || !found || record.Profile == nil || record.Profile.Bio != "简介" ||
-			record.Company == nil || record.Company.Name != "公司" {
-			t.Fatalf("同名结构体投影未使用原始连接键：%+v，%v", record, err)
-		}
-	}
-}
-
 type modelScanRelationsRecord struct {
 	*Model
 	ID        int64

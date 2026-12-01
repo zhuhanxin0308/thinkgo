@@ -72,20 +72,22 @@ func appendPredicateNode(nodes []PredicateNode, connector string, node Predicate
 }
 
 func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (string, []interface{}, error) {
-	return renderPredicateNode(node, builder, true, dialects...)
+	return renderPredicateNodeSQL(node, builder, true, dialects...)
 }
 
-// 只重绘 SQL 时，叶子可以只读已验证的快照，布尔组无需收集子树的绑定。
-func renderPredicateNode(node PredicateNode, builder Builder, bind bool, dialects ...string) (string, []interface{}, error) {
+// 只重绘 SQL 时可直接读取已保存的单节点值。复杂参数列表仍按原快照规则校验整组预算。
+func renderPredicateNodeSQL(node PredicateNode, builder Builder, bind bool, dialects ...string) (string, []interface{}, error) {
 	values := node.Values
 	var bindings []interface{}
-	if bind {
-		cloned, err := cloneDatabaseValues(values)
+	if bind || len(values) > maxDatabaseValueNodes || !databaseSingleNodeValues(values) {
+		var err error
+		values, err = cloneDatabaseValues(values)
 		if err != nil {
 			return "", nil, err
 		}
-		values = cloned
-		bindings = cloned
+		if bind {
+			bindings = values
+		}
 	}
 	var quote func(string) string
 	if builder != nil {
@@ -100,21 +102,19 @@ func renderPredicateNode(node PredicateNode, builder Builder, bind bool, dialect
 		return "1 = 0", nil, nil
 	case PredicateBoolean:
 		clauses := make([]string, 0, len(node.Children))
-		var values []interface{}
+		var childBindings []interface{}
 		for _, child := range node.Children {
-			clause, args, err := renderPredicateNode(child, builder, bind, dialects...)
+			clause, args, err := renderPredicateNodeSQL(child, builder, bind, dialects...)
 			if err != nil {
 				return "", nil, err
 			}
 			clauses = append(clauses, clause)
-			if bind {
-				values = append(values, args...)
-			}
+			childBindings = append(childBindings, args...)
 		}
 		if len(clauses) == 0 {
 			return "", nil, fmt.Errorf("%w: 条件组不能为空", ErrInvalidQuery)
 		}
-		return "(" + strings.Join(clauses, " "+node.Operator+" ") + ")", values, nil
+		return "(" + strings.Join(clauses, " "+node.Operator+" ") + ")", childBindings, nil
 	case PredicateColumn:
 		right := node.RightField
 		if quote != nil {

@@ -31,31 +31,50 @@ func TestDynamicContainerBudgetBeforeAllocation(t *testing.T) {
 	}
 }
 
-func TestConfigSnapshotLogicalNodeBudget(t *testing.T) {
-	// 根和三个叶子恰好四个节点，表示形式不能改变同一列表的容量。
-	for _, value := range []any{[]any{1, 2, 3}, []int{1, 2, 3}, []any{nil, nil, nil}, []any{[1]int{1}, nil}} {
-		for _, budget := range []int{3, 4} {
-			normalizer := configInputNormalizer{remaining: budget}
-			result, err := normalizer.normalize(value, 0, "$")
-			if budget == 3 {
-				if !errors.Is(err, ErrConfigUnsupportedValue) {
-					t.Fatalf("%T 超过预算未被拒绝: %v", value, err)
-				}
-			} else if err != nil || !reflect.DeepEqual(result, value) || normalizer.remaining != 0 {
-				t.Fatalf("%T 恰好达到预算应成功: 剩余=%d 错误=%v", value, normalizer.remaining, err)
+// 同一份平坦配置经动态或强类型入口写入时，根和每个整数或 nil 各占一个节点。
+func TestSetChargesEachInputNodeOnce(t *testing.T) {
+	count := snapshot.MaxNodes - 1
+	dynamic := make([]any, count)
+	for i := range dynamic {
+		dynamic[i] = i
+	}
+	for _, tc := range []struct {
+		name   string
+		fits   any
+		excess any
+	}{
+		{"动态整数", dynamic, append(dynamic, count)},
+		{"强类型整数", make([]int, count), make([]int, count+1)},
+		{"空成员", make([]any, count), make([]any, count+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			if err := cfg.Set("samples", tc.fits); err != nil {
+				t.Fatalf("恰好达到节点上限的配置应可写入: %v", err)
 			}
+			if err := cfg.Set("samples", tc.excess); !errors.Is(err, ErrConfigSnapshotNodeLimit) || !errors.Is(err, ErrConfigUnsupportedValue) || !reflect.DeepEqual(cfg.Get("samples"), tc.fits) {
+				t.Errorf("多一个节点应拒绝整次更新并保留原配置: %v", err)
+			}
+		})
+	}
+}
+
+// 动态共享分支按展开次数计费，反射分支也必须使用同一个剩余预算。
+func TestConfigMixedBranchBudget(t *testing.T) {
+	shared := map[string]any{"items": []int{1, 2}}
+	graph := []any{shared, shared}
+	const nodes = 1 + 2*(1+1+2)
+	for _, budget := range []int{nodes - 1, nodes} {
+		n := configInputNormalizer{remaining: budget}
+		out, err := n.normalize(graph, 0, "$")
+		if budget < nodes {
+			if !errors.Is(err, ErrConfigUnsupportedValue) {
+				t.Fatalf("两次展开同一分支应消耗两份预算: %v", err)
+			}
+			continue
 		}
-	}
-	cfg := NewConfig()
-	value := make([]int, snapshot.MaxNodes-1)
-	if err := cfg.Set("samples", value); err != nil {
-		t.Fatalf("公开入口必须接受恰好达到快照预算的列表: %v", err)
-	}
-	type large [snapshot.MaxNodes]byte
-	for _, tooLarge := range []any{append(value, 1), struct{ hidden large }{}, map[large]int{{}: 1}} {
-		err := cfg.Set("samples", tooLarge)
-		if !errors.Is(err, ErrConfigUnsupportedValue) || !errors.Is(err, snapshot.ErrNodeLimit) || !reflect.DeepEqual(cfg.Get("samples"), value) {
-			t.Fatalf("%T 被拒绝后应保留已发布的完整列表: %v", tooLarge, err)
+		if err != nil || n.remaining != 0 || !reflect.DeepEqual(out, graph) {
+			t.Fatalf("混合分支未准确消耗 %d 个节点: 剩余 %d, %v", nodes, n.remaining, err)
 		}
 	}
 }
