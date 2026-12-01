@@ -195,7 +195,7 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 		if len(fields) != 0 {
 			return fmt.Errorf("%w: 新记录请使用 Save 或 Create 创建", ErrInvalidModel)
 		}
-		return m.insertOwnedRecord(r)
+		return m.insertOwnedRecord(r, current)
 	}
 	if err := m.validateRecordIdentity(r, current); err != nil {
 		return err
@@ -266,11 +266,7 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 	return nil
 }
 
-func (m *Model) insertOwnedRecord(r *modelRecord) error {
-	before, err := snapshotModelFields(r.owner)
-	if err != nil {
-		return err
-	}
+func (m *Model) insertOwnedRecord(r *modelRecord, before map[string]any) error {
 	binding, _, err := m.findPrimaryKeyBinding(r.owner)
 	if err != nil {
 		return err

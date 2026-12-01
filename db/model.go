@@ -685,10 +685,11 @@ func (m *Model) Create(v interface{}) error {
 		if r.persisted {
 			return fmt.Errorf("%w: 记录已经创建", ErrInvalidModel)
 		}
-		if _, err := snapshotModelFields(r.owner); err != nil {
+		before, err := snapshotModelFields(r.owner)
+		if err != nil {
 			return err
 		}
-		return writer.insertOwnedRecord(r)
+		return writer.insertOwnedRecord(r, before)
 	}
 	if err := m.operationReady(); err != nil {
 		return err

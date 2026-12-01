@@ -18,7 +18,11 @@ func (m *Model) dispatchBeforeEvent(eventType ModelEventType, data map[string]in
 	if err != nil {
 		return nil, false, err
 	}
-	for _, callback := range m.eventSnapshot(eventType) {
+	callbacks := m.eventSnapshot(eventType)
+	if len(callbacks) == 0 {
+		return current, true, nil
+	}
+	for _, callback := range callbacks {
 		payload, err := cloneDatabaseMap(current)
 		if err != nil {
 			return nil, false, err
