@@ -16,8 +16,9 @@ type jsonTimeProjection struct {
 }
 
 type jsonTimeEncoding struct {
-	path   map[jsonTimeVisit]bool
-	copies map[jsonTimeVisit]reflect.Value
+	path           map[jsonTimeVisit]bool
+	copies         map[jsonTimeVisit]reflect.Value
+	omitEmptyGoVal bool
 }
 
 type jsonTimeFieldView struct {
@@ -26,12 +27,9 @@ type jsonTimeFieldView struct {
 	private bool
 }
 
-func (p jsonTimeProjection) root() jsonTimeFieldView {
-	copies := maps.Clone(p.copies)
-	if copies == nil {
-		copies = make(map[jsonTimeVisit]reflect.Value)
-	}
-	return jsonTimeFieldView{p.value, &jsonTimeEncoding{make(map[jsonTimeVisit]bool), copies}, false}
+func (p jsonTimeProjection) root(omitEmptyGoVal bool) jsonTimeFieldView {
+	state := &jsonTimeEncoding{path: make(map[jsonTimeVisit]bool), copies: maps.Clone(p.copies), omitEmptyGoVal: omitEmptyGoVal}
+	return jsonTimeFieldView{p.value, state, false}
 }
 
 func (view jsonTimeFieldView) child(v reflect.Value, crosses bool) jsonTimeFieldView {
@@ -157,7 +155,7 @@ func jsonTimeVisible(f reflect.StructField) bool {
 }
 
 func (v jsonTimeProjection) MarshalJSON() ([]byte, error) {
-	return v.root().MarshalJSON()
+	return v.root(true).MarshalJSON()
 }
 
 func (v jsonTimeFieldView) MarshalJSON() ([]byte, error) {
@@ -174,7 +172,7 @@ func (view *jsonTimeOmitView) IsZero() bool {
 	if (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && v.IsNil() {
 		return true
 	}
-	t := reflect.TypeFor[interface{ IsZero() bool }]()
+	t := jsonTimeIsZeroType
 	if v.Type().Implements(t) && v.CanInterface() {
 		if v.Kind() == reflect.Interface && v.Elem().Kind() == reflect.Pointer && v.Elem().IsNil() {
 			return true
@@ -252,6 +250,42 @@ func (view jsonTimeFieldView) normalized() reflect.Value {
 	return view.value
 }
 
+// 私有提升字段和公开接口可能引用同一对象。IsZero 和后续编码必须看到同一接收者。
+func (view jsonTimeFieldView) sharedOmissionReceiver() jsonTimeFieldView {
+	v := view.value
+	if !view.private || !v.CanInterface() {
+		return view
+	}
+	receiver := v
+	if v.Kind() == reflect.Interface {
+		receiver = v.Elem()
+	}
+	if receiver.Kind() != reflect.Pointer || receiver.IsNil() || !receiver.Type().Implements(jsonTimeIsZeroType) {
+		return view
+	}
+	// 不透明业务编码器在公开路径使用原接收者，私有路径也必须把同一对象交还它。
+	if usesJSONTimeEncoder(receiver) {
+		return view
+	}
+	// 可回退的流式方法优先复用已存在的公开副本；仅私有可见时，由方法决定原始时间的表示。
+	stream := jsonTimeCanStream(receiver.Type().Elem())
+	key, _ := jsonTimeReference(receiver)
+	copy, exists := view.state.copies[key]
+	if !exists {
+		if stream {
+			return view
+		}
+		copy = normalizeJSONTimeValue(receiver, view.state.copies, false)
+	}
+	if v.Kind() == reflect.Interface {
+		// 保留静态接口的方法集，避免 any 字段的省略条件获得动态类型的 IsZero。
+		v = reflect.New(v.Type()).Elem()
+		v.Set(copy)
+		copy = v
+	}
+	return jsonTimeFieldView{copy, view.state, stream}
+}
+
 func (view jsonTimeFieldView) native() any {
 	v := view.value
 	normalized := view.normalized()
@@ -286,7 +320,7 @@ func jsonTimeOmits(tag reflect.StructTag, probe reflect.Value) bool {
 	if tag.Get("json") == "" {
 		return false
 	}
-	t := reflect.StructOf([]reflect.StructField{{Name: "Field", Tag: tag, Type: probe.Type()}})
+	t := reflect.StructOf([]reflect.StructField{{Name: "Field", Tag: jsonTimeProbeTag(tag), Type: probe.Type()}})
 	v := reflect.New(t).Elem()
 	v.Field(0).Set(probe)
 	wire, err := json.Marshal(v.Interface())
@@ -305,7 +339,7 @@ func (s *jsonTimeSchema) fill(dst reflect.Value, view jsonTimeFieldView) {
 			out = out.Elem()
 		}
 		out = out.Field(0)
-		child := view.child(v, member.private)
+		child := view.child(v, member.private).sharedOmissionReceiver()
 		switch {
 		case member.mapIn:
 			if v.Kind() == reflect.Pointer {
@@ -319,7 +353,8 @@ func (s *jsonTimeSchema) fill(dst reflect.Value, view jsonTimeFieldView) {
 			}
 			out.Set(child.projectMap())
 		case out.Type() == reflect.TypeFor[*jsonTimeOmitView]():
-			empty := member.omit && jsonTimeEmpty(v)
+			// 旧模式按 Go 值判空，新模式则由实际编码器判断 JSON 值是否为空。
+			empty := view.state.omitEmptyGoVal && member.omit && jsonTimeEmpty(v)
 			if !empty || member.zeroFirst {
 				out.Set(reflect.ValueOf(&jsonTimeOmitView{child, empty}))
 			}

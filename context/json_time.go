@@ -9,6 +9,7 @@ var (
 	jsonTimeType        = reflect.TypeOf(time.Time{})
 	jsonTimePointerType = reflect.TypeOf((*time.Time)(nil))
 	jsonTimeBytesType   = reflect.TypeFor[[]byte]()
+	jsonTimeIsZeroType  = reflect.TypeFor[interface{ IsZero() bool }]()
 )
 
 type jsonTimeVisit struct {
@@ -23,7 +24,8 @@ func NormalizeJSONTimes(value interface{}) interface{} {
 	source := reflect.ValueOf(value)
 	project := source.IsValid() && mayProjectJSONTime(source.Type()) && requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), false, false)
 	var copies map[jsonTimeVisit]reflect.Value
-	if containsJSONTime(source, make(map[jsonTimeVisit]struct{}), false) {
+	// 一旦需要投影，公开路径也要进入同一份快照；标准库可能整段接管其中的切片或映射。
+	if project || containsJSONTime(source, make(map[jsonTimeVisit]struct{}), false) {
 		copies = make(map[jsonTimeVisit]reflect.Value)
 		normalized := normalizeJSONTimeValue(source, copies, false)
 		value = normalized.Interface()
@@ -168,7 +170,15 @@ func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]refle
 		if cloned, exists := visited[visit]; exists {
 			return cloned
 		}
-		clone := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		length, capacity := value.Len(), value.Len()
+		if length < value.Cap() && reflect.PointerTo(value.Type()).Implements(jsonTimeIsZeroType) {
+			// 具名切片的 IsZero 可以合法读到底层容量，保留这些元素供业务判定。
+			capacity = value.Cap()
+		}
+		clone := reflect.MakeSlice(value.Type(), length, capacity)
+		if capacity > length {
+			reflect.Copy(clone.Slice(length, capacity), value.Slice(length, capacity))
+		}
 		visited[visit] = clone
 		if value.Type() == jsonTimeBytesType {
 			reflect.Copy(clone, value)

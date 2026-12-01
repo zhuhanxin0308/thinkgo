@@ -48,7 +48,8 @@ func skipsNamedPrivateJSONTimeField(f reflect.StructField) bool {
 
 // 流式委托保留当前编码栈，所以业务编码器看到的路径与原结构完全相同。
 func (v jsonTimeProjection) MarshalJSONTo(e *jsontext.Encoder) error {
-	return v.root().MarshalJSONTo(e)
+	legacyOmit, _ := jsonv2.GetOption(e.Options(), json.OmitEmptyWithLegacySemantics)
+	return v.root(legacyOmit).MarshalJSONTo(e)
 }
 
 func (v jsonTimeFieldView) MarshalJSONTo(e *jsontext.Encoder) error {

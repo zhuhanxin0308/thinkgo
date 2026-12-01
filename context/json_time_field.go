@@ -3,6 +3,7 @@ package context
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -14,6 +15,19 @@ type jsonTimeFieldTag struct {
 }
 
 var jsonTimeFieldExpansion sync.Map
+
+// format 必须是最后一个标签选项，由活动编码器按业务字段类型解释。
+// 名称和省略探测使用不同的标记类型，只保留这些探测所需的选项。
+func jsonTimeProbeTag(tag reflect.StructTag) reflect.StructTag {
+	prefix, _, found := strings.Cut(tag.Get("json"), ",format:")
+	if !found {
+		return tag
+	}
+	if prefix == "-" {
+		prefix = "-,"
+	}
+	return reflect.StructTag("json:" + strconv.Quote(prefix))
+}
 
 // 展开的结构字段直接贡献子字段，不会以一个独立值调用自己的编码器。
 func expandsJSONTimeField(field reflect.StructField) bool {
