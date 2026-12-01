@@ -164,9 +164,87 @@ func numberRoundTrips(number json.Number, value float64) bool {
 		}
 		return !strings.ContainsAny(mantissa, "123456789")
 	}
-	original, validOriginal := new(big.Rat).SetString(number.String())
-	exported, validExported := new(big.Rat).SetString(string(encoded))
-	return validOriginal && validExported && original.Cmp(exported) == 0
+	return canonicalDecimal(number.String()) == canonicalDecimal(string(encoded))
+}
+
+// 仅处理已解码的合法 JSON 数字。系数去掉首尾零，指数只按原文字数存储，不展开十的幂。
+func canonicalDecimal(number string) string {
+	mantissa, exponent := number, ""
+	if i := strings.IndexAny(number, "eE"); i >= 0 {
+		mantissa, exponent = number[:i], number[i+1:]
+	}
+	mantissa, negative := strings.CutPrefix(mantissa, "-")
+	integer, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(integer+fraction, "0")
+	if digits == "" {
+		return "0"
+	}
+	coefficient := strings.TrimRight(digits, "0")
+	var power big.Int
+	if exponent != "" {
+		power.SetString(exponent, 10)
+	}
+	power.Add(&power, big.NewInt(int64(len(digits)-len(coefficient)-len(fraction))))
+	if negative {
+		coefficient = "-" + coefficient
+	}
+	return coefficient + "e" + power.String()
+}
+
+// 一般组件按原序列化内容直接比较。只有写法不同时才比较标准数值断言和默认值，
+// 示例、扩展、规则原文及其他业务字段继续按原内容比较。
+func sameSchemaComponent(first, next *openapi3.SchemaRef) (bool, error) {
+	a, err := json.Marshal(first)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(next)
+	if err != nil || bytes.Equal(a, b) {
+		return err == nil, err
+	}
+	var x, y any
+	for _, item := range []struct {
+		wire   []byte
+		target *any
+	}{{a, &x}, {b, &y}} {
+		decoder := json.NewDecoder(bytes.NewReader(item.wire))
+		decoder.UseNumber()
+		if err := decoder.Decode(item.target); err != nil {
+			return false, err
+		}
+		normalizeComponentNumbers(*item.target)
+	}
+	return reflect.DeepEqual(x, y), nil
+}
+
+func normalizeComponentNumbers(value any) {
+	schema := schemaObject(value)
+	for _, key := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"} {
+		if v, ok := schema[key].(json.Number); ok {
+			schema[key] = json.Number(canonicalDecimal(v.String()))
+		}
+	}
+	if v, exists := schema["default"]; exists {
+		schema["default"] = normalizeDefaultNumbers(v)
+	}
+	visitSchemaChildren(schema, normalizeComponentNumbers)
+}
+
+// 默认值可以是复合 JSON 数据，只有数字的等价表示可以互换，数组顺序仍属于合同。
+func normalizeDefaultNumbers(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		return json.Number(canonicalDecimal(v.String()))
+	case map[string]any:
+		for key, child := range v {
+			v[key] = normalizeDefaultNumbers(child)
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = normalizeDefaultNumbers(child)
+		}
+	}
+	return value
 }
 
 func restoreOpenAPILiteralFields(target reflect.Value, exact map[string]any) {

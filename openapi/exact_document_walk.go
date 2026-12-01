@@ -1,8 +1,10 @@
 package openapi
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"reflect"
 	"slices"
@@ -81,6 +83,19 @@ func (p *exactDocumentPlan) walk(v reflect.Value, loc wireLocation, direction st
 	if !v.IsValid() || loc.value == nil {
 		return nil
 	}
+	if p.group == nil {
+		switch owner := v.Interface().(type) {
+		case openapi3.Parameters, *openapi3.SchemaRef, *openapi3.ParameterRef, *openapi3.RequestBodyRef, *openapi3.ResponseRef, *openapi3.HeaderRef:
+			group := &exactSampleGroup{owner: owner.(exactGroupOwner), path: p.path}
+			p.group = group
+			defer func() {
+				if len(group.checks) != 0 {
+					p.groups = append(p.groups, group)
+				}
+				p.group = nil
+			}()
+		}
+	}
 	switch v.Kind() {
 	case reflect.Pointer:
 		if v.IsNil() {
@@ -98,6 +113,7 @@ func (p *exactDocumentPlan) walk(v reflect.Value, loc wireLocation, direction st
 			return nil
 		}
 		p.seen[visit] = true
+		defer delete(p.seen, visit)
 		return p.walkObject(obj, v, loc, direction)
 	case reflect.Struct:
 		if v.Type() == reflect.TypeFor[openapi3.BoolSchema]() {
@@ -133,10 +149,36 @@ func (p *exactDocumentPlan) walk(v reflect.Value, loc wireLocation, direction st
 	return nil
 }
 
+type exactDocumentField struct {
+	name  string
+	value any
+}
+
+func (p *exactDocumentPlan) walkFields(loc wireLocation, direction string, fields ...exactDocumentField) error {
+	for _, field := range fields {
+		if err := p.walk(reflect.ValueOf(field.value), loc.child(field.name), direction); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *exactDocumentPlan) walkObject(obj any, v reflect.Value, loc wireLocation, direction string) error {
 	switch node := obj.(type) {
+	case *openapi3.Components:
+		return p.walkFields(loc, direction,
+			exactDocumentField{"schemas", node.Schemas}, exactDocumentField{"parameters", node.Parameters},
+			exactDocumentField{"requestBodies", node.RequestBodies}, exactDocumentField{"responses", node.Responses},
+			exactDocumentField{"headers", node.Headers}, exactDocumentField{"callbacks", node.Callbacks})
 	case *openapi3.Paths:
-		return p.walk(reflect.ValueOf(node.Map()), loc, direction)
+		for _, path := range node.Keys() {
+			p.path = path
+			if err := p.walk(reflect.ValueOf(node.Value(path)), loc.child(path), direction); err != nil {
+				return err
+			}
+		}
+		p.path = ""
+		return nil
 	case *openapi3.Responses:
 		return p.walk(reflect.ValueOf(node.Map()), loc, direction)
 	case *openapi3.Callback:
@@ -147,21 +189,28 @@ func (p *exactDocumentPlan) walkObject(obj any, v reflect.Value, loc wireLocatio
 		if err != nil {
 			return err
 		}
-	case *openapi3.Schema:
-		if node.SchemaDialect != "" || node.SchemaID != "" {
-			p.resources = append(p.resources, loc.pointer)
-		}
-		for _, name := range []string{"default", "example"} {
-			value := loc.child(name)
-			if value.value != nil && p.needsExactInstance(node, loc, value.value) {
-				p.checks = append(p.checks, exactInstanceCheck{schema: node, location: loc, value: value.value, name: value.pointer, direction: direction})
-				switch name {
-				case "default":
-					p.clearSamples = append(p.clearSamples, func() { node.Default = nil })
-				case "example":
-					p.clearSamples = append(p.clearSamples, func() { node.Example = nil })
-				}
+		operations := node.Operations()
+		for _, method := range slices.Sorted(maps.Keys(operations)) {
+			at := loc.child(strings.ToLower(method))
+			if at.value == nil {
+				at = loc.child("additionalOperations").child(method)
 			}
+			if err := p.walk(reflect.ValueOf(operations[method]), at, direction); err != nil {
+				return err
+			}
+		}
+		return p.walk(reflect.ValueOf(node.Parameters), loc.child("parameters"), direction)
+	case *openapi3.Operation:
+		return p.walkFields(loc, direction, exactDocumentField{"parameters", node.Parameters},
+			exactDocumentField{"requestBody", node.RequestBody}, exactDocumentField{"responses", node.Responses})
+	case *openapi3.Response:
+		return p.walkFields(loc, direction, exactDocumentField{"content", node.Content}, exactDocumentField{"headers", node.Headers})
+	case *openapi3.Schema:
+		return p.walkSchema(node, loc, direction)
+	case *openapi3.SchemaRef:
+		if p.schemaRoot == nil {
+			p.schemaRoot = node
+			defer func() { p.schemaRoot = nil }()
 		}
 	case *openapi3.Header:
 		// Header 有独立 Validate，只通过 schema 或 content 检查，未委托 Parameter.Validate。
@@ -171,20 +220,21 @@ func (p *exactDocumentPlan) walkObject(obj any, v reflect.Value, loc wireLocatio
 		return p.walk(reflect.ValueOf(node.Content), loc.child("content"), direction)
 	case *openapi3.MediaType:
 		// 媒体本身的示例有方向，Schema 注解和其所有子 Schema 均为中立。
-		if err := p.holder(&node.Schema, node.Example, node.Examples, loc, direction); err != nil {
-			return err
-		}
 		if err := p.walk(reflect.ValueOf(node.Schema), loc.child("schema"), ""); err != nil {
 			return err
 		}
-		if err := p.walk(reflect.ValueOf(node.ItemSchema), loc.child("itemSchema"), ""); err != nil {
+		if err := p.holder(node.Schema, &node.Example, &node.Examples, &node.Origin, loc, direction); err != nil {
 			return err
 		}
-		return p.walk(reflect.ValueOf(node.Encoding), loc.child("encoding"), direction)
+		if err := p.walk(reflect.ValueOf(node.Encoding), loc.child("encoding"), direction); err != nil {
+			return err
+		}
+		return p.walk(reflect.ValueOf(node.ItemSchema), loc.child("itemSchema"), "")
 	case *openapi3.Parameter:
-		if err := p.holder(&node.Schema, node.Example, node.Examples, loc, direction); err != nil {
+		if err := p.walkFields(loc, direction, exactDocumentField{"content", node.Content}, exactDocumentField{"schema", node.Schema}); err != nil {
 			return err
 		}
+		return p.holder(node.Schema, &node.Example, &node.Examples, &node.Origin, loc, direction)
 	case *openapi3.ExampleRef:
 		return nil
 	}
@@ -196,34 +246,142 @@ func (p *exactDocumentPlan) walkObject(obj any, v reflect.Value, loc wireLocatio
 			if err != nil {
 				return err
 			}
+			if _, schema := obj.(*openapi3.SchemaRef); !schema && elem.FieldByName("Ref").String() != "" {
+				visit := exactDocumentVisit{resolved.pointer, direction}
+				if p.seen[visit] {
+					return nil
+				}
+				p.seen[visit] = true
+				defer delete(p.seen, visit)
+				// 独立使用同一参数或响应时，不共享持有样本的外壳；内部 Schema 仍按引用去重。
+				target.Set(copyValidationStructure(target, make(map[any]reflect.Value), false))
+			}
 			return p.walk(target, resolved, direction)
 		}
 	}
 	return p.walk(elem, loc, direction)
 }
 
-func (p *exactDocumentPlan) holder(field **openapi3.SchemaRef, example any, examples openapi3.Examples, loc wireLocation, direction string) error {
-	schema := *field
-	if schema == nil || schema.Value == nil || (example == nil && len(examples) == 0) {
+func (p *exactDocumentPlan) walkSchema(node *openapi3.Schema, loc wireLocation, direction string) error {
+	// 每次独立调用 Schema.Validate 都重新访问共享引用，单次调用只访问每个实体一次。
+	if p.schemaSeen == nil {
+		p.schemaSeen = make(map[*openapi3.Schema]bool)
+		defer func() { p.schemaSeen = nil }()
+	}
+	if p.schemaSeen[node] {
+		return nil
+	}
+	p.schemaSeen[node] = true
+	if node.SchemaDialect != "" || node.SchemaID != "" {
+		p.resources = append(p.resources, loc.pointer)
+	}
+	if err := p.walkFields(loc, direction,
+		exactDocumentField{"oneOf", node.OneOf}, exactDocumentField{"anyOf", node.AnyOf}, exactDocumentField{"allOf", node.AllOf},
+		exactDocumentField{"not", node.Not}, exactDocumentField{"if", node.If}, exactDocumentField{"then", node.Then},
+		exactDocumentField{"else", node.Else}, exactDocumentField{"items", node.Items}, exactDocumentField{"properties", node.Properties},
+		exactDocumentField{"additionalProperties", node.AdditionalProperties.Schema}, exactDocumentField{"prefixItems", node.PrefixItems},
+		exactDocumentField{"contains", node.Contains}, exactDocumentField{"patternProperties", node.PatternProperties},
+		exactDocumentField{"dependentSchemas", node.DependentSchemas}, exactDocumentField{"$defs", node.Defs},
+		exactDocumentField{"propertyNames", node.PropertyNames}, exactDocumentField{"unevaluatedItems", node.UnevaluatedItems.Schema},
+		exactDocumentField{"unevaluatedProperties", node.UnevaluatedProperties.Schema}, exactDocumentField{"contentSchema", node.ContentSchema}); err != nil {
+		return err
+	}
+	for _, sample := range []struct {
+		name  string
+		field *any
+	}{{"default", &node.Default}, {"example", &node.Example}} {
+		original := *sample.field
+		if original == nil {
+			continue
+		}
+		root := p.schemaRoot
+		site := exactSampleSite{}
+		site.reachable = func(validate func() error) bool {
+			// 同一个实体可由成员内多个独立 Schema 入口先后使用。先确定这次调用确实发生。
+			saved := root.Value
+			root.Value = openapi3.NewSchema().WithDefault(math.NaN())
+			entered := errors.Is(validate(), openapi3.ErrSchemaInputNaN)
+			root.Value = saved
+			if !entered {
+				return false
+			}
+			// 输入只能是 JSON 数字，故 NaN 哨兵只可能来自这个私有校验位置。
+			*sample.field = math.NaN()
+			defer func() { *sample.field = nil }()
+			return errors.Is(root.Validate(p.ctx, openapi3.IsOpenAPI31OrLater()), openapi3.ErrSchemaInputNaN)
+		}
+		site.report = func(reports map[*openapi3.Origin]error, err error) {
+			// 只分离此调用入口的 Schema 图，其他独立根仍看见原定义，同根共享与循环沿用同一副本。
+			clones := make(map[any]reflect.Value)
+			root.Value = copyValidationStructure(reflect.ValueOf(root.Value), clones, true).Interface().(*openapi3.Schema)
+			failed := clones[node].Interface().(*openapi3.Schema)
+			failed.Origin = new(openapi3.Origin)
+			reports[failed.Origin] = err
+			if sample.name == "default" {
+				failed.Default = math.NaN()
+			} else {
+				failed.Example = math.NaN()
+			}
+		}
+		p.addCheck(node, loc, loc.child(sample.name), original, direction, nil, site)
+		p.muteSamples = append(p.muteSamples, func(mute bool) {
+			if mute {
+				*sample.field = nil
+			} else {
+				*sample.field = original
+			}
+		})
+	}
+	return nil
+}
+
+func (p *exactDocumentPlan) addCheck(schema *openapi3.Schema, target, source wireLocation, native any, direction string, example *openapi3.ExampleRef, site exactSampleSite) {
+	check := exactInstanceCheck{schema: schema, location: target, value: source.value, name: source.pointer, direction: direction, example: example, exactSampleSite: site}
+	if p.needsExactInstance(schema, target, source.value) {
+		p.precise = true
+	} else {
+		check.native, check.value = true, native
+	}
+	p.group.checks = append(p.group.checks, check)
+}
+
+func (p *exactDocumentPlan) holder(schema *openapi3.SchemaRef, single *any, named *openapi3.Examples, origin **openapi3.Origin, loc wireLocation, direction string) error {
+	example, examples := *single, *named
+	if schema == nil || schema.Value == nil || (example == nil && len(examples) == 0) || (example != nil && examples != nil) {
 		return nil
 	}
 	target, err := p.dereference(loc.child("schema"))
 	if err != nil {
 		return err
 	}
-	var checks []exactInstanceCheck
-	var anyExact bool
-	add := func(source wireLocation, nativeValue any) {
-		check := exactInstanceCheck{schema: schema.Value, location: target, value: source.value, name: source.pointer, direction: direction}
-		if p.needsExactInstance(schema.Value, target, source.value) {
-			anyExact = true
-		} else {
-			check.native, check.value = true, nativeValue
-		}
-		checks = append(checks, check)
+	reachable := func(validate func() error) bool {
+		// 原库先查 Schema，再查示例互斥。用私有位置区分同一成员中其他媒体或参数的错误。
+		mark, saved := new(openapi3.Origin), *origin
+		*origin, *single, *named = mark, true, openapi3.Examples{}
+		defer func() { *origin, *single, *named = saved, nil, nil }()
+		e, ok := errors.AsType[*openapi3.MutuallyExclusiveFieldsError](validate())
+		return ok && e.Origin == mark
+	}
+	site := func(name string, ref *openapi3.ExampleRef) exactSampleSite {
+		return exactSampleSite{reachable: reachable, report: func(reports map[*openapi3.Origin]error, cause error) {
+			// 命名示例先校验引用及元数据。原生错误直接由文档库从实际成员位置报告。
+			if ref != nil && ref.Validate(p.ctx, openapi3.IsOpenAPI31OrLater()) != nil {
+				*named = openapi3.Examples{name: ref}
+				return
+			}
+			mark := new(openapi3.Origin)
+			reports[mark] = cause
+			*origin = mark
+			schema.Value = openapi3.NewBoolSchema()
+			if ref == nil {
+				*single = ""
+			} else {
+				*named = openapi3.Examples{name: {Value: &openapi3.Example{Value: ""}}}
+			}
+		}}
 	}
 	if example != nil {
-		add(loc.child("example"), example)
+		p.addCheck(schema.Value, target, loc.child("example"), example, direction, nil, site("", nil))
 	}
 	for _, name := range slices.Sorted(maps.Keys(examples)) {
 		record, err := p.dereference(loc.child("examples").child(name))
@@ -231,16 +389,15 @@ func (p *exactDocumentPlan) holder(field **openapi3.SchemaRef, example any, exam
 			return err
 		}
 		if ref := examples[name]; ref != nil && ref.Value != nil {
-			add(record.child("value"), ref.Value.Value)
+			p.addCheck(schema.Value, target, record.child("value"), ref.Value.Value, direction, ref, site(name, ref))
 		}
 	}
-	if !anyExact {
-		return nil
-	}
-	p.checks = append(p.checks, checks...)
-	// 原成员仍由 kin 检查 example/examples 互斥、命名示例的值/链接/扩展和引用。
-	// 只把实例断言移交给精确校验；原 Schema 随后独立完成结构检查。
-	p.detachedSchemas = append(p.detachedSchemas, schema)
-	p.clearSamples = append(p.clearSamples, func() { *field = openapi3.NewSchemaRef("", openapi3.NewSchema()) })
+	p.muteSamples = append(p.muteSamples, func(mute bool) {
+		if mute {
+			*single, *named = nil, nil
+		} else {
+			*single, *named = example, examples
+		}
+	})
 	return nil
 }

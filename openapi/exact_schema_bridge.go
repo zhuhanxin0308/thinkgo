@@ -119,18 +119,12 @@ func (c *exactSchemaCompiler) adaptLegacy(schema *jsonschema.Schema) error {
 		schema.MultipleOf = nil
 		schema.Extensions = append(schema.Extensions, rule)
 	}
-	if schema.Not != nil {
-		schema.Extensions = append(schema.Extensions, exactLegacyNot{schema: schema.Not})
-		schema.Not = nil
-	}
-	if len(schema.OneOf) > 0 || len(schema.AnyOf) > 0 {
-		discriminator, _ := source["discriminator"].(map[string]any)
-		adapter := newExactDiscriminator(discriminator, source, schema)
-		schema.OneOf, schema.AnyOf = nil, nil
-		schema.Extensions = append(schema.Extensions, adapter)
-	}
 	c.adaptDirection(schema)
-	adaptExactLegacyNull(schema, source)
+	if len(schema.Properties) != 0 || schema.AdditionalProperties != nil {
+		schema.Extensions = append(schema.Extensions, exactLegacyProperties{fields: schema.Properties, additional: schema.AdditionalProperties})
+		schema.Properties, schema.AdditionalProperties = nil, nil
+	}
+	adaptLegacyApplicators(schema, source, c.direction)
 	return nil
 }
 
