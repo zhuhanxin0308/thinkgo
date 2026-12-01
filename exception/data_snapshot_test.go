@@ -9,6 +9,25 @@ import (
 	"testing"
 )
 
+func TestBusinessDataPreservesSharedMapViews(t *testing.T) {
+	type orderCounts map[string]int
+	type stockCounts map[string]int
+	source := map[string]int{"orders": 1}
+	independent := stockCounts{"orders": 1}
+	exception := NewBusinessException(1001, "库存不足").WithData(map[string]any{
+		"plain": source, "orders": orderCounts(source), "stock": stockCounts(source), "independent": independent,
+	})
+	if exception.dataSnapshotErr != nil {
+		t.Fatal(exception.dataSnapshotErr)
+	}
+	data := exception.Data
+	data["orders"].(orderCounts)["orders"]++
+	if data["plain"].(map[string]int)["orders"] != 2 || data["stock"].(stockCounts)["orders"] != 2 ||
+		data["independent"].(stockCounts)["orders"] != 1 || source["orders"] != 1 {
+		t.Fatalf("快照改变了共享视图、独立映射或输入：%v，输入=%v", data, source)
+	}
+}
+
 func TestWithDataPreservesTypedNestedSnapshot(t *testing.T) {
 	type details struct {
 		Stock  map[string]int
