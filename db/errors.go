@@ -31,6 +31,8 @@ var (
 	ErrDatabaseManagerClosed = errors.New("数据库连接管理器已关闭")
 	// ErrConnectionFactoryAborted 表示连接工厂在返回前退出，等待者可以重新发起构建。
 	ErrConnectionFactoryAborted = errors.New("数据库连接工厂在返回前退出")
+	// ErrConnectionCloseAborted 表示驱动在报告物理连接的关闭结果前异常退出。
+	ErrConnectionCloseAborted = errors.New("数据库连接在报告关闭结果前退出")
 	// ErrTimestampOverflow 表示 Unix 时间戳无法安全写入字段当前整数类型。
 	ErrTimestampOverflow = errors.New("自动时间戳整数溢出")
 	// ErrInvalidQuery 表示查询器依赖、状态或参数非法。

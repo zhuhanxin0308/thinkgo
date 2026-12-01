@@ -39,22 +39,22 @@ type modelRecord struct {
 	tx         *Tx
 }
 
-func (mq *ModelQuery) bindScannedRecord(candidate, destination reflect.Value, raw map[string]any) error {
-	metadata, err := loadModelMetadata(candidate.Type())
+func (mq *ModelQuery) bindScannedRecord(candidate *modelScanCandidate, destination reflect.Value, raw map[string]any) error {
+	metadata, err := loadModelMetadata(candidate.value.Type())
 	if err != nil {
 		return err
 	}
 	if metadata.modelPath == nil {
 		return nil
 	}
-	original, err := snapshotModelFields(candidate)
+	original, err := snapshotModelFields(candidate.value)
 	if err != nil {
 		return err
 	}
 	bound := mq.model.cloneBinding()
 	bound.ctx = mq.query.context()
 	bound.transaction = mq.query.txOwner
-	bound.modelType = candidate.Type()
+	bound.modelType = candidate.value.Type()
 	record := &modelRecord{owner: destination, persisted: true, original: original, loaded: make(map[string]bool, len(raw)), table: bound.table, primaryKey: bound.primaryKeyField(), database: bound.db, tx: mq.query.txOwner}
 	for key := range raw {
 		record.loaded[key] = true
@@ -74,7 +74,7 @@ func (mq *ModelQuery) bindScannedRecord(candidate, destination reflect.Value, ra
 		record.deleted = raw[bound.deleteTimeField] != nil
 	}
 	bound.record = record
-	field, err := writableModelScanField(candidate, metadata.modelPath)
+	field, err := candidate.writableField(metadata.modelPath)
 	if err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 		if len(fields) != 0 {
 			return fmt.Errorf("%w: 新记录请使用 Save 或 Create 创建", ErrInvalidModel)
 		}
-		return m.insertOwnedRecord(r)
+		return m.insertOwnedRecord(r, current)
 	}
 	if err := m.validateRecordIdentity(r, current); err != nil {
 		return err
@@ -248,7 +248,9 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 		r.uncertain = ErrPartialWrite
 		return fmt.Errorf("%w: %w", ErrPartialWrite, err)
 	}
-	updated, err := snapshotModelFields(r.owner)
+	updated, err := snapshotModelColumns(r.owner, metadata, func(column string) bool {
+		return autoTS && column == updateField
+	})
 	if err != nil {
 		r.uncertain = ErrPartialWrite
 		return fmt.Errorf("%w: %w", ErrPartialWrite, err)
@@ -266,11 +268,7 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 	return nil
 }
 
-func (m *Model) insertOwnedRecord(r *modelRecord) error {
-	before, err := snapshotModelFields(r.owner)
-	if err != nil {
-		return err
-	}
+func (m *Model) insertOwnedRecord(r *modelRecord, before map[string]any) error {
 	binding, _, err := m.findPrimaryKeyBinding(r.owner)
 	if err != nil {
 		return err

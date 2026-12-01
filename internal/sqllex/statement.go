@@ -109,6 +109,10 @@ func migrationQuotedEnd(text string, start int, mysql bool) (int, bool) {
 		return migrationStandardQuotedEnd(text, start, false)
 	}
 	plain, plainClosed := migrationStandardQuotedEnd(text, start, false)
+	if text[start] == '`' {
+		// 反引号标识符靠双写反引号转义，反斜线始终是名称的一部分。
+		return plain, plainClosed
+	}
 	escaped, escapedClosed := migrationStandardQuotedEnd(text, start, true)
 	// MySQL 会话可能启用 NO_BACKSLASH_ESCAPES，只在两种模式边界一致时自动使用事务。
 	return plain, plainClosed && escapedClosed && plain == escaped

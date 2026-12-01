@@ -23,16 +23,21 @@ func (q *Query) resolveTable() string {
 	return q.db.prefix + q.table
 }
 
+// wildcardFields 判断字段列表是否表示当前表的实时列集。
+func wildcardFields(fields string) bool {
+	fields = strings.TrimSpace(fields)
+	return fields == "" || fields == "*"
+}
+
 // selectProjection 让 JOIN 的通配投影只返回主表列，避免同名列覆盖。
 func (q *Query) selectProjection() string {
-	fields := strings.TrimSpace(q.fields)
-	if fields == "" || fields == "*" {
+	if wildcardFields(q.fields) {
 		if len(q.joins) > 0 {
 			return q.resolveTable() + ".*"
 		}
 		return "*"
 	}
-	return fields
+	return strings.TrimSpace(q.fields)
 }
 
 // resolveJoinTable 为 JOIN 表套用与主表一致的前缀规则，避免主表带前缀而 JOIN 表不带导致表名错配。

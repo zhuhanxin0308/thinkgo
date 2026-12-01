@@ -120,7 +120,7 @@ func (q *Query) Each(callback func(row map[string]interface{}) bool) error {
 		if err != nil {
 			return q.reportError("each", err, nil)
 		}
-		err = sqlConnection.QueryEachContext(q.context(), sqlStr, callback, args...)
+		err = sqlConnection.queryEachContext(q.context(), sqlStr, q.aggregateExpression == nil && wildcardFields(q.fields), callback, args...)
 		return q.reportError("each", err, nil)
 	}
 
@@ -149,16 +149,19 @@ func (q *Query) selectAdvanced() ([]map[string]interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return q.rawQuery(sqlStr, allArgs...)
+	return q.rawQuery(sqlStr, q.aggregateExpression == nil && wildcardFields(q.fields), allArgs...)
 }
 
 // rawQuery 要求连接完整支持 context，避免高级查询的超时和取消被静默丢弃。
-func (q *Query) rawQuery(sqlStr string, args ...interface{}) ([]map[string]interface{}, error) {
+func (q *Query) rawQuery(sqlStr string, wildcard bool, args ...interface{}) ([]map[string]interface{}, error) {
 	connection, release, err := q.db.acquireConnection()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	if sqlConnection, ok := connection.(*SQLConnection); ok {
+		return sqlConnection.queryContext(q.context(), sqlStr, wildcard, args...)
+	}
 	if cc, ok := connection.(ContextualRawQueryable); ok {
 		rows, err := cc.QueryContext(q.context(), sqlStr, args...)
 		if err != nil {
@@ -627,11 +630,11 @@ func (q *Query) countAdvanced() (int64, error) {
 	sub.limit = 0
 	sub.offset = 0
 	sub.lockMode = LockNone
-	// 非 DISTINCT 时投影降级为具名常量，避免 JOIN 下派生表出现重复列名并兼容 SQL Server 派生表列名约束；
-	// DISTINCT 必须保留原字段以正确去重。
-	if !sub.distinct {
-		sub.fields = "1 AS tg_one"
+	fields, err := q.countSubqueryFields()
+	if err != nil {
+		return 0, err
 	}
+	sub.fields = fields
 
 	subSQL, subArgs, err := sub.BuildSelectSQL()
 	if err != nil {
@@ -647,11 +650,54 @@ func (q *Query) countAdvanced() (int64, error) {
 		return firstCountValue(rows)
 	}
 
-	rows, err := q.rawQuery(countSQL, subArgs...)
+	rows, err := q.rawQuery(countSQL, false, subArgs...)
 	if err != nil {
 		return 0, err
 	}
 	return firstCountValue(rows)
+}
+
+func (q *Query) countSubqueryFields() (string, error) {
+	dialect := sqlBuilderDialect(q.builder())
+	// SQLite 的 HAVING 可按上下文解析为标识符、关键字或字符串，原始投影决定这些名称的含义。
+	// SQLite 会为派生表重名列消歧，保留投影也不会引入新的占位列名。
+	if q.distinct || dialect == "sqlite" && q.having != "" {
+		return q.fields, nil
+	}
+	// 计数派生表只保留分组和分组过滤引用的别名，避免不相关的同名列进入派生表。
+	const constant = "1 AS tg_one"
+	if q.group == "" && q.having == "" || !strings.Contains(strings.ToLower(q.fields), " as ") {
+		return constant, nil
+	}
+	references := make(map[string]bool)
+	for _, group := range strings.Split(q.group, ",") {
+		references[strings.ToLower(strings.TrimSpace(group))] = true
+	}
+	if q.having != "" {
+		// PostgreSQL 与 SQL Server 的 HAVING 名称来自输入列，输出别名不在其作用域内。
+		if dialect != "postgres" && dialect != "sqlserver" {
+			if _, err := scanSQLText(q.having, true, references, dialect); err != nil {
+				return "", err
+			}
+		}
+	}
+	var fields []string
+	for _, item := range strings.Split(q.fields, ",") {
+		field := strings.TrimSpace(item)
+		_, alias := splitIdentifierAlias(field)
+		name := strings.ToLower(alias)
+		if alias != "" && references[name] {
+			fields = append(fields, field)
+			if dialect == "mysql" {
+				// MySQL 的派生表列名不区分大小写，同一个引用只投影一次。
+				delete(references, name)
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return constant, nil
+	}
+	return strings.Join(fields, ", "), nil
 }
 
 // firstCountValue 从计数查询结果中提取计数值，兼容不同驱动的列名/类型。
@@ -780,20 +826,24 @@ func (q *Query) Paginate(page, pageSize int) (*Paginator[map[string]any], error)
 		return nil, q.reportError("paginate", fmt.Errorf("%w: pageSize 超过 %d", ErrInvalidPagination, maxQueryResultRows), nil)
 	}
 
+	query := q.Page(page, pageSize)
+	if query.err != nil {
+		return nil, query.err
+	}
 	total, err := q.Count()
 	if err != nil {
 		return nil, err
 	}
-
-	query := q.clone()
-	query = query.applyPage(page, pageSize)
-	if query.err != nil {
-		return nil, query.err
+	result, err := buildPaginator[map[string]any](nil, total, page, pageSize)
+	if err != nil {
+		return nil, err
 	}
 	list, err := query.Select()
 	if err != nil {
 		return nil, err
 	}
-
-	return buildPaginator(list, total, page, pageSize)
+	if list != nil {
+		result.List = list
+	}
+	return result, nil
 }

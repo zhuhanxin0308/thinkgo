@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 )
 
@@ -450,24 +451,33 @@ func (app *App) configuredNativeApplicationPath(name string) string {
 }
 
 // closeOwnedApplications 由入口 App 逆序关闭其余应用实例。
-func (app *App) closeOwnedApplications() error {
+func (app *App) closeOwnedApplications(result *error) {
 	if app == nil || app.applicationCatalog == nil {
-		return nil
+		return
 	}
 	catalog := app.applicationCatalog
 	catalog.lock.Lock()
 	applications := cloneApplicationMap(catalog.applications)
 	names := append([]string(nil), catalog.names...)
 	catalog.lock.Unlock()
-	var closeErr error
-	for index := len(names) - 1; index >= 0; index-- {
-		current := applications[names[index]]
+	for _, name := range names {
+		current := applications[name]
 		if current == nil || current == app {
 			continue
 		}
-		if err := current.Close(); err != nil {
-			closeErr = errors.Join(closeErr, fmt.Errorf("关闭应用 %q 失败: %w", names[index], err))
-		}
+		// 先登记全部兄弟，按逆序执行。退出者已经发布的完整错误也要交给根应用。
+		defer func() {
+			err := cleanup.ErrAborted
+			defer func() {
+				if err != nil {
+					*result = errors.Join(*result, &lifecycleStageError{fmt.Sprintf("关闭应用 %q 失败", name), err})
+				}
+			}()
+			err = cleanup.Call(current.Close, func(bool) {
+				if current.State() == ApplicationStateClosed {
+					err = errors.Join(err, current.Close())
+				}
+			})
+		}()
 	}
-	return closeErr
 }

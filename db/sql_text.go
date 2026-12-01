@@ -251,6 +251,11 @@ func countSQLPlaceholders(sqlText string, dialects ...string) (int, error) {
 }
 
 func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...string) (int, error) {
+	return scanSQLText(sqlText, rejectSeparators, nil, dialects...)
+}
+
+// scanSQLText 复用同一套方言引号和注释边界，按需采集 HAVING 可能引用的投影名。
+func scanSQLText(sqlText string, rejectSeparators bool, references map[string]bool, dialects ...string) (int, error) {
 	backslashEscapes := sqlBackslashEscapes(dialects...)
 	dialect := ""
 	if len(dialects) > 0 {
@@ -270,6 +275,7 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 	state := stateNormal
 	count := 0
 	dollarDelimiter := ""
+	quoteStart := 0
 	for index := 0; index < len(sqlText); index++ {
 		current := sqlText[index]
 		switch state {
@@ -320,20 +326,27 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 				}
 				state = stateSingleQuote
 			case '"':
+				quoteStart = index
 				if rejectSeparators && backslashEscapes && !doubleQuoteIsIdentifier(dialect) {
 					end, err := unambiguousBackslashQuotedEnd(sqlText, index)
 					if err != nil {
 						return 0, err
+					}
+					if references != nil && mysql {
+						// 会话可启用 ANSI_QUOTES，保留同名投影使两种引号语义均由数据库判定。
+						recordSQLReference(references, sqlText, index, end, true)
 					}
 					index = end - 1
 					continue
 				}
 				state = stateDoubleQuote
 			case '`':
+				quoteStart = index
 				if !postgres {
 					state = stateBacktick
 				}
 			case '[':
+				quoteStart = index
 				// PostgreSQL 的数组构造、下标和切片仍是 SQL 正文，与 Rebind 保持一致。
 				// 其他方言继续保留方括号标识符的引用规则。
 				if !postgres {
@@ -367,7 +380,7 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 							code, executable = comment[2:], true
 						}
 						if executable {
-							if _, err := scanSQLPlaceholders(code, true, dialects...); err != nil {
+							if _, err := scanSQLText(code, true, references, dialects...); err != nil {
 								return 0, err
 							}
 						}
@@ -383,6 +396,14 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 					dollarDelimiter = delimiter
 					state = stateDollarQuote
 					index += len(delimiter) - 1
+				}
+			default:
+				if references != nil && isIdentifierStart(current) {
+					start := index
+					for index+1 < len(sqlText) && isIdentifierPart(sqlText[index+1]) {
+						index++
+					}
+					recordSQLReference(references, sqlText, start, index+1, false)
 				}
 			}
 		case stateSingleQuote, stateDoubleQuote, stateBacktick:
@@ -403,6 +424,9 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 					index++
 					continue
 				}
+				if references != nil && (state == stateBacktick || state == stateDoubleQuote && doubleQuoteIsIdentifier(dialect)) {
+					recordSQLReference(references, sqlText, quoteStart, index+1, true)
+				}
 				state = stateNormal
 			}
 		case stateBracket:
@@ -410,6 +434,9 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 				if index+1 < len(sqlText) && sqlText[index+1] == ']' {
 					index++
 					continue
+				}
+				if references != nil {
+					recordSQLReference(references, sqlText, quoteStart, index+1, true)
 				}
 				state = stateNormal
 			}
@@ -433,6 +460,25 @@ func scanSQLPlaceholders(sqlText string, rejectSeparators bool, dialects ...stri
 		return 0, fmt.Errorf("SQL 引用或注释未闭合")
 	}
 	return count, nil
+}
+
+// 投影别名是未限定的标识符。表限定名、函数、关键字和参数名不引用投影。
+func recordSQLReference(references map[string]bool, text string, start, end int, quoted bool) {
+	const space = " \t\r\n\f\v"
+	left := strings.TrimRight(text[:start], space)
+	right := strings.TrimLeft(text[end:], space)
+	if strings.HasSuffix(left, ".") || strings.HasPrefix(right, ".") || strings.HasPrefix(right, "(") {
+		return
+	}
+	word := text[start:end]
+	if quoted {
+		word = word[1 : len(word)-1]
+	} else if strings.HasSuffix(left, "@") || strings.HasSuffix(left, ":") || strings.HasPrefix(right, "'") || safeClauseKeywords[strings.ToLower(word)] {
+		return
+	}
+	if isSafeIdentifierPart(word) {
+		references[strings.ToLower(word)] = true
+	}
 }
 
 // unambiguousBackslashQuotedEnd 要求标准双写转义与反斜杠转义给出同一闭合边界，

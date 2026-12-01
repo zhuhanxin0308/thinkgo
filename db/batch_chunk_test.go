@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -263,6 +264,45 @@ func TestBuildBatchInsertChunkRejectsOversizedSingleRow(t *testing.T) {
 	}}, 1)
 	if !errors.Is(err, ErrBatchStatementTooLarge) {
 		t.Fatalf("超大单行应返回 ErrBatchStatementTooLarge，实际为 %v", err)
+	}
+}
+
+type batchUnsignedValuer uint64
+
+func (v batchUnsignedValuer) Value() (driver.Value, error) { return uint64(v), nil }
+
+type batchFailingValuer struct{ err error }
+
+func (v batchFailingValuer) Value() (driver.Value, error) { return nil, v.err }
+
+func TestMySQLBatchPacketBudgetAcceptsUnsignedDriverValues(t *testing.T) {
+	type externalID uint64
+	id := externalID(math.MaxUint64)
+	var missing *batchUnsignedValuer
+	values := []interface{}{uint64(math.MaxInt64), uint64(math.MaxInt64) + 1, &id, batchUnsignedValuer(id), missing}
+	rows := make([]map[string]interface{}, len(values))
+	for index, value := range values {
+		rows[index] = map[string]interface{}{"id": value}
+	}
+	_, args, count, err := buildBatchInsertChunk(builder.NewMysql(1024), "imports", []string{"id"}, rows, len(rows))
+	if err != nil || count != len(rows) || len(args) != len(rows) {
+		t.Fatalf("足够的语句包未接受全部无符号值: count=%d args=%v err=%v", count, args, err)
+	}
+}
+
+func TestBatchPacketBudgetDistinguishesInvalidParameter(t *testing.T) {
+	conversion := errors.New("外部编号无法转换")
+	for _, value := range []interface{}{struct{}{}, batchFailingValuer{err: conversion}} {
+		_, _, _, err := buildBatchInsertChunk(builder.NewMysql(1024), "imports", []string{"id"}, []map[string]interface{}{{"id": value}}, 1)
+		if !errors.Is(err, ErrInvalidQuery) || errors.Is(err, ErrBatchStatementTooLarge) {
+			t.Fatalf("非法参数应与合法数据过大分开报告: %v", err)
+		}
+		if _, valuer := value.(driver.Valuer); valuer && !errors.Is(err, conversion) {
+			t.Errorf("应保留取值器返回的错误: %v", err)
+		}
+	}
+	if _, err := batchStatementFits(&builder.Pgsql{}, "SELECT ?", []interface{}{uint64(math.MaxUint64)}, 1024); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("其它方言仍遵守标准转换器的整数范围: %v", err)
 	}
 }
 

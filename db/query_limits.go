@@ -1,13 +1,17 @@
 package db
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
+)
 
 // maxQueryArguments 是无具体 SQL 方言时的统一绑定参数上限。
 // 该值与 PostgreSQL/MySQL 的保守预算一致，用于阻止异常大的查询构建分配。
 const (
 	maxQueryArguments = 65535
 	// maxQueryResultRows 限制单次物化查询的显式分页大小，超大结果应使用 Each 或 Chunk。
-	maxQueryResultRows = 100000
+	maxQueryResultRows = contract.MaxMaterializedRows
 )
 
 // validateArgumentBudget 校验追加参数后是否仍处于预算内。
@@ -43,6 +47,13 @@ func maxQueryArgumentsForBuilder(queryBuilder Builder) int {
 
 // databaseQueryBuilder 返回 DB 当前 SQL 连接的方言构建器。
 func databaseQueryBuilder(db *DB) Builder {
+	if native := databaseSQLConnection(db); native != nil {
+		return native.Builder
+	}
+	return nil
+}
+
+func databaseSQLConnection(db *DB) *SQLConnection {
 	if db == nil {
 		return nil
 	}
@@ -52,11 +63,8 @@ func databaseQueryBuilder(db *DB) Builder {
 	if managed == nil {
 		return nil
 	}
-	sqlConnection, ok := managed.connection.(*SQLConnection)
-	if !ok || sqlConnection == nil {
-		return nil
-	}
-	return sqlConnection.Builder
+	native, _ := managed.connection.(*SQLConnection)
+	return native
 }
 
 // validateBindParameterBudget 校验一条 SQL 的全部绑定参数数量。

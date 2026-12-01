@@ -34,7 +34,7 @@ func buildPgsqlDSN(config db.Config) string {
 		Scheme:   "postgres",
 		User:     url.UserPassword(config.Username, config.Password),
 		Host:     sqlURLHostPort(config.Hostname, config.Hostport),
-		Path:     config.Database,
+		Path:     "/" + config.Database,
 		RawQuery: query.Encode(),
 	}
 	return dsn.String()

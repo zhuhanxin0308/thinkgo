@@ -303,7 +303,11 @@ func TestProviderShutdownInitializesAdmittedProvider(t *testing.T) {
 	}
 
 	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- app.shutdownProviders() }()
+	go func() {
+		var err error
+		app.shutdownProviders(&err)
+		shutdownDone <- err
+	}()
 	deadline := time.Now().Add(time.Second)
 	for {
 		app.providers.lock.Lock()

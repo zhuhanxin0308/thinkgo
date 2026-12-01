@@ -37,11 +37,12 @@ func schemaCatalogQuery(dialect, table string) (string, []interface{}, error) {
 		// 未限定表交给数据库按搜索路径解析；逐段引用保留模型查询的大小写语义。
 		// 主键约束的 conkey 只包含键列，覆盖索引附带的 INCLUDE 列不属于主键。
 		return `SELECT a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-       NOT a.attnotnull AS nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_value,
+       NOT (a.attnotnull OR (ty.typtype = 'd' AND ty.typnotnull)) AS nullable, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_value,
        COALESCE(a.attnum = ANY(k.conkey), false) AS primary_key,
        (a.attidentity <> '' OR pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', n.nspname, t.relname), a.attname) IS NOT NULL) AS auto_increment
 FROM pg_catalog.pg_class t
 JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid
+JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = t.oid AND d.adnum = a.attnum
 LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid = t.oid AND k.contype = 'p'

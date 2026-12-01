@@ -88,11 +88,19 @@ func (db *DB) beginTx(ctx context.Context, opts *sql.TxOptions, managedByClosure
 			return nil, ErrNestedTransaction
 		}
 	}
-	// 仅在建连与开启事务阶段联动外部取消；事务建立后由 Tx.watchContext 独占驱动回滚，
-	// 避免标准库 sql.Tx.awaitDone 抢占状态并静默丢弃底层驱动 Rollback 错误。
+	transaction := &Tx{db: db, connection: sqlConnection, outer: outer, managedByClosure: managedByClosure, release: release}
+	if err := transaction.begin(ctx, opts, sqlConnection.DB.BeginTx); err != nil {
+		release()
+		return nil, err
+	}
+	return transaction, nil
+}
+
+// begin 同时供连接池和固定物理会话使用。开启阶段转发取消，建立后由框架独占回滚并保存真实结果。
+func (transaction *Tx) begin(ctx context.Context, opts *sql.TxOptions, begin func(context.Context, *sql.TxOptions) (*sql.Tx, error)) error {
 	sqlTxCtx, cancelSQLTx := context.WithCancel(context.WithoutCancel(ctx))
 	stopBeginCancel := context.AfterFunc(ctx, cancelSQLTx)
-	handle, err := sqlConnection.DB.BeginTx(sqlTxCtx, opts)
+	handle, err := begin(sqlTxCtx, opts)
 	if !stopBeginCancel() {
 		cancelSQLTx()
 		if err == nil {
@@ -100,32 +108,21 @@ func (db *DB) beginTx(ctx context.Context, opts *sql.TxOptions, managedByClosure
 			if errors.Is(rollbackErr, sql.ErrTxDone) {
 				rollbackErr = nil
 			}
-			release()
-			return nil, errors.Join(ctx.Err(), rollbackErr)
+			return errors.Join(ctx.Err(), rollbackErr)
 		}
-		release()
-		return nil, err
+		return err
 	}
 	if err != nil {
 		cancelSQLTx()
-		release()
-		return nil, err
+		return err
 	}
-	transaction := &Tx{
-		db:                  db,
-		tx:                  handle,
-		cancelSQLTx:         cancelSQLTx,
-		connection:          sqlConnection,
-		outer:               outer,
-		state:               transactionActive,
-		managedByClosure:    managedByClosure,
-		contextRollbackDone: make(chan struct{}),
-		done:                make(chan struct{}),
-		release:             release,
-	}
+	transaction.tx = handle
+	transaction.cancelSQLTx = cancelSQLTx
+	transaction.contextRollbackDone = make(chan struct{})
+	transaction.done = make(chan struct{})
 	transaction.ctx = context.WithValue(ctx, activeTransactionContextKey{}, transaction)
 	go transaction.watchContext()
-	return transaction, nil
+	return nil
 }
 
 // Context 返回携带当前事务作用域的上下文，供下游调用识别同库事务。
