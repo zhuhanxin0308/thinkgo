@@ -178,7 +178,7 @@ func (c *File) clearPrefixLocked(prefix string) error {
 
 func (c *File) deleteItemLocked(key string) error {
 	path := c.cacheFilePath(key)
-	info, err := os.Lstat(path)
+	info, err := winfile.LstatIdentity(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

@@ -185,7 +185,7 @@ func (app *App) StartupError() error {
 	app.startupMu.RLock()
 	defer app.startupMu.RUnlock()
 	if app.startupErrorOmitted > 0 {
-		return fmt.Errorf("%w\n另有省略 %d 条启动错误", app.startupErr, app.startupErrorOmitted)
+		return errors.Join(app.startupErr, fmt.Errorf("另有省略 %d 条启动错误", app.startupErrorOmitted))
 	}
 	return app.startupErr
 }

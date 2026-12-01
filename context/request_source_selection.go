@@ -1,9 +1,6 @@
 package context
 
-import (
-	"fmt"
-	"net/url"
-)
+import "net/url"
 
 // SourceSelection 指定需要复制值的来源；零值仅执行严格解析并收集正文根字段名。
 // 未选择 Query 仍验证其编码，显式 WithGet 覆盖继续屏蔽原始查询字符串。
@@ -27,17 +24,11 @@ func (r *Request) selectedQueryValues(selected bool) (url.Values, error) {
 	if selected {
 		return r.QueryValues()
 	}
-	state := r.thinkPHPState()
-	state.mu.RLock()
-	overridden := state.getSet
-	state.mu.RUnlock()
-	if overridden {
+	if values, _ := r.getOverrides(); values != nil {
 		return nil, nil
 	}
-	if _, err := r.parsedQuery(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidQuery, err)
-	}
-	return nil, nil
+	_, err := r.strictParsedQuery()
+	return nil, err
 }
 
 // selectedPostSnapshot 在状态锁内复制显式覆盖，未选择正文时避免深拷贝仅用于拒绝的字段值。

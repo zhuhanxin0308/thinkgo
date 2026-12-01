@@ -314,7 +314,7 @@ func (r *Request) All() map[string]interface{} {
 		maps.Copy(result, r.routeParams)
 		r.routeMu.RUnlock()
 	}
-	if values, configured := r.getOverrides(); configured {
+	if values, _ := r.getOverrides(); values != nil {
 		maps.Copy(result, values)
 	} else {
 		for key, values := range r.queryValues() {

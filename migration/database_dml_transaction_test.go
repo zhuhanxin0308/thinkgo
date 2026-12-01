@@ -34,10 +34,13 @@ func (probe *migrationDMLSessionProbe) ExecuteContext(ctx context.Context, state
 
 func TestImplicitCommitDialectsRunDMLWithHistoryAndJournal(t *testing.T) {
 	const insert = "INSERT INTO accounts (id, note) VALUES (1, 'demo; note')"
-	const update = "UPDATE accounts SET note = 'changed' WHERE id = 1"
 	const remove = "DELETE FROM accounts WHERE id = 1"
 	for _, dialect := range []string{"mysql", "oracle"} {
 		t.Run(dialect, func(t *testing.T) {
+			update := "UPDATE accounts SET note = 'changed' WHERE id = 1"
+			if dialect == "mysql" {
+				update = "UPDATE accounts SET `note\\` = 'changed' WHERE id = 1"
+			}
 			probe := &migrationDMLSessionProbe{migrationJournalSessionProbe: migrationJournalSessionProbe{dialect: dialect}}
 			store := newLockedJournalStore(dialect, &probe.migrationJournalSessionProbe)
 			store.session, store.executor = probe, probe
@@ -137,7 +140,11 @@ func TestDeclaredGoMigrationRejectsImplicitCommitsAndAllowsDML(t *testing.T) {
 			store := newLockedJournalStore(dialect, &probe.migrationJournalSessionProbe)
 			store.session, store.executor = probe, probe
 			up := func(ctx context.Context, executor Executor) error {
-				if _, err := executor.QueryContext(ctx, goodRead, int64(1)); err != nil {
+				query := goodRead
+				if dialect == "mysql" {
+					query = "SELECT id AS `legacy\\` FROM accounts WHERE id = ?"
+				}
+				if _, err := executor.QueryContext(ctx, query, int64(1)); err != nil {
 					return err
 				}
 				_, err := executor.ExecuteContext(ctx, insert, int64(1))

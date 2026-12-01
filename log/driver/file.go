@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/logcoord"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/log/internal/formatonly"
 )
@@ -327,7 +328,7 @@ func inspectLogHandle(filename string, file *os.File) (os.FileInfo, bool, error)
 	if err != nil {
 		return nil, false, fmt.Errorf("获取已打开日志文件信息失败: %w", err)
 	}
-	pathInfo, err := os.Lstat(filename)
+	pathInfo, err := winfile.LstatIdentity(filename)
 	if errors.Is(err, os.ErrNotExist) {
 		return openedInfo, false, nil
 	}

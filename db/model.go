@@ -321,8 +321,7 @@ func (m *Model) WithSearch(fields []string, data map[string]interface{}) *ModelQ
 		if !ok {
 			continue
 		}
-		value, exists := searchData[field]
-		if !exists {
+		if _, exists := searchData[field]; !exists {
 			continue
 		}
 		payload, err := cloneDatabaseMap(searchData)
@@ -330,7 +329,7 @@ func (m *Model) WithSearch(fields []string, data map[string]interface{}) *ModelQ
 			mq.query = mq.query.setError(err)
 			return mq
 		}
-		derived := searcher(mq.query, value, payload)
+		derived := searcher(mq.query, payload[field], payload)
 		if derived == nil {
 			mq.query = mq.query.setError(fmt.Errorf("%w: 搜索器 %q 返回空 Query", ErrInvalidModel, field))
 			continue
@@ -582,142 +581,6 @@ func (m *Model) OnlyTrashed() *ModelQuery {
 	return mq
 }
 
-// With 预加载指定关联。
-func (m *Model) With(relations ...string) *ModelQuery {
-	mq := m.newModelQuery()
-	mq.relations = append([]string(nil), relations...)
-	return mq
-}
-
-// DefineHasOne 定义一对一关联。
-func (m *Model) DefineHasOne(name string, relatedModel *Model, foreignKey string, localKey string) error {
-	return m.registerRelation(RelationDefinition{
-		Name:       name,
-		Type:       relationHasOne,
-		Related:    relatedModel,
-		ForeignKey: foreignKey,
-		LocalKey:   localKey,
-	})
-}
-
-// DefineHasMany 定义一对多关联。
-func (m *Model) DefineHasMany(name string, relatedModel *Model, foreignKey string, localKey string) error {
-	return m.registerRelation(RelationDefinition{
-		Name:       name,
-		Type:       relationHasMany,
-		Related:    relatedModel,
-		ForeignKey: foreignKey,
-		LocalKey:   localKey,
-	})
-}
-
-// DefineBelongsTo 定义反向关联。
-func (m *Model) DefineBelongsTo(name string, relatedModel *Model, foreignKey string, ownerKey string) error {
-	return m.registerRelation(RelationDefinition{
-		Name:       name,
-		Type:       relationBelongsTo,
-		Related:    relatedModel,
-		ForeignKey: foreignKey,
-		OwnerKey:   ownerKey,
-	})
-}
-
-// DefineBelongsToMany 定义多对多关联。
-// pivotTable: 中间表名（不含前缀，框架会自动拼接）
-// foreignKey: 当前模型在中间表中的外键字段名
-// relatedForeignKey: 关联模型在中间表中的外键字段名
-// localKey: 当前模型的主键字段名
-// 对应 ThinkPHP 的 $this->belongsToMany(Role::class, 'user_role', 'role_id', 'user_id')
-func (m *Model) DefineBelongsToMany(name string, relatedModel *Model, pivotTable string, foreignKey string, relatedForeignKey string, localKey string) error {
-	return m.registerRelation(RelationDefinition{
-		Name:              name,
-		Type:              relationBelongsToMany,
-		Related:           relatedModel,
-		ForeignKey:        foreignKey,
-		LocalKey:          localKey,
-		PivotTable:        pivotTable,
-		RelatedForeignKey: relatedForeignKey,
-	})
-}
-
-func (m *Model) registerRelation(definition RelationDefinition) error {
-	if m == nil || definition.Related == nil {
-		return fmt.Errorf("%w: 当前模型和关联模型不能为空", ErrInvalidRelation)
-	}
-	if err := m.validationError(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidRelation, err)
-	}
-	if err := definition.Related.validationError(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidRelation, err)
-	}
-	identifiers := []string{definition.Name, definition.ForeignKey}
-	switch definition.Type {
-	case relationHasOne, relationHasMany:
-		identifiers = append(identifiers, definition.LocalKey)
-	case relationBelongsTo:
-		identifiers = append(identifiers, definition.OwnerKey)
-	case relationBelongsToMany:
-		identifiers = append(identifiers, definition.LocalKey, definition.PivotTable, definition.RelatedForeignKey)
-	default:
-		return fmt.Errorf("%w: 未知关联类型 %q", ErrInvalidRelation, definition.Type)
-	}
-	for _, identifier := range identifiers {
-		if err := validateIdentifier(identifier); err != nil {
-			return fmt.Errorf("%w: 非法关联标识符 %q: %w", ErrInvalidRelation, identifier, err)
-		}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, duplicated := m.relations[definition.Name]; duplicated {
-		return fmt.Errorf("%w: 关联 %q 已定义", ErrInvalidRelation, definition.Name)
-	}
-	m.relations[definition.Name] = definition
-	return nil
-}
-
-// BelongsToMany 立即查询多对多关联。
-// 通过中间表进行两次查询：先查中间表取关联 ID，再查关联表取数据。
-func (m *Model) BelongsToMany(relatedModel *Model, pivotTable string, foreignKey string, relatedForeignKey string, localKeyValue interface{}) ([]map[string]interface{}, error) {
-	if err := validateImmediateRelation(m, relatedModel, pivotTable, foreignKey, relatedForeignKey); err != nil {
-		return nil, err
-	}
-	mq := m.newModelQuery()
-	relatedQuery := mq.relationModelQuery(relatedModel)
-	if err := relatedQuery.validationError(); err != nil {
-		return nil, err
-	}
-	keyValue, usable, err := resolveRelationKeyValue(localKeyValue)
-	if err != nil {
-		return nil, err
-	}
-	if !usable {
-		return []map[string]interface{}{}, nil
-	}
-	m.mu.RLock()
-	database := m.db
-	m.mu.RUnlock()
-	// 1. 查询中间表，获取关联模型的 ID 列表
-	pivotRows, err := mq.newRelationTableQuery(database, pivotTable).Field(relatedForeignKey).Where(foreignKey+" = ?", keyValue).Select()
-	if err != nil {
-		return nil, fmt.Errorf("查询中间表 %s 失败: %w", pivotTable, err)
-	}
-	if len(pivotRows) == 0 {
-		return []map[string]interface{}{}, nil
-	}
-
-	// 2. 提取关联模型 ID
-	relatedKeys, err := collectRelationKeys(pivotRows, relatedForeignKey)
-	if err != nil {
-		return nil, err
-	}
-	if len(relatedKeys) == 0 {
-		return []map[string]interface{}{}, nil
-	}
-
-	// 3. 查询关联模型
-	return relatedQuery.WhereIn(relatedModel.primaryKeyField(), relatedKeys).SelectMaps()
-}
-
 // query 返回当前模型对应的查询对象。
 // Model 存储的是短表名，使用 Name() 自动拼接前缀。
 func (m *Model) query() *Query {
@@ -822,10 +685,11 @@ func (m *Model) Create(v interface{}) error {
 		if r.persisted {
 			return fmt.Errorf("%w: 记录已经创建", ErrInvalidModel)
 		}
-		if _, err := snapshotModelFields(r.owner); err != nil {
+		before, err := snapshotModelFields(r.owner)
+		if err != nil {
 			return err
 		}
-		return writer.insertOwnedRecord(r)
+		return writer.insertOwnedRecord(r, before)
 	}
 	if err := m.operationReady(); err != nil {
 		return err

@@ -179,20 +179,21 @@ func TestWhereFieldSafe(t *testing.T) {
 	db := NewDB(&mockConnection{})
 
 	q := db.Table("users").WhereField("age", ">=", 18).WhereField("status", "=", 1)
-	if len(q.where) != 2 {
-		t.Fatalf("WhereField 应生成 2 个 where 条件，实际 %d", len(q.where))
+	where, args := q.sqlParts()
+	if len(where) != 2 {
+		t.Fatalf("WhereField 应生成 2 个 where 条件，实际 %d", len(where))
 	}
-	if q.where[0] != "age >= ?" {
-		t.Fatalf("WhereField 条件格式不正确: %s", q.where[0])
+	if where[0] != "age >= ?" {
+		t.Fatalf("WhereField 条件格式不正确: %s", where[0])
 	}
-	if q.where[1] != "status = ?" {
-		t.Fatalf("WhereField 条件格式不正确: %s", q.where[1])
+	if where[1] != "status = ?" {
+		t.Fatalf("WhereField 条件格式不正确: %s", where[1])
 	}
-	if len(q.args) != 2 {
-		t.Fatalf("WhereField args 数量不正确，期望 2，实际 %d", len(q.args))
+	if len(args) != 2 {
+		t.Fatalf("WhereField args 数量不正确，期望 2，实际 %d", len(args))
 	}
-	if q.args[0] != 18 || q.args[1] != 1 {
-		t.Fatalf("WhereField args 值不正确: %v", q.args)
+	if args[0] != 18 || args[1] != 1 {
+		t.Fatalf("WhereField args 值不正确: %v", args)
 	}
 }
 

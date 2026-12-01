@@ -58,7 +58,8 @@ func NewModelFor(ctx context.Context, database *DB, instance any, options ...Mod
 	// 提前分配匿名嵌入链，提升的配置方法才能安全访问其接收者；失败时恢复原值。
 	original := reflect.New(value.Type()).Elem()
 	original.Set(value)
-	field, err := writableModelScanField(value, metadata.modelPath)
+	candidate := modelScanCandidate{value: value}
+	field, err := candidate.writableField(metadata.modelPath)
 	if err != nil {
 		return nil, err
 	}

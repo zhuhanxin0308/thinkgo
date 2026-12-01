@@ -61,11 +61,7 @@ func (m *Mongo) connectWith(config db.Config, connect mongoConnectFunc) (db.Conn
 		return nil, errors.Join(err, client.Disconnect(closeCtx))
 	}
 
-	return &mongodriver.MongoConnection{
-		Client:           client,
-		Database:         validated.Database,
-		OperationTimeout: operationTimeout,
-	}, nil
+	return mongodriver.NewConnectionWithDefaultBSON(client, validated.Database, operationTimeout), nil
 }
 
 // buildMongoURI 使用标准 URL 构造 MongoDB 地址，防止凭据中的特殊字符改写 URI 结构。
@@ -116,6 +112,8 @@ func buildMongoURI(config db.Config) (string, error) {
 		Path:     config.Database,
 		RawQuery: query.Encode(),
 	}
+	// 驱动以查询参数规则解码库名，路径中的字面加号必须显式转义。
+	uri.RawPath = strings.ReplaceAll(uri.EscapedPath(), "+", "%2B")
 	if config.Username != "" {
 		uri.User = url.UserPassword(config.Username, config.Password)
 	}

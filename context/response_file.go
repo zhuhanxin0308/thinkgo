@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/regularfile"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -136,7 +137,7 @@ func (r *Response) openDownloadFile() (*os.File, os.FileInfo, error) {
 	if !pathWithinDownloadRoot(rootReal, verifiedReal) {
 		return nil, nil, errors.Join(ErrUnsafeDownloadPath, file.Close())
 	}
-	verifiedInfo, verifiedStatErr := os.Stat(verifiedReal)
+	verifiedInfo, verifiedStatErr := winfile.LstatIdentity(verifiedReal)
 	if verifiedStatErr != nil {
 		return nil, nil, errors.Join(verifiedStatErr, file.Close())
 	}

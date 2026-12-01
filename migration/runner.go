@@ -214,14 +214,13 @@ func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches i
 		}
 		return ordered[left].order > ordered[right].order
 	})
-	for index := range ordered {
-		history[index] = ordered[index].entry
-	}
 	result := Result{}
-	for index, applied := range history {
-		if index == 0 || applied.Batch != history[index-1].Batch {
+	// Store 可以借出内部历史切片，并在 Revert 中原地删除。只筛选和遍历 Runner 自己的计划。
+	for index, item := range ordered {
+		applied := item.entry
+		if index == 0 || applied.Batch != ordered[index-1].entry.Batch {
 			if batches == 0 {
-				history = history[:index]
+				ordered = ordered[:index]
 				break
 			}
 			batches--
@@ -233,7 +232,8 @@ func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches i
 			return result, fmt.Errorf("回滚迁移 %s 失败: %w", applied.Name, err)
 		}
 	}
-	for _, applied := range history {
+	for _, item := range ordered {
+		applied := item.entry
 		current := definitions[applied.Name]
 		if err := store.Revert(ctx, current); err != nil {
 			return result, fmt.Errorf("回滚迁移 %s 失败: %w", applied.Name, err)
@@ -296,7 +296,7 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 		return fmt.Errorf("%w: 未知恢复结论 %q", ErrInvalidMigration, resolution)
 	}
 	return runner.withMigrationLock(ctx, func(store Store) error {
-		if err := store.Ensure(ctx); err != nil {
+		if err := runner.ensureInitialHistory(ctx, store); err != nil {
 			return fmt.Errorf("初始化迁移历史失败: %w", err)
 		}
 		journalStore, ok := store.(JournalStore)
@@ -322,7 +322,11 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 		if err := journalStore.ResolveDirty(ctx, entry.Name, resolution); err != nil {
 			return fmt.Errorf("恢复 dirty 迁移 %s 失败: %w", name, err)
 		}
-		_, _, _, err = runner.validatedHistory(ctx, store)
+		// 恢复已经执行，再次完整核验元表及历史，保留独立的后置检查。
+		if err := store.Ensure(ctx); err != nil {
+			return fmt.Errorf("初始化迁移历史失败: %w", err)
+		}
+		_, _, _, err = runner.readValidatedHistory(ctx, store)
 		return err
 	})
 }
@@ -401,9 +405,22 @@ func (runner *Runner) statusesFromHistory(history []History) []Status {
 }
 
 func (runner *Runner) validatedHistory(ctx context.Context, store Store) ([]History, map[string]Migration, int64, error) {
-	if err := store.Ensure(ctx); err != nil {
+	if err := runner.ensureInitialHistory(ctx, store); err != nil {
 		return nil, nil, 0, fmt.Errorf("初始化迁移历史失败: %w", err)
 	}
+	return runner.readValidatedHistory(ctx, store)
+}
+
+func (runner *Runner) ensureInitialHistory(ctx context.Context, store Store) error {
+	// 内建存储已在同一固定会话建表并推进 fencing，回调前没有业务代码。
+	// 自定义锁或装饰器可能执行自己的准备步骤，仍在其回调边界核验 Store。
+	if _, builtIn := runner.store.(*DatabaseStore); builtIn {
+		return nil
+	}
+	return store.Ensure(ctx)
+}
+
+func (runner *Runner) readValidatedHistory(ctx context.Context, store Store) ([]History, map[string]Migration, int64, error) {
 	history, err := store.Applied(ctx)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("读取迁移历史失败: %w", err)

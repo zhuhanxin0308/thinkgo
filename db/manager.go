@@ -15,12 +15,13 @@ type Manager struct {
 	connections     map[string]*DB
 	factories       map[string]*lazyConnectionFactory
 	handles         map[ConnectionID]*managedConnection
+	discarding      map[ConnectionID]*managedConnection
 	lock            sync.RWMutex
 	closed          bool
 	initErr         error
 	factoryClosing  chan struct{}
 	factoryWG       sync.WaitGroup
-	factoryCloseErr error
+	pendingCloseErr error
 	closeOnce       sync.Once
 	closeErr        error
 }
@@ -150,14 +151,15 @@ func (m *Manager) addConnection(name string, connection *DB, fromFactory bool) e
 		return fmt.Errorf("%w: %s", ErrDuplicateConnection, name)
 	}
 	handle, exists := m.handles[identity]
+	if m.discarding[identity] != nil {
+		return ErrDatabaseClosed
+	}
 	if !exists {
 		handle = candidateHandle
 	}
 	if err := connection.attachManagedConnection(handle); err != nil {
 		return err
 	}
-	// Manager 接管物理连接的关闭时机，先封闭全部 DB 包装器，再等待共享租约。
-	handle.managerOwned.Store(true)
 	if !exists {
 		m.handles[identity] = handle
 	}
@@ -260,14 +262,9 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 	}
 	if err == nil {
 		if addErr := m.addConnection(name, connection, true); addErr != nil {
-			closeErr := m.closeUnattachedConnection(connection)
+			closeErr := m.DiscardUnregistered(connection)
 			err = errors.Join(addErr, closeErr)
 			connection = nil
-			if closeErr != nil {
-				m.lock.Lock()
-				m.factoryCloseErr = errors.Join(m.factoryCloseErr, closeErr)
-				m.lock.Unlock()
-			}
 		}
 	}
 	// 格式化错误可能调用第三方 Error/Format，必须在结果结算之前完成。
@@ -276,24 +273,6 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 	}
 	returned = true
 	return connection, err
-}
-
-func (m *Manager) closeUnattachedConnection(connection *DB) error {
-	if connection == nil {
-		return nil
-	}
-	candidateHandle, err := connection.managedConnectionHandle()
-	if err == nil && candidateHandle != nil && candidateHandle.id != "" {
-		m.lock.RLock()
-		_, shared := m.handles[candidateHandle.id]
-		m.lock.RUnlock()
-		if shared {
-			// 该物理连接已由 Manager 的共享句柄统一管理租约与关闭，仅封闭未挂载的包装器。
-			connection.markClosed()
-			return nil
-		}
-	}
-	return connection.Close()
 }
 
 func callConnectionFactorySafely(factory ConnectionFactory) (connection *DB, err error) {
@@ -347,14 +326,14 @@ func (m *Manager) Close() error {
 		for _, connection := range connections {
 			connection.markClosed()
 		}
-		for _, handle := range handles {
-			result = errors.Join(result, handle.Close())
-		}
+		// 已准入的工厂可能交回托管连接的别名，必须先接收这些租约再开始物理关闭。
 		m.factoryWG.Wait()
-		m.lock.RLock()
-		factoryCloseErr := m.factoryCloseErr
-		m.lock.RUnlock()
-		m.closeErr = errors.Join(result, factoryCloseErr)
+		defer func() {
+			m.lock.RLock()
+			m.closeErr = errors.Join(result, m.pendingCloseErr)
+			m.lock.RUnlock()
+		}()
+		closeManagedConnections(handles, &result)
 	})
 	return m.closeErr
 }

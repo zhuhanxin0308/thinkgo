@@ -35,27 +35,13 @@ func normalizeDatabaseWriteMap(source map[string]interface{}, location *time.Loc
 }
 
 func cloneDatabaseValues(source []interface{}) ([]interface{}, error) {
-	return cloneDatabaseValuesWithExtraCapacity(source, 0)
-}
-
-// cloneDatabaseValuesWithExtraCapacity 深拷贝参数并为批量追加预留容量。
-func cloneDatabaseValuesWithExtraCapacity(source []interface{}, extraCapacity int) ([]interface{}, error) {
 	if source == nil {
-		if extraCapacity <= 0 {
-			return nil, nil
-		}
-	}
-	if extraCapacity < 0 {
-		extraCapacity = 0
-	}
-	capacity := len(source) + extraCapacity
-	if capacity < len(source) {
-		capacity = len(source)
+		return nil, nil
 	}
 	if len(source) > maxDatabaseValueNodes {
 		return nil, fmt.Errorf("%w: 参数列表超过节点预算", ErrInvalidQuery)
 	}
-	cloned := make([]interface{}, len(source), capacity)
+	cloned := make([]interface{}, len(source))
 	state := databaseValueSnapshot{remaining: maxDatabaseValueNodes}
 	for index, value := range source {
 		var err error

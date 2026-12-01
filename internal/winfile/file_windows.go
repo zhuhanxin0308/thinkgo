@@ -68,15 +68,30 @@ func nativePathPointer(path string) (*uint16, error) {
 
 // Open 统一受管文件的共享模式和原生错误路径。
 func Open(path string, access, disposition uint32) (*os.File, error) {
+	return openFile(path, access, disposition, windows.FILE_ATTRIBUTE_NORMAL)
+}
+
+func openFile(path string, access, disposition, flags uint32) (*os.File, error) {
 	name, err := nativePathPointer(path)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	handle, err := windows.CreateFile(name, access, shareMode, nil, disposition, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	handle, err := windows.CreateFile(name, access, shareMode, nil, disposition, flags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+// LstatIdentity 从元数据句柄立即取得卷号和文件编号，保留末级重解析点自身的身份。
+// Windows 的 os.Lstat 可能留待 SameFile 再按原路径打开文件，届时路径可能过长或已被替换。
+func LstatIdentity(path string) (os.FileInfo, error) {
+	file, err := openFile(path, 0, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	return info, errors.Join(err, file.Close())
 }
 
 // Matches 确认句柄、期望身份和当前路径指向同一普通文件；调用方继续使用该句柄执行操作。
@@ -88,7 +103,7 @@ func Matches(path string, handle *os.File, expected os.FileInfo) (os.FileInfo, b
 	if !opened.Mode().IsRegular() {
 		return nil, false, ErrUnsafeFile
 	}
-	current, err := os.Lstat(path)
+	current, err := LstatIdentity(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return opened, false, nil
 	}

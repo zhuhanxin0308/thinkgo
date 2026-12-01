@@ -71,7 +71,7 @@ func withGuard(ctx context.Context, path string, lock func(context.Context, *os.
 }
 
 func acquireGuard(ctx context.Context, path string, lock func(context.Context, *os.File) error) (acquired *os.File, result error) {
-	before, err := os.Lstat(path)
+	before, err := LstatIdentity(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -96,7 +96,7 @@ func acquireGuard(ctx context.Context, path string, lock func(context.Context, *
 	}
 	locked = true
 	opened, openedErr := handle.Stat()
-	current, currentErr := os.Lstat(path)
+	current, currentErr := LstatIdentity(path)
 	if openedErr != nil || currentErr != nil {
 		return nil, errors.Join(ErrUnsafeGuard, openedErr, currentErr)
 	}

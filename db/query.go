@@ -12,12 +12,11 @@ import (
 // Query 表示一次独立的链式查询构建过程。
 // 每次调用 DB.Name() 都会返回新的 Query 实例，避免跨请求状态污染。
 type Query struct {
+	queryConditions
 	db                  *DB
 	table               string
 	rawTableName        bool // true 表示 table 已包含前缀，不再自动拼接（对应 ThinkPHP 的 Db::table()）
-	where               []string
-	args                []interface{}
-	predicate           Predicate
+	complexWhereArgs    bool
 	limit               int
 	offset              int
 	order               string
@@ -123,8 +122,7 @@ func newQueryWithOwner(db *DB, table string, isRaw bool, owner *Tx) *Query {
 		db:                 db,
 		table:              table,
 		rawTableName:       isRaw,
-		where:              make([]string, 0),
-		args:               make([]interface{}, 0),
+		queryConditions:    queryConditions{where: []string{}, args: []interface{}{}},
 		joins:              make([]joinClause, 0),
 		havingArgs:         make([]interface{}, 0),
 		setExprs:           make([]setExpression, 0),
@@ -316,12 +314,7 @@ func (q *Query) appendWhereField(field string, op string, value interface{}) *Qu
 	if err != nil {
 		return q.setError(fmt.Errorf("unsafe whereField operator: %w", err))
 	}
-	return q.appendWhereFieldWithBuilder(field, normalizedOperator, value, q.builder())
-}
-
-// appendWhereFieldWithBuilder 在批量条件构造时复用已解析的方言构建器。
-func (q *Query) appendWhereFieldWithBuilder(field string, normalizedOperator string, value interface{}, builder Builder) *Query {
-	return q.appendQueryNode("AND", comparisonNode(field, normalizedOperator, value), builder)
+	return q.appendQueryNode("AND", comparisonNode(field, normalizedOperator, value), q.builder())
 }
 
 // WhereMap 添加等值条件集合，对应 ThinkPHP 的 where(['name' => 'john', 'status' => 1])。
@@ -335,7 +328,8 @@ func (q *Query) WhereMap(conditions map[string]interface{}) *Query {
 // 每个条件是 [field, operator, value] 格式的切片。
 // 示例: WhereFields([][]interface{}{{"age", ">=", 18}, {"status", "=", 1}})
 func (q *Query) WhereFields(conditions [][]interface{}) *Query {
-	q = q.cloneWithCapacity(len(conditions), len(conditions))
+	q = q.clone()
+	batchCapacity := len(conditions)
 	builder := q.builder()
 	for _, cond := range conditions {
 		if len(cond) != 3 {
@@ -356,7 +350,7 @@ func (q *Query) WhereFields(conditions [][]interface{}) *Query {
 		if err != nil {
 			return q.setError(fmt.Errorf("unsafe whereField operator: %w", err))
 		}
-		q = q.appendWhereFieldWithBuilder(field, normalizedOperator, cond[2], builder)
+		q = q.appendCondition("AND", comparisonNode(field, normalizedOperator, cond[2]), builder, &batchCapacity)
 	}
 	return q
 }

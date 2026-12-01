@@ -263,19 +263,20 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 	}
 	rows := make([]map[string]interface{}, 0, len(records))
 	for index, record := range records {
+		if record == nil {
+			return nil, fmt.Errorf("%w: Neo4j 第 %d 行为空记录", ErrInvalidDatabaseRow, index)
+		}
 		if projected {
+			if len(record.Keys) != len(record.Values) {
+				return nil, fmt.Errorf("%w: Neo4j 第 %d 行字段数和值数不一致", ErrInvalidDatabaseRow, index)
+			}
 			row := make(map[string]interface{}, len(record.Keys))
-			seenKeys := make(map[string]struct{}, len(record.Keys))
-			for _, key := range record.Keys {
-				if _, duplicated := seenKeys[key]; duplicated {
+			location := c.Location()
+			for column, key := range record.Keys {
+				if _, duplicated := row[key]; duplicated {
 					return nil, fmt.Errorf("%w: Neo4j 第 %d 行包含重复字段 %q", ErrInvalidDatabaseRow, index, key)
 				}
-				seenKeys[key] = struct{}{}
-				value, exists := record.Get(key)
-				if !exists {
-					return nil, fmt.Errorf("%w: Neo4j 第 %d 行缺少字段 %q", ErrInvalidDatabaseRow, index, key)
-				}
-				row[key] = normalizeNeo4jValueInLocation(value, c.Location())
+				row[key] = normalizeNeo4jValueInLocation(record.Values[column], location)
 			}
 			rows = append(rows, row)
 			continue
@@ -378,11 +379,7 @@ func (c *Neo4jConnection) createNode(parent context.Context, table string, data 
 	if err != nil {
 		return 0, err
 	}
-	props, err := cloneDatabaseMapChecked(data)
-	if err != nil {
-		return 0, err
-	}
-	record, err := c.operationExecutor().Single(ctx, neo4j.AccessModeWrite, fmt.Sprintf("CREATE (n:%s $props) RETURN count(n)", label), map[string]interface{}{"props": props})
+	record, err := c.operationExecutor().Single(ctx, neo4j.AccessModeWrite, fmt.Sprintf("CREATE (n:%s $props) RETURN count(n)", label), map[string]interface{}{"props": data})
 	if err != nil {
 		return 0, err
 	}
@@ -412,11 +409,7 @@ func (c *Neo4jConnection) updateNodes(parent context.Context, table string, data
 	if err != nil {
 		return 0, err
 	}
-	props, err := cloneDatabaseMapChecked(data)
-	if err != nil {
-		return 0, err
-	}
-	params["props"] = props
+	params["props"] = data
 	cypher := fmt.Sprintf("MATCH (n:%s) WHERE %s SET n += $props RETURN count(n)", label, whereClause)
 	record, err := c.operationExecutor().Single(ctx, neo4j.AccessModeWrite, cypher, params)
 	if err != nil {

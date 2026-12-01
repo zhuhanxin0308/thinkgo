@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/apppath"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 // NewFileInRoot 在指定运行目录内创建文件 Session，拒绝指向目录外的相对路径。
@@ -77,7 +78,7 @@ func verifyFileSessionDirectory(directory *os.Root, path string) (os.FileInfo, e
 	if err != nil {
 		return nil, err
 	}
-	actual, err := os.Lstat(path)
+	actual, err := winfile.LstatIdentity(path)
 	if err != nil {
 		return nil, err
 	}

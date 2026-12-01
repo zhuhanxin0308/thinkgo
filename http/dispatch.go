@@ -510,10 +510,7 @@ func (h *Http) availableControllerActionParameterNames(req *context.Request) []s
 			keys = append(keys, key)
 		}
 	} else {
-		query, _ := req.QueryValues()
-		for key := range query {
-			keys = append(keys, key)
-		}
+		keys, _ = req.QueryKeys()
 	}
 	sort.Strings(keys)
 	return keys
@@ -534,18 +531,14 @@ func (h *Http) controllerActionSourceValue(req *context.Request, name string) (i
 		value, exists := req.All()[name]
 		return value, exists
 	}
-	query, err := req.QueryValues()
-	if err != nil {
-		return nil, false
-	}
-	values, exists := query[name]
-	if !exists || len(values) == 0 {
+	values, exists, err := req.QueryValuesFor(name)
+	if err != nil || !exists || len(values) == 0 {
 		return nil, false
 	}
 	if len(values) == 1 {
 		return values[0], true
 	}
-	return append([]string(nil), values...), true
+	return values, true
 }
 
 func (h *Http) controllerActionBindMode() string {

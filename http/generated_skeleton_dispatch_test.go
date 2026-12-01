@@ -128,6 +128,9 @@ func TestNativePublicFilesPreserveHTTPResponses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(publicDirectory, "asset.txt"), []byte("application-prefixed asset"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(publicDirectory, "report%20final.txt"), []byte("literal file name"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	initial := serveGeneratedSkeletonRequest(t, kernel, http.MethodGet, "/robots.txt", false, nil)
 	modified := initial.Header().Get("Last-Modified")
 	if initial.Code != http.StatusOK || modified == "" {
@@ -144,6 +147,7 @@ func TestNativePublicFilesPreserveHTTPResponses(t *testing.T) {
 		{http.MethodHead, "/robots.txt", nil, http.StatusOK, ""},
 		{http.MethodGet, "/robots.txt", http.Header{"If-Modified-Since": []string{modified}}, http.StatusNotModified, ""},
 		{http.MethodGet, "/index/asset.txt", nil, http.StatusOK, "application-prefixed asset"},
+		{http.MethodGet, "/index/report%2520final.txt?version=1", nil, http.StatusOK, "literal file name"},
 		{http.MethodHead, "/missing/file.txt", nil, http.StatusNotFound, ""},
 	} {
 		recorder := serveGeneratedSkeletonRequest(t, kernel, test.method, test.path, false, test.headers)

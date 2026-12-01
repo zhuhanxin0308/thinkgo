@@ -463,6 +463,9 @@ jobs:
         run: |
           set -euo pipefail
           env GOOS="$THINKGO_MATRIX_GOOS" GOARCH="$THINKGO_MATRIX_GOARCH" GOARM="$THINKGO_MATRIX_GOARM" go build -mod=readonly ./...
+          if [[ "$THINKGO_MATRIX_GOARCH" == arm ]]; then
+            env GOOS="$THINKGO_MATRIX_GOOS" GOARCH="$THINKGO_MATRIX_GOARCH" GOARM="$THINKGO_MATRIX_GOARM" go test -mod=readonly -c -o "$RUNNER_TEMP/db.test" ./db
+          fi
 
   publish:
     name: Publish framework module

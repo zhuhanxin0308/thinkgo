@@ -181,7 +181,7 @@ func TestPinnedTransactionGoexitRollsBack(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if transaction != nil {
-			_ = transaction.handle.Rollback()
+			_ = transaction.tx.Rollback()
 		}
 		if pinned != nil {
 			_ = pinned.finish()

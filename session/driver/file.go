@@ -123,26 +123,43 @@ func (f *File) Clear() error {
 		if err != nil {
 			return err
 		}
-		now := time.Now()
-		var result error
-		for _, entry := range entries {
-			name := entry.Name()
-			remove := isManagedSessionFilename(name)
-			if strings.HasPrefix(name, ".tmp-session-") {
-				info, err := entry.Info()
-				if err != nil {
-					result = errors.Join(result, ignoreSessionNotExist(err))
-					continue
-				}
-				remove = now.Sub(info.ModTime()) >= fileSessionTempMaxAge
+		return f.clearEntries(entries, time.Now())
+	})
+}
+
+func (f *File) clearEntries(entries []os.DirEntry, now time.Time) error {
+	var result error
+	temporaryCutoff := now.Add(-fileSessionTempMaxAge)
+	for _, entry := range entries {
+		name := entry.Name()
+		temporary := strings.HasPrefix(name, ".tmp-session-")
+		if !temporary && !isManagedSessionFilename(name) {
+			continue
+		}
+		if temporary {
+			// 枚举阶段的错误需要保留；旧时间戳不能授权删除后续同名文件。
+			listed, err := entry.Info()
+			if err != nil {
+				result = errors.Join(result, ignoreSessionNotExist(err))
+				continue
 			}
-			if remove {
-				_, err := f.removeManagedFile(filepath.Join(f.path, name), time.Time{})
-				result = errors.Join(result, err)
+			if listed.ModTime().After(temporaryCutoff) {
+				continue
 			}
 		}
-		return result
-	})
+		path := filepath.Join(f.path, name)
+		info, err := winfile.LstatIdentity(path)
+		if err != nil {
+			result = errors.Join(result, ignoreSessionNotExist(err))
+			continue
+		}
+		if temporary && info.ModTime().After(temporaryCutoff) {
+			continue
+		}
+		_, err = removeObservedSessionFile(path, info, time.Time{})
+		result = errors.Join(result, err)
+	}
+	return result
 }
 
 // Update 的回调和提交持有同一内核锁，进程暂停不会因租约过期失去排他性。
@@ -216,10 +233,14 @@ func (f *File) GC(maxLifetime time.Duration) (int, error) {
 }
 
 func (f *File) removeManagedFile(path string, deadline time.Time) (bool, error) {
-	info, err := os.Lstat(path)
+	info, err := winfile.LstatIdentity(path)
 	if err != nil {
 		return false, ignoreSessionNotExist(err)
 	}
+	return removeObservedSessionFile(path, info, deadline)
+}
+
+func removeObservedSessionFile(path string, info os.FileInfo, deadline time.Time) (bool, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false, fmt.Errorf("%w: %s", ErrUnsafeSessionFile, path)
 	}
@@ -318,7 +339,7 @@ func readManagedFileWithOpen(path string, limit int64, open func(string) (*os.Fi
 		return nil, linkInfo, false, err
 	}
 	openedInfo, statErr := handle.Stat()
-	currentInfo, verifyErr := os.Lstat(path)
+	currentInfo, verifyErr := winfile.LstatIdentity(path)
 	if verifyErr == nil && currentInfo != nil &&
 		(currentInfo.Mode()&os.ModeSymlink != 0 || !currentInfo.Mode().IsRegular()) {
 		_ = handle.Close()

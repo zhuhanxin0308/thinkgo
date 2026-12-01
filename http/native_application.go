@@ -37,7 +37,7 @@ type applicationResolution struct {
 }
 
 func (resolution applicationResolution) requestContext(host string) fwcontext.ApplicationContext {
-	return fwcontext.NewApplicationContextWithURLPrefix(
+	return fwcontext.NewApplicationContextFromURLPath(
 		resolution.name,
 		resolution.originalPath,
 		resolution.rewrittenPath,

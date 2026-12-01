@@ -69,26 +69,38 @@ func selectRelationRows(query *ModelQuery, keyField string, keys []interface{}) 
 
 // selectRelationKeyBatches 按执行连接的参数预算预加载关联，保留已有条件和事务。
 func selectRelationKeyBatches(query *Query, field string, keys []interface{}) ([]map[string]interface{}, error) {
+	return selectRelationBatches(query, field, keys, false)
+}
+
+func selectRelationBatches(query *Query, field string, keys []interface{}, uniquePrimaryKeys bool) ([]map[string]interface{}, error) {
 	if err := query.ensureValid(); err != nil {
 		return nil, err
 	}
-	budget := maxQueryArgumentsForQuery(query) - len(query.args) - len(query.havingArgs)
+	budget := maxQueryArgumentsForQuery(query) - query.argumentCount() - len(query.havingArgs)
 	if len(keys) <= budget {
 		return query.WhereIn(field, keys).Select()
 	}
 	if err := query.validateQueryArgumentAppend(1); err != nil {
 		return nil, err
 	}
-	var rows []map[string]interface{}
+	rows := make([]map[string]interface{}, 0)
+	var seen map[relationComparableKey]bool
+	if uniquePrimaryKeys {
+		seen = make(map[relationComparableKey]bool)
+	}
+	oracleDialect := query.isOracleDialect()
 	for batch := range slices.Chunk(keys, budget) {
-		batchKeys := make(map[relationComparableKey]bool, len(batch))
-		for _, value := range batch {
-			key, usable, err := relationComparableValueKey(value)
-			if err != nil {
-				return nil, err
-			}
-			if usable {
-				batchKeys[key] = true
+		var batchKeys map[relationComparableKey]bool
+		if !uniquePrimaryKeys {
+			batchKeys = make(map[relationComparableKey]bool, len(batch))
+			for _, value := range batch {
+				key, usable, err := relationComparableValueKey(value)
+				if err != nil {
+					return nil, err
+				}
+				if usable {
+					batchKeys[key] = true
+				}
 			}
 		}
 		found, err := query.WhereIn(field, batch).Select()
@@ -96,7 +108,7 @@ func selectRelationKeyBatches(query *Query, field string, keys []interface{}) ([
 			return nil, err
 		}
 		for _, row := range found {
-			value, exists := row[field]
+			value, exists := databaseResultField(row, field, oracleDialect)
 			if !exists {
 				return nil, fmt.Errorf("%w: 结果缺少关联字段 %q", ErrInvalidRelation, field)
 			}
@@ -104,11 +116,20 @@ func selectRelationKeyBatches(query *Query, field string, keys []interface{}) ([
 			if err != nil {
 				return nil, err
 			}
-			// 数据库的排序规则和类型转换可能让同一行命中不同批次。
-			// 只保留与当前批次连接键对应的行，避免重复关联。
-			if usable && batchKeys[key] {
-				rows = append(rows, row)
+			if !usable {
+				continue
 			}
+			// 立即查询按返回的主键去重，保留排序规则或类型转换产生的匹配。
+			// 预加载还需将记录挂回父行，只接收本批次的原始连接键。
+			if uniquePrimaryKeys {
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+			} else if !batchKeys[key] {
+				continue
+			}
+			rows = append(rows, row)
 		}
 		if err := validateMaterializedRows(rows); err != nil {
 			return nil, err
@@ -267,6 +288,10 @@ func relationFloatValueKey(typeName string, value float64, bitSize int) (string,
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return "", false, fmt.Errorf("%w: 关联键不能使用非有限浮点数", ErrInvalidRelation)
 	}
+	// SQL 相等比较和 Go 浮点比较均将正零与负零视为同一个键。
+	if value == 0 {
+		return typeName + ":0", true, nil
+	}
 	return typeName + ":" + strconv.FormatFloat(value, 'g', -1, bitSize), true, nil
 }
 
@@ -381,11 +406,7 @@ func relationValueKey(value interface{}) (string, bool, error) {
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return typeName + ":" + strconv.FormatUint(reflected.Uint(), 10), true, nil
 	case reflect.Float32, reflect.Float64:
-		numeric := reflected.Float()
-		if math.IsNaN(numeric) || math.IsInf(numeric, 0) {
-			return "", false, fmt.Errorf("%w: 关联键不能使用非有限浮点数", ErrInvalidRelation)
-		}
-		return typeName + ":" + strconv.FormatFloat(numeric, 'g', -1, reflected.Type().Bits()), true, nil
+		return relationFloatValueKey(typeName, reflected.Float(), reflected.Type().Bits())
 	default:
 		return "", false, fmt.Errorf("%w: 不支持关联键类型 %T", ErrInvalidRelation, value)
 	}

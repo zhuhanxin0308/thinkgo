@@ -80,6 +80,13 @@ func TestFileCacheWindowsLongPath(t *testing.T) {
 	if ok, err := store.ReleaseLock(key, owner); err != nil || !ok {
 		t.Fatalf("释放长路径租约失败: %t %v", ok, err)
 	}
+	const nextOwner = "next-worker"
+	if ok, err := store.AcquireLock(key, nextOwner, time.Minute); err != nil || !ok {
+		t.Fatalf("接管已释放的长路径租约失败: %t %v", ok, err)
+	}
+	if ok, err := store.ReleaseLock(key, owner); err != nil || ok {
+		t.Fatalf("旧所有者释放了接管后的长路径租约: %t %v", ok, err)
+	}
 	for _, value := range []string{"first", "replaced"} {
 		if err := store.Set(key, value, 0); err != nil {
 			t.Fatal(err)
@@ -93,5 +100,14 @@ func TestFileCacheWindowsLongPath(t *testing.T) {
 	}
 	if _, found, err := store.Get(key); err != nil || found {
 		t.Fatalf("长路径缓存删除后仍可见: %t %v", found, err)
+	}
+	if err := store.Set(key, "cleanup", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Get(key); err != nil || found {
+		t.Fatalf("清理目录没有删除已确认身份的长路径缓存项: %t %v", found, err)
 	}
 }

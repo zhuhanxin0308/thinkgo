@@ -121,3 +121,42 @@ func testPostgresCatalogPrimaryKeys(t *testing.T) {
 		})
 	}
 }
+
+// 将列和域约束的组合逐项与 PostgreSQL 标准目录对照，覆盖实时读取、缓存和跨连接重载。
+func testPostgresCatalogDomainNullability(t *testing.T) {
+	database, fresh := connectLiveSQL(t, "pgsql"), connectLiveSQL(t, "pgsql")
+	schema := liveSQLTableName()
+	if _, err := database.Execute("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := database.Execute("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, ddl := range []string{
+		"CREATE DOMAIN " + schema + ".required_code AS text NOT NULL",
+		"CREATE DOMAIN " + schema + ".optional_code AS text",
+		"CREATE TABLE " + schema + ".orders (note text, label text NOT NULL, optional " + schema + ".optional_code, required " + schema + ".required_code)",
+	} {
+		if _, err := database.Execute(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := database.Query("SELECT column_name::text AS column_name, is_nullable::text AS is_nullable FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", schema, "orders")
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("标准字段目录不完整：%v，%v", rows, err)
+	}
+	assertLiveCatalogRoundTrip(t, database, fresh, schema+".orders", func(columns []db.SchemaColumn) {
+		t.Helper()
+		if len(columns) != len(rows) {
+			t.Fatalf("字段数量不符：%v", columns)
+		}
+		for index, column := range columns {
+			row := rows[index]
+			if column.Name != row["column_name"] || column.Nullable != (row["is_nullable"] == "YES") {
+				t.Errorf("字段 %s 可空性为 %t，标准目录为 %v", column.Name, column.Nullable, row)
+			}
+		}
+	})
+}

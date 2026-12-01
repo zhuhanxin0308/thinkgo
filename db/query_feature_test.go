@@ -50,17 +50,18 @@ func TestWhereSupportsClosureOrColumnTimeAndExpression(t *testing.T) {
 	if q.err != nil {
 		t.Fatalf("增强 Where 链式调用不应报错，实际为 %v", q.err)
 	}
-	if len(q.where) != 3 {
-		t.Fatalf("增强 Where 应生成 3 个 where 片段，实际为 %d", len(q.where))
+	where, _ := q.sqlParts()
+	if len(where) != 3 {
+		t.Fatalf("增强 Where 应生成 3 个 where 片段，实际为 %d", len(where))
 	}
-	if q.where[0] != "((status = ? OR role = ?) OR type = ?)" {
-		t.Fatalf("闭包 + WhereOr 编译结果不正确，实际为 %q", q.where[0])
+	if where[0] != "((status = ? OR role = ?) OR type = ?)" {
+		t.Fatalf("闭包 + WhereOr 编译结果不正确，实际为 %q", where[0])
 	}
-	if q.where[1] != "start_time < end_time" {
-		t.Fatalf("WhereColumn 编译结果不正确，实际为 %q", q.where[1])
+	if where[1] != "start_time < end_time" {
+		t.Fatalf("WhereColumn 编译结果不正确，实际为 %q", where[1])
 	}
-	if q.where[2] != "updated_at > NOW()" {
-		t.Fatalf("WhereExp 编译结果不正确，实际为 %q", q.where[2])
+	if where[2] != "updated_at > NOW()" {
+		t.Fatalf("WhereExp 编译结果不正确，实际为 %q", where[2])
 	}
 
 	timeQuery := database.Table("users").WhereTime("create_time", "today")

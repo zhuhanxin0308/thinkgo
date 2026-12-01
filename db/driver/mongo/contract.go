@@ -42,7 +42,6 @@ var (
 	ErrQueryResultTooMany      = db.ErrQueryResultTooMany
 	ErrUnsafeFullTableMutation = db.ErrUnsafeFullTableMutation
 	validateIdentifier         = db.ValidateDriverIdentifier
-	validateDataKeys           = db.ValidateDriverData
 	validateOrderClause        = db.ValidateDriverOrder
 )
 

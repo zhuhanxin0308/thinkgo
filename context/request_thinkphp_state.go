@@ -37,7 +37,7 @@ type requestThinkPHPState struct {
 	createdAt time.Time
 
 	getValues    map[string]interface{}
-	getSet       bool
+	getMayFormat bool
 	postValues   map[string]interface{}
 	postSet      bool
 	cookieValues map[string]interface{}
@@ -119,8 +119,9 @@ func (r *Request) WithGet(values map[string]interface{}) *Request {
 		return r
 	}
 	state.mu.Lock()
+	// 即使传入 nil 也发布非 nil 空映射，表示显式清空 GET 并屏蔽原始查询。
 	state.getValues = cloneRequestMap(values)
-	state.getSet = true
+	state.getMayFormat = queryMayCallFormatter(state.getValues)
 	state.mu.Unlock()
 	return r
 }
@@ -500,7 +501,7 @@ func (r *Request) getValue(key string) (interface{}, bool) {
 	state := r.peekThinkPHPState()
 	if state != nil {
 		state.mu.RLock()
-		if state.getSet {
+		if state.getValues != nil {
 			value, ok := state.getValues[key]
 			state.mu.RUnlock()
 			return value, ok
@@ -622,15 +623,15 @@ func parseFormInput(input string) (map[string]interface{}, error) {
 	return result, nil
 }
 
-// 来源由覆盖入口复制后整份替换；内部可以只读，跨出请求所有权边界时再复制。
-func (r *Request) getOverrides() (map[string]interface{}, bool) {
+// 返回不可变覆盖来源及其格式化风险；nil 映射表示仍读取原始查询。
+func (r *Request) getOverrides() (values map[string]interface{}, mayFormat bool) {
 	state := r.peekThinkPHPState()
 	if state == nil {
 		return nil, false
 	}
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	return state.getValues, state.getSet
+	return state.getValues, state.getMayFormat
 }
 
 func (r *Request) postOverrides() (map[string]interface{}, bool) {

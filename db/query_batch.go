@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -217,7 +218,11 @@ func buildBatchInsertChunk(build Builder, table string, fields []string, rows []
 	}
 	// 常规批次通常远小于包预算，先直接验证完整候选批次，避免每次都进入二分构建多份 SQL。
 	fullQuery, fullValues := buildBatchInsertStatement(build, table, fields, rows[:maxRows])
-	if batchStatementFits(build, fullQuery, fullValues, maxBytes) {
+	fits, err := batchStatementFits(build, fullQuery, fullValues, maxBytes)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	if fits {
 		return fullQuery, fullValues, maxRows, nil
 	}
 
@@ -228,7 +233,11 @@ func buildBatchInsertChunk(build Builder, table string, fields []string, rows []
 	for low <= high {
 		middle := low + (high-low)/2
 		query, values := buildBatchInsertStatement(build, table, fields, rows[:middle])
-		if batchStatementFits(build, query, values, maxBytes) {
+		fits, err := batchStatementFits(build, query, values, maxBytes)
+		if err != nil {
+			return "", nil, 0, err
+		}
+		if fits {
 			bestRows = middle
 			bestQuery = query
 			bestValues = values
@@ -328,47 +337,78 @@ func maxBatchStatementBytes(build Builder) int {
 
 // batchStatementFits 使用 database/sql 支持的值类型估算参数包大小。
 // 该估算只用于提前分批，最终仍由驱动执行层进行严格校验。
-func batchStatementFits(build Builder, query string, values []interface{}, maxBytes int) bool {
-	if maxBytes <= 0 {
-		return true
-	}
-	estimated, ok := estimateBatchStatementBytes(build.Rebind(query), values)
-	return ok && estimated <= int64(maxBytes)
-}
-
-func estimateBatchStatementBytes(query string, values []interface{}) (int64, bool) {
-	total := int64(len(query)) + batchStatementEnvelopeBytes
+func batchStatementFits(build Builder, query string, values []interface{}, maxBytes int) (bool, error) {
+	total := int64(len(build.Rebind(query))) + batchStatementEnvelopeBytes
+	mysql := sqlBuilderDialect(build) == "mysql"
 	for _, value := range values {
-		valueBytes, ok := estimateBatchValueBytes(value)
-		if !ok || total > math.MaxInt64-valueBytes-batchStatementParameterOverheadBytes {
-			return 0, false
+		valueBytes, err := estimateBatchValueBytes(value, mysql)
+		if err != nil {
+			return false, fmt.Errorf("%w: 批量参数 %T 无法估算: %w", ErrInvalidQuery, value, err)
+		}
+		if total > math.MaxInt64-valueBytes-batchStatementParameterOverheadBytes {
+			return false, nil
 		}
 		total += valueBytes + batchStatementParameterOverheadBytes
 	}
-	return total, true
+	return total <= int64(maxBytes), nil
 }
 
-func estimateBatchValueBytes(value interface{}) (int64, bool) {
-	converted, err := driver.DefaultParameterConverter.ConvertValue(value)
+func estimateBatchValueBytes(value interface{}, mysql bool) (int64, error) {
+	var converted driver.Value
+	var err error
+	if mysql {
+		converted, err = mysqlBatchParameter(value)
+	} else {
+		converted, err = driver.DefaultParameterConverter.ConvertValue(value)
+	}
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	switch typed := converted.(type) {
 	case nil:
-		return 0, true
+		return 0, nil
 	case bool:
-		return 1, true
+		return 1, nil
 	case int64, uint64, float64:
-		return 8, true
+		return 8, nil
 	case []byte:
-		return int64(len(typed)), true
+		return int64(len(typed)), nil
 	case string:
-		return int64(len(typed)), true
+		return int64(len(typed)), nil
 	case time.Time:
-		return batchStatementTimeValueBytes, true
+		return batchStatementTimeValueBytes, nil
 	default:
-		return 0, false
+		return 0, fmt.Errorf("不支持估算数据库值 %T", converted)
 	}
+}
+
+// mysqlBatchParameter 与驱动保持一致：无符号标量及取值器返回的 uint64 都按 8 字节传输。
+func mysqlBatchParameter(value interface{}) (driver.Value, error) {
+	for !driver.IsValue(value) {
+		rv := reflect.ValueOf(value)
+		if valuer, ok := value.(driver.Valuer); ok {
+			if rv.Kind() == reflect.Pointer && rv.IsNil() && rv.Type().Elem().Implements(snapshotDriverValuerType) {
+				return nil, nil
+			}
+			result, err := valuer.Value()
+			if _, unsigned := result.(uint64); err == nil && !unsigned && !driver.IsValue(result) {
+				return nil, fmt.Errorf("取值器返回了非法数据库值 %T", result)
+			}
+			return result, err
+		}
+		switch rv.Kind() {
+		case reflect.Uint, reflect.Uint64:
+			return rv.Uint(), nil
+		case reflect.Pointer:
+			if rv.IsNil() {
+				return nil, nil
+			}
+			value = rv.Elem().Interface()
+		default:
+			return driver.DefaultParameterConverter.ConvertValue(value)
+		}
+	}
+	return value, nil
 }
 
 // chunkReadLimit 返回带一行 look-ahead 的读取上限，避免精确整批结束时再发空查询。
@@ -441,7 +481,7 @@ func (q *Query) ChunkByIdWithCodec(count int, pkField string, codec CursorCodec,
 		hasMore := hasLookAhead && len(rows) > count
 		visibleRows := rows
 		if hasMore {
-			visibleRows = rows[:count]
+			visibleRows = visiblePageRows(rows, count)
 		}
 		next, err := cursorPageLastCursor(visibleRows, cursorField, lastID, codec)
 		if err != nil {
@@ -507,7 +547,7 @@ func (q *Query) Chunk(count int, callback func(rows []map[string]interface{}) bo
 		hasMore := hasLookAhead && len(rows) > count
 		visibleRows := rows
 		if hasMore {
-			visibleRows = rows[:count]
+			visibleRows = visiblePageRows(rows, count)
 		}
 		if !callback(visibleRows) {
 			break
