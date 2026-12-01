@@ -136,11 +136,15 @@ func (registry *Registry) register(method, path string, operation *openapi3.Oper
 			return ErrInvalidDocument
 		}
 		if previous, exists := registry.document.Components.Schemas[name]; exists {
-			before, _ := json.Marshal(previous)
-			after, _ := json.Marshal(schema)
-			if string(before) != string(after) {
+			same, err := sameSchemaComponent(previous, schema)
+			if err != nil {
+				return fmt.Errorf("%w: 比较 Schema %q 失败: %v", ErrInvalidDocument, name, err)
+			}
+			if !same {
 				return fmt.Errorf("%w: Schema %q 内容冲突", ErrDuplicateOperation, name)
 			}
+			// 相等的标准数值可以有不同写法；保留首次登记的组件及其发布原文。
+			delete(clonedSchemas, name)
 		}
 	}
 	item := registry.document.Paths.Value(normalizedPath)

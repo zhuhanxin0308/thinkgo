@@ -14,7 +14,7 @@ func (p *exactDocumentPlan) fallbackWithLegacyKeywords(check exactInstanceCheck)
 	if err != nil {
 		return nil, "", err
 	}
-	compiler, err := newExactSchemaCompiler(map[string]any{"$defs": graph.definitions}, check.direction, true)
+	compiler, err := newExactSchemaCompiler(map[string]any{"$defs": graph.definitions}, check.direction, true, &p.numbers)
 	return compiler, exactOpenAPIDocumentURL + ref, err
 }
 

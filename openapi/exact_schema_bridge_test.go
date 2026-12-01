@@ -20,14 +20,14 @@ func exactBridgeTestCompiler(t *testing.T, document, direction string, legacy bo
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := newExactSchemaCompiler(value.(map[string]any), direction, legacy)
+	compiler, err := newExactSchemaCompiler(value.(map[string]any), direction, legacy, &exactNumberScope{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return compiler
 }
 
-func exactBridgeTestSchema(t *testing.T, compiler *exactSchemaCompiler, pointer string) *jsonschema.Schema {
+func exactBridgeTestSchema(t *testing.T, compiler *exactSchemaCompiler, pointer string) *exactCompiledSchema {
 	t.Helper()
 	schema, err := compiler.Compile(exactOpenAPIDocumentURL + (&url.URL{Fragment: pointer}).String())
 	if err != nil {
@@ -285,7 +285,7 @@ func TestExactSchemaBridgePatternReferencesAndSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := newExactSchemaCompiler(source, "", true)
+	compiler, err := newExactSchemaCompiler(source, "", true, &exactNumberScope{})
 	if err != nil {
 		t.Fatal(err)
 	}

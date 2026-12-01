@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -43,30 +44,58 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 		return document.Validate(ctx, openapi3.EnableMultiError())
 	}
 	plan := exactDocumentPlan{
-		source: source, seen: make(map[exactDocumentVisit]bool),
+		ctx: ctx, source: source, seen: make(map[exactDocumentVisit]bool),
 		compilers: make(map[exactSchemaMode]*exactSchemaCompiler), schemaRisk: make(map[*openapi3.Schema]bool),
 	}
 	if err := plan.collect(document); err != nil {
 		return err
 	}
-	for _, clear := range plan.clearSamples {
-		clear()
+	if !plan.precise {
+		return document.Validate(ctx, openapi3.EnableMultiError())
 	}
-	if err := document.Validate(ctx, openapi3.EnableMultiError()); err != nil {
-		return err
-	}
-	// 暂时用空 Schema 承载了示例的成员仍需检查其原 Schema（包括引用的兄弟字段）。
-	for _, schema := range plan.detachedSchemas {
-		if err := schema.Validate(ctx, openapi3.IsOpenAPI31OrLater(), openapi3.EnableMultiError()); err != nil {
-			return err
+	plan.mute(true)
+	structure := document.Validate(ctx, openapi3.EnableMultiError())
+	if structure != nil {
+		skipped := skippedDocumentPaths(structure)
+		for _, group := range plan.groups {
+			if skipped[group.path] {
+				group.checks = nil
+				continue
+			}
+			validate := func() error {
+				return group.owner.Validate(ctx, openapi3.IsOpenAPI31OrLater(), openapi3.EnableMultiError())
+			}
+			if validate() != nil {
+				// 在已知结构错误的成员中，只有错误之前的位置可能运行回调。
+				stop := sort.Search(len(group.checks), func(i int) bool {
+					return !group.checks[i].reachable(validate)
+				})
+				group.checks = group.checks[:stop]
+			}
 		}
 	}
-	for _, check := range plan.checks {
-		if err := plan.validate(check); err != nil {
-			return fmt.Errorf("%s: %w", check.name, err)
+	plan.mute(false)
+	var replacements []func()
+	reports := make(map[*openapi3.Origin]error)
+	for _, group := range plan.groups {
+		for _, check := range group.checks {
+			if err := plan.validate(ctx, check); err != nil {
+				err = fmt.Errorf("%s: %w", check.name, err)
+				// 让原库在实际参数或组件处包装错误，并按同一次遍历的顺序聚合兄弟成员。
+				replacements = append(replacements, func() { check.report(reports, err) })
+				break
+			}
 		}
 	}
-	return nil
+	if len(replacements) != 0 {
+		plan.mute(true)
+		for _, replace := range replacements {
+			replace()
+		}
+		structure = document.Validate(ctx, openapi3.EnableMultiError())
+		attachSampleReports(structure, reports)
+	}
+	return structure
 }
 
 // 高位整数既要保留导出文本，也要交给整数格式回调；float64 的最短文本可能掩盖实际整数舍入。
@@ -109,21 +138,50 @@ type exactInstanceCheck struct {
 	name      string
 	direction string
 	native    bool
+	example   *openapi3.ExampleRef
+	exactSampleSite
+}
+
+type exactSampleSite struct {
+	reachable func(func() error) bool
+	report    func(map[*openapi3.Origin]error, error)
 }
 
 type exactDocumentPlan struct {
-	source          map[string]any
-	seen            map[exactDocumentVisit]bool
-	clearSamples    []func()
-	detachedSchemas []*openapi3.SchemaRef
-	checks          []exactInstanceCheck
-	compilers       map[exactSchemaMode]*exactSchemaCompiler
-	schemaRisk      map[*openapi3.Schema]bool
-	resources       []string
-	legacySource    map[string]any
+	ctx          context.Context
+	source       map[string]any
+	seen         map[exactDocumentVisit]bool
+	muteSamples  []func(bool)
+	precise      bool
+	groups       []*exactSampleGroup
+	group        *exactSampleGroup
+	path         string
+	schemaRoot   *openapi3.SchemaRef
+	schemaSeen   map[*openapi3.Schema]bool
+	compilers    map[exactSchemaMode]*exactSchemaCompiler
+	schemaRisk   map[*openapi3.Schema]bool
+	resources    []string
+	legacySource map[string]any
+	numbers      exactNumberScope
 }
 
-func (p *exactDocumentPlan) validate(check exactInstanceCheck) error {
+// 独立成员可以同时报告错误，一个成员的校验在首个失败的样本处停止。
+type exactSampleGroup struct {
+	owner  exactGroupOwner
+	checks []exactInstanceCheck
+	path   string
+}
+
+type exactGroupOwner interface {
+	Validate(context.Context, ...openapi3.ValidationOption) error
+}
+
+func (p *exactDocumentPlan) validate(ctx context.Context, check exactInstanceCheck) error {
+	if check.example != nil {
+		if err := check.example.Validate(ctx, openapi3.IsOpenAPI31OrLater()); err != nil {
+			return err
+		}
+	}
 	if check.native {
 		opts := []openapi3.SchemaValidationOption{openapi3.MultiErrors(), openapi3.EnableJSONSchema2020()}
 		switch check.direction {
@@ -152,7 +210,10 @@ func (p *exactDocumentPlan) validate(check exactInstanceCheck) error {
 	if err != nil {
 		return err
 	}
-	return schema.Validate(check.value)
+	if containsUnsupportedExactNumber(check.value) {
+		return errExactNumberRange
+	}
+	return p.numbers.validate(schema, check.value)
 }
 
 func (p *exactDocumentPlan) canUseLegacyCompiler(check exactInstanceCheck, err error, modern bool) bool {
@@ -167,7 +228,7 @@ func (p *exactDocumentPlan) canUseLegacyCompiler(check exactInstanceCheck, err e
 	return true
 }
 
-func (p *exactDocumentPlan) compile(check exactInstanceCheck, legacy bool) (*jsonschema.Schema, error) {
+func (p *exactDocumentPlan) compile(check exactInstanceCheck, legacy bool) (*exactCompiledSchema, error) {
 	mode := exactSchemaMode{direction: check.direction, legacy: legacy}
 	target := exactOpenAPIDocumentURL
 	if legacy {
@@ -188,7 +249,7 @@ func (p *exactDocumentPlan) compile(check exactInstanceCheck, legacy bool) (*jso
 				return nil, err
 			}
 		}
-		compiler, err = newExactSchemaCompiler(source, mode.direction, legacy)
+		compiler, err = newExactSchemaCompiler(source, mode.direction, legacy, &p.numbers)
 		if err != nil {
 			return nil, err
 		}
