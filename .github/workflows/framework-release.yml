@@ -218,11 +218,13 @@ jobs:
             "TestLiveMySQLReadinessRecovery"
             "TestLiveMySQLRequestBodyBoundary"
             "TestLiveMySQLMigrationRecovery"
+            "TestLiveMySQLMigrationRollbackPreflight"
             "TestLiveMySQLDataMigrationsRollbackAllStatements"
             "TestLiveMySQLDataMigrationRejectsLegacyMyISAMJournal"
             "TestLiveMySQLRawSQLBoundary"
             "TestLivePostgreSQLQueryAndTransactionContract"
             "TestLivePostgreSQLGeneratedColumnSchema"
+            "TestLivePostgreSQLMigrationRollbackPreflight"
             "TestLivePostgreSQLRawSQLBoundary"
             "TestLivePostgresRebindLexicalContract"
             "TestLiveMongoOperationContract"
@@ -436,7 +438,7 @@ jobs:
           cache-dependency-path: go.sum
           check-latest: false
 
-      - name: Run ARMv7 log driver error counters
+      - name: Run ARMv7 regression contracts
         if: matrix.goarch == 'arm' && matrix.goarm == '7'
         timeout-minutes: 6
         shell: bash
@@ -451,6 +453,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install --no-install-recommends -y qemu-user
           go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
+          # 在真实 32 位执行中检查超宽计数，编译成功不能证明整数转换后仍保留原约束。
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=120s -run '^(TestExactSchemaCountRange|TestExactCountNativeWordWidth|TestExactCountContainsKeepsDraftAndEvaluation|TestExactCountDynamicScopeSelectsOuterUnsignedLimit|TestRegistryUnsignedMinimumReportsDeclaredLimit|TestReviewRegistryKeepsUnsignedMaximumLength)$' ./openapi
 
       - name: Cross-build supported target
         shell: bash

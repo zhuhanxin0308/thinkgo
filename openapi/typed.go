@@ -1,7 +1,6 @@
 package openapi
 
 import (
-	"encoding/json"
 	"reflect"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -33,12 +32,12 @@ func documentedOperation(input, output reflect.Type, operationID string, success
 	if err != nil {
 		return nil, nil, err
 	}
-	var operation openapi3.Operation
-	var schemas openapi3.Schemas
-	if err := json.Unmarshal(operationJSON, &operation); err != nil {
+	operation, err := decodeOpenAPISnapshot[openapi3.Operation](operationJSON, true)
+	if err != nil {
 		return nil, nil, err
 	}
-	if err := json.Unmarshal(schemasJSON, &schemas); err != nil {
+	schemas, err := decodeOpenAPISnapshot[openapi3.Schemas](schemasJSON, true)
+	if err != nil {
 		return nil, nil, err
 	}
 	return &operation, schemas, nil

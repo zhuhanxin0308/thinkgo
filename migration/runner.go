@@ -25,7 +25,7 @@ type History struct {
 type Store interface {
 	Ensure(context.Context) error
 	Inspect(context.Context) ([]History, bool, error)
-	// 时间相同或不完整时，同批记录以存储返回的次序表示实际应用顺序。
+	// 自定义 Store 应在同批时间相同或不完整时，以返回次序表示实际应用顺序。
 	Applied(context.Context) ([]History, error)
 	Apply(context.Context, Migration, int64) error
 	Revert(context.Context, Migration) error
@@ -201,18 +201,15 @@ func (runner *Runner) withObservedMigrationLock(ctx context.Context, operation f
 	return observation.unconfirmed.Load(), err
 }
 
-type rollbackBatchesKey struct{}
-
 func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches int) (Result, error) {
-	// 只有回滚才要求内置存储证明所有选定批次的次序，读状态和无关旧批次不受影响。
-	historyCtx := context.WithValue(ctx, rollbackBatchesKey{}, batches)
-	history, definitions, _, err := runner.validatedHistory(historyCtx, store)
+	history, definitions, _, err := runner.validatedHistory(ctx, store)
 	if err != nil {
 		return Result{}, err
 	}
 	ordered := slices.Clone(history)
-	orderAppliedHistory(ordered)
+	incomplete := orderAppliedHistory(ordered)
 	slices.Reverse(ordered)
+	native, isNative := store.(*DatabaseStore)
 	result := Result{}
 	// Store 可以借出内部历史切片，并在 Revert 中原地删除。只筛选和遍历 Runner 自己的计划。
 	for index, applied := range ordered {
@@ -225,6 +222,9 @@ func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches i
 			if result.Batch == 0 {
 				result.Batch = applied.Batch
 			}
+		} else if isNative && native.dialect != "sqlite" && incomplete[applied.Batch] {
+			// 历史、定义和 dirty 核验完成后，只预检当前实际存储中选定的多记录批次。
+			return Result{}, fmt.Errorf("%w: 批次 %d 缺少可靠的应用时间，无法确认回滚顺序", ErrMigrationDrift, applied.Batch)
 		}
 		if err := validateReversibleMigration(definitions[applied.Name]); err != nil {
 			return result, fmt.Errorf("回滚迁移 %s 失败: %w", applied.Name, err)
@@ -304,15 +304,17 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 		return operationErr
 	})
 	err := lockErr
+	var confirmed bool
+	if target != nil {
+		confirmed, err = target.recoveryLockResult(lockErr)
+	}
 	if operationErr != nil {
 		// 外锁的 Is 可以只表示语义相等，不能用它证明底层数据库错误仍可解包。
-		err = errors.Join(operationErr, lockErr)
+		err = errors.Join(operationErr, err)
 	}
 	if err == nil || !targetResolved {
 		return err
 	}
-	// 其他内置方言逐目标提交；SQLite 的写入要等同一物理会话的外层提交成功。
-	confirmed := target != nil && (target.dialect != "sqlite" || target.sqliteCommitted.Load())
 	return &RecoveryError{Name: name, Resolution: resolution, confirmed: confirmed, cause: err}
 }
 

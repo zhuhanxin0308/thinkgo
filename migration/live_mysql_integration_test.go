@@ -17,26 +17,40 @@ import (
 // newLiveMySQLMigrationStore 只允许独立测试库，且拒绝接管已有迁移表。
 func newLiveMySQLMigrationStore(t *testing.T) (*db.DB, *DatabaseStore) {
 	t.Helper()
-	host, configured := os.LookupEnv("THINKGO_LIVE_MYSQL_HOST")
+	return newLiveSQLMigrationStore(t, "mysql")
+}
+
+func newLiveSQLMigrationStore(t *testing.T, driver string) (*db.DB, *DatabaseStore) {
+	t.Helper()
+	prefix := "THINKGO_LIVE_" + strings.ToUpper(driver) + "_"
+	host, configured := os.LookupEnv(prefix + "HOST")
 	if !configured {
-		t.Skip("THINKGO_LIVE_MYSQL_* 未配置")
+		t.Skipf("%s* 未配置", prefix)
 	}
 	for _, suffix := range []string{"PORT", "DATABASE", "USER", "PASSWORD"} {
-		if _, exists := os.LookupEnv("THINKGO_LIVE_MYSQL_" + suffix); !exists {
-			t.Fatalf("真实 MySQL 环境缺少 %s", suffix)
+		if _, exists := os.LookupEnv(prefix + suffix); !exists {
+			t.Fatalf("真实 %s 环境缺少 %s", driver, suffix)
 		}
 	}
-	name := os.Getenv("THINKGO_LIVE_MYSQL_DATABASE")
+	name := os.Getenv(prefix + "DATABASE")
 	if name != "thinkgo_live" && !strings.HasPrefix(name, "thinkgo_test_") {
 		t.Fatal("迁移真实测试仅允许 thinkgo_live 或 thinkgo_test_ 前缀的独立测试库")
 	}
-	connection, err := (&connector.Mysql{}).Connect(db.Config{
-		Type: "mysql", Hostname: host, Hostport: os.Getenv("THINKGO_LIVE_MYSQL_PORT"),
-		Database: name, Username: os.Getenv("THINKGO_LIVE_MYSQL_USER"), Password: os.Getenv("THINKGO_LIVE_MYSQL_PASSWORD"),
-		Charset: "utf8mb4", Params: map[string]string{"tls": "false"}, MaxOpenConns: 4, MaxIdleConns: 2,
+	var databaseConnector db.Connector = &connector.Mysql{}
+	params := map[string]string{"tls": "false"}
+	schema := "DATABASE()"
+	if driver == "pgsql" {
+		databaseConnector = &connector.Pgsql{}
+		params = map[string]string{"sslmode": "disable"}
+		schema = "current_schema()"
+	}
+	connection, err := databaseConnector.Connect(db.Config{
+		Type: driver, Hostname: host, Hostport: os.Getenv(prefix + "PORT"),
+		Database: name, Username: os.Getenv(prefix + "USER"), Password: os.Getenv(prefix + "PASSWORD"),
+		Charset: "utf8mb4", Params: params, MaxOpenConns: 4, MaxIdleConns: 2,
 	})
 	if err != nil {
-		t.Fatalf("真实 MySQL 连接失败: %v", err)
+		t.Fatalf("真实 %s 连接失败: %v", driver, err)
 	}
 	database := db.NewDB(connection)
 	t.Cleanup(func() {
@@ -46,7 +60,7 @@ func newLiveMySQLMigrationStore(t *testing.T) (*db.DB, *DatabaseStore) {
 	})
 	tables := []string{migrationHistoryTable, migrationJournalTable, migrationFenceTable}
 	for _, table := range tables {
-		rows, err := database.Query("SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?", table)
+		rows, err := database.Query("SELECT 1 FROM information_schema.tables WHERE table_schema = "+schema+" AND table_name = ?", table)
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("拒绝接管已有迁移表 %s 或无法检查其状态: %v", table, err)
 		}

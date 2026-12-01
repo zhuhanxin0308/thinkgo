@@ -167,8 +167,8 @@ func TestTagFlushRejectsLostOwnerAfterReverseRead(t *testing.T) {
 						t.Fatal(ok, err)
 					}
 					if mode == "rewrite" {
-						replacement, cancel := context.WithTimeout(t.Context(), tagMutationWait)
-						defer cancel()
+						// 接管者使用独立于旧租约的上下文，缓存管理器仍限制获取标签锁的等待时间。
+						replacement := t.Context()
 						if err := manager.ForgetContext(replacement, key); err != nil {
 							t.Fatal(err)
 						}
@@ -177,8 +177,8 @@ func TestTagFlushRejectsLostOwnerAfterReverseRead(t *testing.T) {
 						}
 						var err error
 						expectedFence, err = manager.invalidationForKey(replacement, driver, key)
-						if err != nil {
-							t.Fatal(err)
+						if err != nil || expectedFence == 0 {
+							t.Fatalf("接管者未发布有效水位：%d，%v", expectedFence, err)
 						}
 						expectedValue = "new"
 					}
@@ -219,9 +219,8 @@ func TestTagFlushKeepsEarlierTicketWithoutGuardedUpdates(t *testing.T) {
 			}{reader, driver.(AtomicUpdater), driver.(TTLAtomicUpdater), driver.(DistributedLocker)}
 			concurrent := &legacyTTLAtomicDriver{Driver: driver, AtomicUpdater: driver.(AtomicUpdater), TTLAtomicUpdater: driver.(TTLAtomicUpdater)}
 			reader.paused = func(context.Context) {
-				write, cancel := context.WithTimeout(t.Context(), tagMutationWait)
-				defer cancel()
-				if err := NewCache(nil, concurrent).SetContext(write, key, "new"); err != nil {
+				// 单键原子写者不获取标签租约，等待它提交后再检查旧票号。
+				if err := NewCache(nil, concurrent).SetContext(t.Context(), key, "new"); err != nil {
 					t.Fatal(err)
 				}
 			}

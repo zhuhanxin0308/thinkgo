@@ -289,7 +289,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 	global := c.sharedState()
 	frameDone := &atomic.Bool{}
 	scopedResolution := resolutionScope.pushWithDone(abstract, active.node, Scoped, frameDone)
-	var returned, constructed bool
+	returned := false
 	defer func() {
 		frameDone.Store(true)
 		if !returned {
@@ -297,16 +297,16 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		}
 		global.lock.RLock()
 		defer global.lock.RUnlock()
-		current, exists := global.bindings[abstract]
-		if err == nil && (!exists || current.generation != registered.generation || current.lifecycle != Scoped) {
-			err = bindingChangedError(abstract)
-		}
-
 		state.lock.Lock()
 		defer state.lock.Unlock()
-		// 工厂成功后所有权已经交给作用域；即使绑定失效，也必须保留到统一逆序关闭。
-		if constructed {
+		if err == nil {
+			// 成功构建的资源先由作用域接管；失效代际不再向任何解析者交付实例。
 			state.created = append(state.created, instance)
+			current, exists := global.bindings[abstract]
+			if !exists || current.generation != registered.generation || current.lifecycle != Scoped {
+				instance = nil
+				err = bindingChangedError(abstract)
+			}
 		}
 		active.err = err
 		if err == nil {
@@ -320,7 +320,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		close(active.done)
 	}()
 	instance, err = c.build(registered, scopedResolution, params...)
-	returned, constructed = true, err == nil
+	returned = true
 	if err != nil {
 		err = fmt.Errorf("build scoped %s failed: %w", abstract, err)
 	}

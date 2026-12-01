@@ -2,7 +2,6 @@
 package openapi
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -109,12 +107,12 @@ func (registry *Registry) register(method, path string, operation *openapi3.Oper
 	if err != nil {
 		return err
 	}
-	clonedOperation, err := cloneOperation(operation)
+	clonedOperation, err := cloneOperation(operation, schemas != nil)
 	if err != nil {
 		return err
 	}
 	key := operationKey(normalizedMethod, normalizedPath)
-	clonedSchemas, err := cloneJSON(schemas)
+	clonedSchemas, err := cloneOpenAPISnapshot(schemas, schemas != nil)
 	if err != nil {
 		return fmt.Errorf("%w: 复制组件失败: %v", ErrInvalidDocument, err)
 	}
@@ -138,11 +136,15 @@ func (registry *Registry) register(method, path string, operation *openapi3.Oper
 			return ErrInvalidDocument
 		}
 		if previous, exists := registry.document.Components.Schemas[name]; exists {
-			before, _ := json.Marshal(previous)
-			after, _ := json.Marshal(schema)
-			if string(before) != string(after) {
+			same, err := sameSchemaComponent(previous, schema)
+			if err != nil {
+				return fmt.Errorf("%w: 比较 Schema %q 失败: %v", ErrInvalidDocument, name, err)
+			}
+			if !same {
 				return fmt.Errorf("%w: Schema %q 内容冲突", ErrDuplicateOperation, name)
 			}
+			// 相等的标准数值可以有不同写法；保留首次登记的组件及其发布原文。
+			delete(clonedSchemas, name)
 		}
 	}
 	item := registry.document.Paths.Value(normalizedPath)
@@ -233,14 +235,7 @@ func (registry *Registry) JSON(ctx context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("%w: 过滤校验规则扩展失败: %v", ErrInvalidDocument, err)
 			}
 		}
-		// 在独立文档上解析内部组件引用；默认禁止外部引用，不读取网络或仓库文件。
-		loader := openapi3.NewLoader()
-		loader.Context = ctx
-		resolved, err := loader.LoadFromData(encoded)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidDocument, err)
-		}
-		if err := resolved.Validate(ctx, openapi3.EnableMultiError()); err != nil {
+		if err := validateOpenAPIDocument(ctx, encoded); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidDocument, err)
 		}
 		registry.snapshot = encoded
@@ -360,7 +355,7 @@ func (registry *Registry) ValidateRouter(router *route.Router, prefix string, ig
 	return nil
 }
 
-func cloneOperation(operation *openapi3.Operation) (*openapi3.Operation, error) {
+func cloneOperation(operation *openapi3.Operation, generated bool) (*openapi3.Operation, error) {
 	if operation == nil {
 		return nil, ErrInvalidOperation
 	}
@@ -368,7 +363,7 @@ func cloneOperation(operation *openapi3.Operation) (*openapi3.Operation, error) 
 	if operationID == "" || len(operationID) > maximumOperationID || !operationIDPattern.MatchString(operationID) {
 		return nil, fmt.Errorf("%w: operationId 非法", ErrInvalidOperation)
 	}
-	cloned, err := cloneJSON(*operation)
+	cloned, err := cloneOpenAPISnapshot(*operation, generated)
 	if err != nil {
 		return nil, fmt.Errorf("%w: 复制失败: %v", ErrInvalidOperation, err)
 	}
@@ -380,24 +375,16 @@ func cloneOperation(operation *openapi3.Operation) (*openapi3.Operation, error) 
 }
 
 func cloneJSON[T any](value T) (T, error) {
-	var cloned T
+	return cloneOpenAPISnapshot(value, false)
+}
+
+func cloneOpenAPISnapshot[T any](value T, generated bool) (T, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
+		var cloned T
 		return cloned, err
 	}
-	if err = json.Unmarshal(encoded, &cloned); err != nil {
-		return cloned, err
-	}
-	// kin-openapi 的自定义解码器会在内部把非结构化数字转成 float64。
-	// 用同一份序列化数据恢复这些字段，保留库处理引用和结构的结果。
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	decoder.UseNumber()
-	var exact any
-	if err = decoder.Decode(&exact); err != nil {
-		return cloned, err
-	}
-	restoreExactOpenAPILiterals(reflect.ValueOf(&cloned).Elem(), exact)
-	return cloned, nil
+	return decodeOpenAPISnapshot[T](encoded, generated)
 }
 
 func normalizeMethod(method string) (string, error) {
