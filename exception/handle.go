@@ -448,6 +448,10 @@ func (h *Handle) renderDebugPage(w http.ResponseWriter, r *http.Request, err int
 		return h.renderInternalServerError(w, nil)
 	}
 	frames := parseGoStack(string(debug.Stack()))
+	for i := range frames {
+		frame := &frames[i]
+		frame.Source = loadSourceContext(frame.File, frame.Line, sourceWindowRadius)
+	}
 	data := templateData{
 		ErrorType:  getErrorType(err),
 		Message:    safeExceptionText(err),

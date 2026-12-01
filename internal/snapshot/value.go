@@ -22,6 +22,14 @@ const MaxNodes = 65536
 // ErrUnsupportedValue 表示源值无法安全复制。
 var ErrUnsupportedValue = errors.New("数据无法安全复制")
 
+// CheckBudget 只判断直接成员的最小节点需求，不预扣预算；nil 表示调用方未设预算。
+func CheckBudget(remaining *int, required int) error {
+	if remaining != nil && *remaining < required {
+		return fmt.Errorf("%w: 快照节点数超过上限", ErrUnsupportedValue)
+	}
+	return nil
+}
+
 type visitKey struct {
 	typ      reflect.Type
 	pointer  uintptr
@@ -88,8 +96,8 @@ func CopyAtWithBudget(input interface{}, depth int, spans *Spans, remaining *int
 func (copier *valueCopier) copyValue(value reflect.Value, depth int, deepest *int) (reflect.Value, error) {
 	if copier.remaining != nil {
 		*copier.remaining--
-		if *copier.remaining < 0 {
-			return reflect.Value{}, fmt.Errorf("%w: 快照节点数超过上限", ErrUnsupportedValue)
+		if err := CheckBudget(copier.remaining, 0); err != nil {
+			return reflect.Value{}, err
 		}
 	}
 	if depth > MaxDepth {
@@ -112,6 +120,9 @@ func (copier *valueCopier) copyValue(value reflect.Value, depth int, deepest *in
 	case reflect.Pointer, reflect.Map, reflect.Slice:
 		return copier.copyReference(value, depth, deepest)
 	case reflect.Array:
+		if err := CheckBudget(copier.remaining, value.Len()); err != nil {
+			return reflect.Value{}, err
+		}
 		result := reflect.New(typ).Elem()
 		return copier.copyElements(result, value, depth, deepest)
 	case reflect.Struct:
@@ -129,6 +140,10 @@ func (copier *valueCopier) copyReference(value reflect.Value, depth int, deepest
 	}
 	typ := value.Type()
 	visit := visitKey{typ: typ, pointer: value.Pointer()}
+	if value.Kind() == reflect.Map {
+		// 不同的可转换映射类型可以共享同一存储。以空类型标记映射身份，与指针及切片区分。
+		visit.typ = nil
+	}
 	if value.Kind() == reflect.Slice {
 		visit.length, visit.capacity = value.Len(), value.Cap()
 	}
@@ -140,7 +155,19 @@ func (copier *valueCopier) copyReference(value reflect.Value, depth int, deepest
 			return reflect.Value{}, fmt.Errorf("%w: 值嵌套过深", ErrUnsupportedValue)
 		}
 		*deepest = max(*deepest, depth+copied.height)
+		if copied.value.Type() != typ {
+			if !copied.value.CanConvert(typ) {
+				return reflect.Value{}, fmt.Errorf("%w: 共享映射无法转换为 %s", ErrUnsupportedValue, typ)
+			}
+			return copied.value.Convert(typ), nil
+		}
 		return copied.value, nil
+	}
+	if value.Kind() != reflect.Pointer {
+		// 只有首次展开的映射和切片需要为每个直接成员至少访问一个节点。
+		if err := CheckBudget(copier.remaining, value.Len()); err != nil {
+			return reflect.Value{}, err
+		}
 	}
 	// 尚未完成的节点只作为循环检测标记。完成后复用副本，保留已共享的引用。
 	if copier.visited == nil {
