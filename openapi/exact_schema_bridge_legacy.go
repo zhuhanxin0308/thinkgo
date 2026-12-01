@@ -3,6 +3,7 @@ package openapi
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -44,15 +45,6 @@ func (rule exactLegacyMultipleOf) Validate(ctx *jsonschema.ValidatorContext, val
 }
 
 type exactLegacyReference struct{ jump *jsonschema.Schema }
-
-type exactLegacyNot struct{ schema *jsonschema.Schema }
-
-func (rule exactLegacyNot) Validate(ctx *jsonschema.ValidatorContext, value any) {
-	// 不进入丢弃错误种类的布尔快路，同值循环仍须与其他校验失败区分。
-	if ctx.Validate(rule.schema, value, nil) == nil {
-		ctx.AddError(&kind.Not{})
-	}
-}
 
 func (rule exactLegacyReference) Validate(ctx *jsonschema.ValidatorContext, value any) {
 	// 通过原生 Ref 保留跨位置跳转；直接以子 Schema 访问祖先会破坏错误路径计算。
@@ -119,6 +111,42 @@ type exactLegacyDirection struct {
 	direction  string
 }
 
+type exactLegacyProperties struct {
+	fields     map[string]*jsonschema.Schema
+	additional any
+}
+
+// 旧访值器按属性名依次校验已声明字段和附加字段，业务格式可观察这个顺序。
+func (rule exactLegacyProperties) Validate(ctx *jsonschema.ValidatorContext, value any) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	var extra []string
+	for _, name := range slices.Sorted(maps.Keys(object)) {
+		child := rule.fields[name]
+		if child == nil {
+			switch additional := rule.additional.(type) {
+			case *jsonschema.Schema:
+				child = additional
+			case bool:
+				if !additional {
+					extra = append(extra, name)
+				}
+			}
+		}
+		if child != nil {
+			ctx.AddErr(ctx.Validate(child, object[name], []string{name}))
+		}
+		if child != nil || rule.additional != nil {
+			ctx.EvaluatedProp(name)
+		}
+	}
+	if len(extra) != 0 {
+		ctx.AddError(&kind.AdditionalProperties{Properties: extra})
+	}
+}
+
 func (rule exactLegacyDirection) Validate(ctx *jsonschema.ValidatorContext, value any) {
 	object, ok := value.(map[string]any)
 	if !ok {
@@ -137,10 +165,11 @@ type exactDiscriminatorBranch struct {
 }
 
 type exactDiscriminator struct {
-	property string
-	mapping  map[string]string
-	oneOf    []exactDiscriminatorBranch
-	anyOf    []exactDiscriminatorBranch
+	property    string
+	mapping     map[string]string
+	oneOf       []exactDiscriminatorBranch
+	anyOf       []exactDiscriminatorBranch
+	directional bool
 }
 
 func newExactDiscriminator(source, parent map[string]any, schema *jsonschema.Schema) exactDiscriminator {
@@ -175,28 +204,28 @@ func exactDiscriminatorBranches(source any, schemas []*jsonschema.Schema) []exac
 	return branches
 }
 
-func (rule exactDiscriminator) Validate(ctx *jsonschema.ValidatorContext, value any) {
+func (rule exactDiscriminator) matches(ctx *jsonschema.ValidatorContext, value any) bool {
 	var selected string
 	if object, ok := value.(map[string]any); ok && rule.property != "" {
 		name, ok := object[rule.property].(string)
 		if !ok {
 			ctx.AddError(exactSchemaFailure{keyword: "discriminator", err: fmt.Errorf("属性 %q 必须存在且为字符串", rule.property)})
-			return
+			return false
 		}
 		if len(rule.mapping) > 0 {
 			if selected, ok = rule.mapping[name]; !ok {
 				ctx.AddError(exactSchemaFailure{keyword: "discriminator", err: fmt.Errorf("属性 %q 没有映射值 %q", rule.property, name)})
-				return
+				return false
 			}
 		}
 	}
-	rule.validateChoice(ctx, value, selected, rule.oneOf, true)
-	rule.validateChoice(ctx, value, selected, rule.anyOf, false)
+	return rule.validateChoice(ctx, value, selected, rule.oneOf, true) &&
+		rule.validateChoice(ctx, value, selected, rule.anyOf, false)
 }
 
-func (exactDiscriminator) validateChoice(ctx *jsonschema.ValidatorContext, value any, selected string, branches []exactDiscriminatorBranch, one bool) {
+func (rule exactDiscriminator) validateChoice(ctx *jsonschema.ValidatorContext, value any, selected string, branches []exactDiscriminatorBranch, one bool) bool {
 	if len(branches) == 0 {
-		return
+		return true
 	}
 	var matches []int
 	var failures []*jsonschema.ValidationError
@@ -209,26 +238,35 @@ func (exactDiscriminator) validateChoice(ctx *jsonschema.ValidatorContext, value
 		} else {
 			matches = append(matches, i)
 			if !one {
-				return
+				// 旧访值器再次访问首个命中分支，其返回值被忽略，业务格式回调仍可观察本次访问。
+				_ = ctx.Validate(branch.schema, value, nil)
+				return true
 			}
 		}
 	}
 	if one && len(matches) != 1 {
 		ctx.AddErrors(failures, &kind.OneOf{Subschemas: matches})
+		return false
+	} else if one && rule.directional {
+		_ = ctx.Validate(branches[matches[0]].schema, value, nil)
 	} else if !one {
 		ctx.AddErrors(failures, &kind.AnyOf{})
+		return false
 	}
+	return true
 }
 
-type exactLegacyNull struct {
-	body        *jsonschema.Schema
-	nullBody    *jsonschema.Schema
-	permitsNull bool
+type exactLegacyApplicators struct {
+	body           *jsonschema.Schema
+	not            *jsonschema.Schema
+	choice         exactDiscriminator
+	allOf          []*jsonschema.Schema
+	permitsNull    bool
+	hasCombination bool
 }
 
-// 显式允许 null 时旧访问器先返回；组合允许 null 时不再用父级类型和枚举二次拒绝。
-// 仅旧路径的边界节点使用薄包装，现代路径的 evaluated 元数据保持原样。
-func adaptExactLegacyNull(schema *jsonschema.Schema, source map[string]any) {
+// 旧访值器先检查 null、not 和组合，全部通过后才进入本对象的字段规则。
+func adaptLegacyApplicators(schema *jsonschema.Schema, source map[string]any, direction string) {
 	if source == nil {
 		return
 	}
@@ -242,21 +280,22 @@ func adaptExactLegacyNull(schema *jsonschema.Schema, source map[string]any) {
 			hasCombination = true
 		}
 	}
-	if !permitsNull && !hasCombination {
+	if !permitsNull && !hasCombination && schema.Not == nil {
 		if schema.Types == nil {
 			// {} 被标准编译器折叠为 true；旧访问器仍区分空对象和布尔 true。
 			schema.Bool = nil
-			schema.Extensions = append(schema.Extensions, exactLegacyNull{})
+			schema.Extensions = append(schema.Extensions, exactLegacyApplicators{})
 		}
 		return
 	}
 	body := *schema
-	rule := exactLegacyNull{body: &body, permitsNull: permitsNull}
-	if hasCombination {
-		nullBody := body
-		nullBody.Types, nullBody.Enum = nil, nil
-		rule.nullBody = &nullBody
+	rule := exactLegacyApplicators{body: &body, not: body.Not, allOf: body.AllOf, permitsNull: permitsNull, hasCombination: hasCombination}
+	if len(body.OneOf) != 0 || len(body.AnyOf) != 0 {
+		discriminator, _ := source["discriminator"].(map[string]any)
+		rule.choice = newExactDiscriminator(discriminator, source, &body)
+		rule.choice.directional = direction != ""
 	}
+	body.Not, body.OneOf, body.AnyOf, body.AllOf = nil, nil, nil, nil
 	*schema = jsonschema.Schema{
 		Location: body.Location, DraftVersion: body.DraftVersion,
 		ReadOnly: body.ReadOnly, WriteOnly: body.WriteOnly,
@@ -264,19 +303,34 @@ func adaptExactLegacyNull(schema *jsonschema.Schema, source map[string]any) {
 	}
 }
 
-func (rule exactLegacyNull) Validate(ctx *jsonschema.ValidatorContext, value any) {
-	body := rule.body
-	if value == nil {
-		if rule.permitsNull {
-			return
-		}
-		if rule.nullBody == nil {
-			ctx.AddError(exactSchemaFailure{keyword: "type", err: fmt.Errorf("此 Schema 未允许 null")})
-			return
-		}
-		body = rule.nullBody
+func (rule exactLegacyApplicators) Validate(ctx *jsonschema.ValidatorContext, value any) {
+	if value == nil && rule.permitsNull {
+		return
 	}
-	if body != nil {
-		ctx.AddErr(ctx.Validate(body, value, nil))
+	if rule.not != nil && ctx.Validate(rule.not, value, nil) == nil {
+		ctx.AddError(&kind.Not{})
+		return
+	}
+	if !rule.choice.matches(ctx, value) {
+		return
+	}
+	var failures []*jsonschema.ValidationError
+	for _, branch := range rule.allOf {
+		if err := ctx.Validate(branch, value, nil); err != nil {
+			failures = append(failures, err.(*jsonschema.ValidationError))
+		}
+	}
+	if len(failures) != 0 {
+		ctx.AddErrors(failures, &kind.AllOf{})
+		return
+	}
+	if value == nil {
+		if !rule.hasCombination {
+			ctx.AddError(exactSchemaFailure{keyword: "type", err: fmt.Errorf("此 Schema 未允许 null")})
+		}
+		return
+	}
+	if rule.body != nil {
+		ctx.AddErr(ctx.Validate(rule.body, value, nil))
 	}
 }

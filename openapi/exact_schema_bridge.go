@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -18,43 +19,84 @@ const exactOpenAPIDocumentURL = "https://example.com/schema.json"
 // exactSchemaCompiler 复用标准精确校验器，仅接回文档库既有的 OpenAPI 行为。
 // 编译后的图属于当前导出过程，不修改调用方快照或第三方实现。
 type exactSchemaCompiler struct {
-	compiler  *jsonschema.Compiler
-	document  any
-	direction string
-	legacy    bool
-	adapted   map[*jsonschema.Schema]bool
+	compiler    *jsonschema.Compiler
+	observer    *jsonschema.Compiler
+	numbers     *exactNumberScope
+	unreadable  map[*jsonschema.Schema][]string
+	document    any
+	direction   string
+	legacy      bool
+	adapted     map[*jsonschema.Schema]bool
+	countMinima map[exactCountLocation]json.Number
 }
 
-func newExactSchemaCompiler(document any, direction string, legacy bool) (*exactSchemaCompiler, error) {
-	compiler := jsonschema.NewCompiler()
-	compiler.DefaultDraft(jsonschema.Draft2020)
-	compiler.UseLoader(exactSchemaLocalLoader{})
-	if legacy {
-		// 现代编译保留原生正则失败及回退条件，旧访值器才转换 Unicode 码点。
-		compiler.UseRegexpEngine(exactSchemaRegexp)
+func newExactSchemaCompiler(document any, direction string, legacy bool, numbers *exactNumberScope) (*exactSchemaCompiler, error) {
+	c := &exactSchemaCompiler{
+		document: document, direction: direction, legacy: legacy, numbers: numbers,
+		adapted: make(map[*jsonschema.Schema]bool),
 	}
-	registerExactSchemaFormats(compiler, document)
-	compiler.AssertFormat()
-	if err := compiler.AddResource(exactOpenAPIDocumentURL, document); err != nil {
+	input, guard, sources := exactNumberCompilerInput(document, func(schema *jsonschema.Schema, invalid []string) {
+		if !legacy {
+			numbers.guard(schema, invalid)
+			return
+		}
+		// 旧方言先安装自己的格式校验和可空规则，受影响的节点沿同一次适配完成交接。
+		if c.unreadable == nil {
+			c.unreadable = make(map[*jsonschema.Schema][]string)
+		}
+		c.unreadable[schema] = invalid
+	})
+	newCompiler := func() (*jsonschema.Compiler, error) {
+		compiler := jsonschema.NewCompiler()
+		compiler.DefaultDraft(jsonschema.Draft2020)
+		compiler.UseLoader(exactSchemaLocalLoader{})
+		if legacy {
+			// 现代编译保留原生正则失败及回退条件，旧访值器才转换 Unicode 码点。
+			compiler.UseRegexpEngine(exactSchemaRegexp)
+		}
+		registerExactSchemaFormats(compiler, document)
+		compiler.AssertFormat()
+		return compiler, compiler.AddResource(exactOpenAPIDocumentURL, input)
+	}
+	compiler, err := newCompiler()
+	if err != nil {
 		return nil, err
 	}
-	return &exactSchemaCompiler{
-		compiler: compiler, document: document, direction: direction, legacy: legacy,
-		adapted: make(map[*jsonschema.Schema]bool),
-	}, nil
+	c.compiler = compiler
+	count := c.countVocabulary(sources)
+	if guard != nil || count != nil {
+		// 自定义词汇会影响第三方元 Schema 的选取。保留标准编译器作结构校验，
+		// 只在发现越界字面量时，用相同资源的独立编译队列核对真正生效的断言。
+		if c.observer, err = newCompiler(); err != nil {
+			return nil, err
+		}
+		if guard != nil {
+			c.observer.RegisterVocabulary(guard)
+		}
+		if count != nil {
+			c.observer.RegisterVocabulary(count)
+		}
+		c.observer.AssertVocabs()
+	}
+	return c, nil
 }
 
-func (c *exactSchemaCompiler) Compile(location string) (*jsonschema.Schema, error) {
+func (c *exactSchemaCompiler) Compile(location string) (*exactCompiledSchema, error) {
 	schema, err := c.compiler.Compile(location)
 	if err != nil {
 		return nil, err
+	}
+	if c.observer != nil {
+		if schema, err = c.observer.Compile(location); err != nil {
+			return nil, err
+		}
 	}
 	if c.legacy {
 		if err := c.adaptLegacy(schema); err != nil {
 			return nil, err
 		}
 	}
-	return schema, nil
+	return &exactCompiledSchema{Schema: schema, countMinima: c.countMinima}, nil
 }
 
 // 保留显式禁用外部引用的边界，不能因更换实例校验器而开放本地文件读取。
@@ -106,6 +148,9 @@ func (c *exactSchemaCompiler) adaptLegacy(schema *jsonschema.Schema) error {
 		}
 		schema.Format = &jsonschema.Format{Name: format, Validate: exactSchemaFormat(format, true, integer)}
 	}
+	if invalid := c.unreadable[schema]; len(invalid) != 0 {
+		c.numbers.guard(schema, invalid)
+	}
 	if schema.UniqueItems {
 		schema.UniqueItems = false
 		schema.Extensions = append(schema.Extensions, exactLegacyUnique{})
@@ -119,18 +164,12 @@ func (c *exactSchemaCompiler) adaptLegacy(schema *jsonschema.Schema) error {
 		schema.MultipleOf = nil
 		schema.Extensions = append(schema.Extensions, rule)
 	}
-	if schema.Not != nil {
-		schema.Extensions = append(schema.Extensions, exactLegacyNot{schema: schema.Not})
-		schema.Not = nil
-	}
-	if len(schema.OneOf) > 0 || len(schema.AnyOf) > 0 {
-		discriminator, _ := source["discriminator"].(map[string]any)
-		adapter := newExactDiscriminator(discriminator, source, schema)
-		schema.OneOf, schema.AnyOf = nil, nil
-		schema.Extensions = append(schema.Extensions, adapter)
-	}
 	c.adaptDirection(schema)
-	adaptExactLegacyNull(schema, source)
+	if len(schema.Properties) != 0 || schema.AdditionalProperties != nil {
+		schema.Extensions = append(schema.Extensions, exactLegacyProperties{fields: schema.Properties, additional: schema.AdditionalProperties})
+		schema.Properties, schema.AdditionalProperties = nil, nil
+	}
+	adaptLegacyApplicators(schema, source, c.direction)
 	return nil
 }
 
