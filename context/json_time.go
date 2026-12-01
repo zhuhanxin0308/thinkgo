@@ -20,14 +20,18 @@ type jsonTimeVisit struct {
 
 // NormalizeJSONTimes 将标准 time.Time 递归转换为 UTC，统一 HTTP JSON 时间协议。
 func NormalizeJSONTimes(value interface{}) interface{} {
-	if !containsJSONTime(reflect.ValueOf(value), make(map[jsonTimeVisit]struct{}), false) {
-		return value
+	source := reflect.ValueOf(value)
+	project := source.IsValid() && mayProjectJSONTime(source.Type()) && requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), false, false)
+	var copies map[jsonTimeVisit]reflect.Value
+	if containsJSONTime(source, make(map[jsonTimeVisit]struct{}), false) {
+		copies = make(map[jsonTimeVisit]reflect.Value)
+		normalized := normalizeJSONTimeValue(source, copies, false)
+		value = normalized.Interface()
 	}
-	normalized := normalizeJSONTimeValue(reflect.ValueOf(value), make(map[jsonTimeVisit]reflect.Value), false)
-	if !normalized.IsValid() {
-		return nil
+	if project {
+		return jsonTimeProjection{reflect.ValueOf(value), copies}
 	}
-	return normalized.Interface()
+	return value
 }
 
 // containsJSONTime 先用只读反射探测时间值，避免普通 JSON 结果被无条件深拷贝。
