@@ -1,4 +1,4 @@
-package env
+package envkey
 
 import (
 	"unsafe"
@@ -8,8 +8,8 @@ import (
 
 var compareEnvironmentKeyOrdinal = windows.NewLazySystemDLL("kernel32.dll").NewProc("CompareStringOrdinal")
 
-// processEnvironmentKeyMatches 使用系统大小写表比较捕获的键，不再次读取进程环境。
-func processEnvironmentKeyMatches(key, normalized string) bool {
+// Matches 使用系统大小写表比较环境变量名，不再次读取进程环境。
+func Matches(key, normalized string) bool {
 	if key == normalized {
 		return true
 	}

@@ -3,15 +3,13 @@ package middleware
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"html"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -20,15 +18,39 @@ import (
 )
 
 const traceBrowserVerificationScript = `
-const traceViolations = [], traceConsole = [];
-document.addEventListener('securitypolicyviolation', event => traceViolations.push(event.violatedDirective));
+const traceViolations = [], traceConsole = [], traceWarnings = [], traceErrors = [];
+const traceDiagnosticEntries = 8, traceDiagnosticText = 256;
+function traceRecord(target, value) {
+  if (target.length < traceDiagnosticEntries) target.push(String(value).slice(0, traceDiagnosticText));
+}
+function traceResourcePath(value) {
+  try {
+    const target = new URL(value, location.href);
+    if (target.origin !== location.origin) return '[other origin]';
+    const allowed = ['/html', '/console', '/trace-csp-test.js', '/__thinkgo_debug__/trace.js', '/__thinkgo_debug__/trace.css'];
+    return allowed.includes(target.pathname) ? target.pathname : '[other path]';
+  } catch (_) { return '[invalid URL]'; }
+}
+document.addEventListener('securitypolicyviolation', event => traceRecord(traceViolations, event.violatedDirective));
 const originalTraceLog = console.log;
 console.log = function(...args) { traceConsole.push(args[0]); originalTraceLog.apply(console, args); };
+for (const [name, records] of [['warn', traceWarnings], ['error', traceErrors]]) {
+  const original = console[name];
+  console[name] = function(...args) { traceRecord(records, args[0]); original.apply(console, args); };
+}
+window.addEventListener('error', event => {
+  const resource = event.target && (event.target.src || event.target.href);
+  traceRecord(traceErrors, resource ? 'resource failed: ' + traceResourcePath(resource) : event.message);
+}, true);
+window.addEventListener('unhandledrejection', event => traceRecord(traceErrors, 'unhandled rejection: ' + typeof event.reason));
 document.addEventListener('DOMContentLoaded', function() {
   let failure = '';
   try {
     if (location.pathname === '/console') {
-      if (!traceConsole.some(value => value && JSON.stringify(value).includes('csp-console-fixture'))) throw Error('console trace missing');
+      const info = traceConsole.find(value => value && JSON.stringify(value).includes('csp-console-fixture'));
+      if (!info) throw Error('console trace missing');
+      if (info.vars.orderID !== '9007199254740993' || info.vars.limits[0] !== '18446744073709551615') throw Error('console integer precision lost');
+      if (typeof info.vars.nonFinite !== 'string' || !info.vars.nonFinite.includes('JSON')) throw Error('invalid variable was not isolated');
     } else {
       const toggle = document.getElementById('tg-bar-toggle');
       const container = document.getElementById('tg-bar-container');
@@ -47,8 +69,21 @@ document.addEventListener('DOMContentLoaded', function() {
     if (window.traceInjected) throw Error('trace data executed');
   } catch (error) { failure = error.message; }
   setTimeout(function() {
+    const data = document.getElementById('tg-trace-data');
+    let dataValid = false;
+    if (data) { try { JSON.parse(data.textContent); dataValid = true; } catch (_) {} }
+    const diagnostics = {
+      readyState: document.readyState, dataPresent: !!data,
+      dataBytes: data ? data.textContent.length : 0, dataValid,
+      traceExecuted: !!window.TgDebug, logCount: traceConsole.length,
+      warnings: traceWarnings, errors: traceErrors,
+      resources: performance.getEntriesByType('resource').slice(0, traceDiagnosticEntries).map(entry => ({
+        path: traceResourcePath(entry.name), duration: entry.duration,
+        responseStatus: entry.responseStatus, transferSize: entry.transferSize
+      }))
+    };
     const result = document.createElement('pre'); result.id = 'trace-test-result';
-    result.textContent = JSON.stringify({failure, violations: traceViolations}); document.body.appendChild(result);
+    result.textContent = JSON.stringify({failure, violations: traceViolations, diagnostics}); document.body.appendChild(result);
   }, 0);
 });
 `
@@ -75,6 +110,9 @@ func TestTraceBrowserDefaultCSP(t *testing.T) {
 						}
 						debug.FromRequest(request).AddLog("info", "csp-console-fixture")
 						debug.FromRequest(request).AddVar("payload", `</script><script>window.traceInjected=true</script>`)
+						debug.FromRequest(request).AddVar("orderID", int64(1<<53+1))
+						debug.FromRequest(request).AddVar("limits", []uint64{math.MaxUint64})
+						debug.FromRequest(request).AddVar("nonFinite", math.NaN())
 						return fwcontext.NewResponse().ContentType("text/html", "utf-8").Content(`<!doctype html><html><head><script src="/trace-csp-test.js"></script></head><body><h1>Trace fixture</h1></body></html>`)
 					})
 				})
@@ -104,23 +142,8 @@ func TestTraceBrowserDefaultCSP(t *testing.T) {
 			var diagnostic bytes.Buffer
 			process.Stderr = &diagnostic
 			document, err := process.Output()
-			if err != nil {
-				t.Fatalf("浏览器执行失败: %v；上下文错误: %v\n%s", err, ctx.Err(), diagnostic.String())
-			}
-			_, result, found := strings.Cut(string(document), `<pre id="trace-test-result">`)
-			result, _, ended := strings.Cut(result, "</pre>")
-			if !found || !ended {
-				t.Fatalf("浏览器未产生验收结果: %s", document)
-			}
-			var report struct {
-				Failure    string   `json:"failure"`
-				Violations []string `json:"violations"`
-			}
-			if err := json.Unmarshal([]byte(html.UnescapeString(result)), &report); err != nil {
-				t.Fatal(err)
-			}
-			if report.Failure != "" || len(report.Violations) != 0 {
-				t.Fatalf("默认 CSP 浏览器验收失败: %+v", report)
+			if failure := traceBrowserRunError(document, diagnostic.Bytes(), err, ctx.Err()); failure != nil {
+				t.Fatal(failure)
 			}
 		})
 	}

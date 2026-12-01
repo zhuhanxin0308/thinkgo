@@ -16,6 +16,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
 )
 
 const maxIdleCompressionWritersPerPool = 64
@@ -58,6 +59,7 @@ func (p *compressionWriterPool) Get() *pooledCompressionWriter {
 
 	lastIndex := len(p.writers) - 1
 	writer := p.writers[lastIndex]
+	p.writers[lastIndex] = nil
 	p.writers = p.writers[:lastIndex]
 	return writer
 }
@@ -283,6 +285,10 @@ func (w *CompressionResponseWriter) ensureContentType(current []byte) {
 
 // Close 在请求结束时补写尚未刷出的缓冲区，并关闭压缩器。
 func (w *CompressionResponseWriter) Close() error {
+	if w.rejected {
+		// 业务可在首个 Write/Flush 后补写尾部，拒绝终态必须再次清除原表示验证信息。
+		httpheader.RemoveRepresentationValidators(w.Header())
+	}
 	if w.closed {
 		return w.compressionErr
 	}
@@ -310,7 +316,13 @@ func (w *CompressionResponseWriter) Close() error {
 
 // Abort 丢弃失败响应的剩余内容并释放压缩器，绝不向客户端补写成功尾部。
 func (w *CompressionResponseWriter) Abort() {
-	if w == nil || w.closed {
+	if w == nil {
+		return
+	}
+	if w.rejected {
+		httpheader.RemoveRepresentationValidators(w.Header())
+	}
+	if w.closed {
 		return
 	}
 	w.closed = true
@@ -464,14 +476,9 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 			return true
 		}
 	}
-	// 强 ETag 标识具体表示的字节。透明压缩层不能复用 identity 的强
-	// 标签，也不能只改 200 标签而让处理器仍按原标签生成 304。
-	// 保留带强标签的原表示，弱标签仍允许语义等价的内容编码。
-	for _, value := range w.Header().Values("ETag") {
-		value = strings.TrimSpace(value)
-		if value != "" && !strings.HasPrefix(value, "W/") {
-			return true
-		}
+	// 强标签与摘要都依赖原表示字节，只有保留原实体才能继续使用业务提供的验证信息。
+	if httpheader.RequiresOriginalRepresentation(w.Header()) {
+		return true
 	}
 
 	contentType = strings.ToLower(contentType)
@@ -492,9 +499,10 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 	if w.statusCode >= http.StatusOK && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusResetContent && w.statusCode != http.StatusNotModified &&
 		!w.BodySuppressed() && w.responseCodingRejected() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
-		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "ETag", "Last-Modified", "Trailer"} {
+		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer"} {
 			w.Header().Del(name)
 		}
+		httpheader.RemoveRepresentationValidators(w.Header())
 		w.Header().Set("Content-Length", "0")
 		w.statusCode = http.StatusNotAcceptable
 		w.rejected = true
