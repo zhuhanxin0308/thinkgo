@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	framework "github.com/zhuhanxin0308/thinkgo/v3"
@@ -27,6 +28,10 @@ func TestOTLPRollbackStopsBatchAfterCreationDeadline(t *testing.T) {
 		}
 		return
 	}
+	synctest.Test(t, testRollbackAfterCreationDeadline)
+}
+
+func testRollbackAfterCreationDeadline(t *testing.T) {
 	app, config := telemetryProviderTestApp(t)
 	values := enabledTelemetryValues()
 	const creationBudget = time.Millisecond
@@ -34,12 +39,12 @@ func TestOTLPRollbackStopsBatchAfterCreationDeadline(t *testing.T) {
 	if err := config.Set("telemetry", values); err != nil {
 		t.Fatal(err)
 	}
-	// 资源探测发生在 exporter 创建后、SDK 装配前。关闭应用使最终容器绑定明确失败。
+	// 仅在 exporter 创建后的资源探测中推进虚拟时间，再关闭应用使最终容器绑定失败。
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "缺少等号")
 	var detected atomic.Bool
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
 		if detected.CompareAndSwap(false, true) {
-			time.Sleep(2 * creationBudget)
+			synctest.Sleep(2 * creationBudget)
 			if err := app.Close(); err != nil {
 				t.Error(err)
 			}
