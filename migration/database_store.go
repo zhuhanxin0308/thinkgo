@@ -48,13 +48,36 @@ func (store *DatabaseStore) recoveryLockResult(outerErr error) (bool, error) {
 	nativeErr := store.lockErr
 	store.sessionMu.Unlock()
 	// 透明锁可原样返回错误。只按可比较值直接判等，外部 Is 方法可能把不同错误视为等价。
-	if nativeErr == nil || reflect.ValueOf(nativeErr).Comparable() && nativeErr == outerErr {
+	if nativeErr == nil || sameMigrationCause(outerErr, nativeErr) {
 		return confirmed, outerErr
 	}
 	if outerErr == nil {
 		return confirmed, nativeErr
 	}
 	return confirmed, errors.Join(nativeErr, outerErr)
+}
+
+// 比对实际错误值，不调用第三方 Is。不可比较时宁可保留原始原因，也不掩盖驱动错误。
+func sameMigrationCause(err, cause error) bool {
+	return cause != nil && reflect.ValueOf(cause).Comparable() && err == cause
+}
+
+// 仅当实际解包链已经带有这次保存点故障时去重；同样的错误文字不保证能取出原始驱动错误。
+func containsMigrationCause(err, cause error) bool {
+	for err != nil {
+		if sameMigrationCause(err, cause) {
+			return true
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		case interface{ Unwrap() []error }:
+			return slices.ContainsFunc(wrapped.Unwrap(), func(child error) bool { return containsMigrationCause(child, cause) })
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // NewDatabaseStore 为受支持的 SQL 方言创建迁移存储。

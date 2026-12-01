@@ -65,7 +65,7 @@ func (bound *DatabaseStore) withWriteSession(ctx context.Context, callback func(
 		callbackErr := callback(bound)
 		if cleanupErr := bound.sqliteSavepointFailure(); cleanupErr != nil {
 			// 业务层可能捕获 panic 或忽略返回错误；保存点清理不确定时仍必须回滚整笔事务。
-			if !errors.Is(callbackErr, cleanupErr) {
+			if !containsMigrationCause(callbackErr, cleanupErr) {
 				callbackErr = errors.Join(callbackErr, cleanupErr)
 			}
 			return false, callbackErr

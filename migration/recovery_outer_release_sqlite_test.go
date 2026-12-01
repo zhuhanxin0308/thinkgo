@@ -9,7 +9,27 @@ import (
 	"testing"
 
 	"github.com/mattn/go-sqlite3"
+	"github.com/zhuhanxin0308/thinkgo/v3/db"
 )
+
+func singleDirtyRecoveryStore(t *testing.T, database *db.DB) *DatabaseStore {
+	t.Helper()
+	target, err := NewDatabaseStore(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Ensure(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Execute("INSERT INTO "+migrationFenceTable+" (lock_name,fencing_token) VALUES (?,1)", migrationFenceLockName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Execute("INSERT INTO "+migrationJournalTable+
+		" (name,checksum,batch,operation,state,fencing_token,started_at) VALUES (?,?,1,'apply','failed',1,CURRENT_TIMESTAMP)", firstRecoveryName, firstChecksum); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
 
 // 外部锁吸收或替换错误时，目标提交失败与提交后归还失败仍须根据真实回执加以区分。
 func TestRecoveryKeepsActualSQLiteReleaseThroughOuterLock(t *testing.T) {
@@ -34,21 +54,8 @@ func TestRecoveryKeepsActualSQLiteReleaseThroughOuterLock(t *testing.T) {
 				}
 				return armed.Load() && op == sqlite3.SQLITE_TRANSACTION && action == "COMMIT"
 			})
-			target, err := NewDatabaseStore(database)
-			if err != nil {
-				t.Fatal(err)
-			}
+			target := singleDirtyRecoveryStore(t, database)
 			ctx := t.Context()
-			if err := target.Ensure(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := database.ExecuteContext(ctx, "INSERT INTO "+migrationFenceTable+" (lock_name,fencing_token) VALUES (?,1)", migrationFenceLockName); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := database.ExecuteContext(ctx, "INSERT INTO "+migrationJournalTable+
-				" (name,checksum,batch,operation,state,fencing_token,started_at) VALUES (?,?,1,'apply','failed',1,CURRENT_TIMESTAMP)", firstRecoveryName, firstChecksum); err != nil {
-				t.Fatal(err)
-			}
 			var nativeErr, callbackErr error
 			lock := recoveryTargetLock{Store: target, lock: func(ctx context.Context, callback func(Store) error) error {
 				nativeErr = target.WithMigrationLock(ctx, func(bound Store) error {
@@ -97,21 +104,8 @@ func TestRecoveryKeepsForcedRollbackThroughOuterLock(t *testing.T) {
 	database := newSQLiteMigrationAuthorizerDB(t, func(op int, action, _ string) bool {
 		return armed.Load() && op == sqlite3.SQLITE_SAVEPOINT && action == "ROLLBACK"
 	})
-	target, err := NewDatabaseStore(database)
-	if err != nil {
-		t.Fatal(err)
-	}
+	target := singleDirtyRecoveryStore(t, database)
 	ctx := t.Context()
-	if err := target.Ensure(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.Execute("INSERT INTO "+migrationFenceTable+" (lock_name,fencing_token) VALUES (?,1)", migrationFenceLockName); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.Execute("INSERT INTO "+migrationJournalTable+
-		" (name,checksum,batch,operation,state,fencing_token,started_at) VALUES (?,?,1,'apply','failed',1,CURRENT_TIMESTAMP)", firstRecoveryName, firstChecksum); err != nil {
-		t.Fatal(err)
-	}
 	business := errors.New("撤销装饰器自己的操作")
 	lock := recoveryTargetLock{Store: target, lock: func(ctx context.Context, callback func(Store) error) error {
 		nativeErr := target.WithMigrationLock(ctx, func(bound Store) error {
@@ -142,5 +136,48 @@ func TestRecoveryKeepsForcedRollbackThroughOuterLock(t *testing.T) {
 	entries, err := target.Journal(ctx)
 	if err != nil || len(entries) != 1 || entries[0].State != JournalFailed {
 		t.Fatalf("真实回滚后原始失败记录应保持：%v，%v", entries, err)
+	}
+}
+
+// 锁装饰器可以转述自己的操作错误，但错误文本相同并不足以证明保存点失败的原生原因仍在链中。
+func TestRecoveryKeepsSavepointCauseWhenDecoratorReturnsEquivalentError(t *testing.T) {
+	var armed atomic.Bool
+	database := newSQLiteMigrationAuthorizerDB(t, func(op int, action, _ string) bool {
+		return armed.Load() && op == sqlite3.SQLITE_SAVEPOINT && action == "RELEASE"
+	})
+	target := singleDirtyRecoveryStore(t, database)
+	var physical, lockErr error
+	lock := recoveryTargetLock{Store: target, lock: func(ctx context.Context, callback func(Store) error) error {
+		lockErr = target.WithMigrationLock(ctx, func(bound Store) error {
+			if err := callback(bound); err != nil {
+				t.Fatalf("主目标恢复及后置校验应先成功：%v", err)
+			}
+			armed.Store(true)
+			physical = bound.Apply(ctx, mustMigration(t, secondRecoveryName, firstChecksum), 2)
+			armed.Store(false)
+			if physical == nil {
+				t.Fatal("SQLite 应拒绝额外操作的保存点释放")
+			}
+			return equivalentRecoveryFailure(physical.Error())
+		})
+		return nil
+	}}
+	runner, err := NewRunner(recoveryRegistry(t), lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	recoveryErr := runner.ResolveDirty(ctx, firstRecoveryName, RecoveryMarkApplied)
+	for _, result := range []error{physical, lockErr, recoveryErr} {
+		var cause sqlite3.Error
+		if !errors.As(result, &cause) || cause.Code != sqlite3.ErrAuth {
+			t.Errorf("存储操作、原生锁及恢复回执均应保留 SQLite 拒绝原因：%T %v", result, result)
+		}
+	}
+	assertRecoveryStage(t, recoveryErr, RecoveryMarkApplied, false)
+	history, readErr := target.Applied(ctx)
+	entries, journalErr := target.Journal(ctx)
+	if readErr != nil || journalErr != nil || len(history) != 0 || len(entries) != 1 || entries[0].State != JournalFailed {
+		t.Fatalf("主目标及装饰器的写入应已一并回滚：%v，%v，%v，%v", history, entries, readErr, journalErr)
 	}
 }
