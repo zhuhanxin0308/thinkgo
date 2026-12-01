@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,14 +42,28 @@ func TestFileDeleteAndUpdateFailureSemantics(t *testing.T) {
 	if err := driver.Update("atomic", func(string, bool) (string, bool, error) { return "original", false, nil }); err != nil {
 		t.Fatal(err)
 	}
-	callbackErr := errors.New("abort update")
-	if err := driver.Update("atomic", func(string, bool) (string, bool, error) {
-		return "changed", false, callbackErr
-	}); !errors.Is(err, callbackErr) {
-		t.Fatalf("回调错误未传播: %v", err)
-	}
-	if value, found, err := driver.Read("atomic"); err != nil || !found || value != "original" {
-		t.Fatalf("失败回调污染原值: %q %t %v", value, found, err)
+	callbackErr := errors.New("业务校验失败")
+	for _, tc := range []struct {
+		name   string
+		err    error
+		remove bool
+	}{
+		{"普通错误", callbackErr, false},
+		{"直接超时", context.DeadlineExceeded, true},
+		{"包装超时", fmt.Errorf("业务期限已过: %w", context.DeadlineExceeded), false},
+		{"组合超时", errors.Join(callbackErr, context.DeadlineExceeded), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := driver.Update("atomic", func(string, bool) (string, bool, error) {
+				return "changed", tc.remove, tc.err
+			})
+			if !errors.Is(err, tc.err) || errors.Is(err, ErrSessionLockTimeout) {
+				t.Errorf("已获锁的回调错误分类不正确: %v", err)
+			}
+			if value, found, err := driver.Read("atomic"); err != nil || !found || value != "original" {
+				t.Fatalf("失败回调污染原值: %q %t %v", value, found, err)
+			}
+		})
 	}
 	for _, key := range []string{"atomic", "missing"} {
 		if err := driver.Update(key, func(string, bool) (string, bool, error) { return "", true, nil }); err != nil {

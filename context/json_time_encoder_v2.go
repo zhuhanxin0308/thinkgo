@@ -74,10 +74,10 @@ func (v jsonTimeFieldView) MarshalJSONTo(e *jsontext.Encoder) error {
 			if _, after := e.StackIndex(depth); after != before {
 				return err
 			}
-			return v.encode(write, true)
+			return v.encode(write, true, nil)
 		}
 	}
-	return v.encode(write, false)
+	return v.encode(write, false, func(child jsonTimeFieldView) error { return child.MarshalJSONTo(e) })
 }
 
 // 新版标准库也识别追加文本接口。流式方法可按值回退，不能靠方法集视为已接管编码。

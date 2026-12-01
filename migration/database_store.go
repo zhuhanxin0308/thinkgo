@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
@@ -33,12 +32,29 @@ type DatabaseStore struct {
 	session         db.PinnedSQLConnection
 	fencingToken    int64
 	sqliteLocked    bool
-	sqliteCommitted atomic.Bool
-	savepointMu     sync.Mutex
+	sqliteCommitted bool
+	sessionMu       sync.Mutex
+	lockErr         error
 	savepointErr    error
 	schemaMu        sync.Mutex
 	appliedTimeMu   sync.Mutex
 	lastAppliedAt   time.Time
+}
+
+// 回执只描述实际目标在此刻已知的提交和收尾状态，调用方仍可持有尚未提交的事务。
+func (store *DatabaseStore) recoveryLockResult(outerErr error) (bool, error) {
+	store.sessionMu.Lock()
+	confirmed := store.dialect != "sqlite" || store.sqliteCommitted
+	nativeErr := store.lockErr
+	store.sessionMu.Unlock()
+	// 透明锁可原样返回错误。只按可比较值直接判等，外部 Is 方法可能把不同错误视为等价。
+	if nativeErr == nil || reflect.ValueOf(nativeErr).Comparable() && nativeErr == outerErr {
+		return confirmed, outerErr
+	}
+	if outerErr == nil {
+		return confirmed, nativeErr
+	}
+	return confirmed, errors.Join(nativeErr, outerErr)
 }
 
 // NewDatabaseStore 为受支持的 SQL 方言创建迁移存储。
@@ -110,17 +126,26 @@ func (store *DatabaseStore) Inspect(ctx context.Context) ([]History, bool, error
 	return history, true, err
 }
 
-// Applied 返回按批次和实际应用顺序升序排列的完整迁移历史。
+// Applied 按批次返回历史。同批时间不足时，SQLite 保留插入顺序，其余方言按名称供诊断展示。
 func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 	if store == nil || store.database == nil || ctx == nil {
 		return nil, fmt.Errorf("%w: 迁移存储或上下文为空", ErrInvalidMigration)
 	}
-	query := "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, name ASC"
-	if store.dialect == "sqlite" {
+	columns := "SELECT name, checksum, batch, applied_at"
+	order := " ORDER BY batch ASC, applied_at ASC, name ASC"
+	switch store.dialect {
+	case "sqlite":
 		// 裸列保留驱动对合法时间和整数时间戳的解码；加号表达式同时提供 SQLite 原始存储值。
-		query = "SELECT name, checksum, batch, applied_at, +applied_at AS stored_time FROM " + migrationHistoryTable + " ORDER BY batch ASC, rowid ASC"
+		columns += ", +applied_at AS stored_time"
+		order = " ORDER BY batch ASC, rowid ASC"
+	case "postgres":
+		// lib/pq 可将无穷时间映射成任意有限时刻，必须同时保留服务端原值证据。
+		columns += ", CASE WHEN CAST(applied_at AS TEXT) IN ('infinity', '-infinity') THEN CAST(applied_at AS TEXT) END AS unknown_applied_at"
+	case "mysql":
+		// 旧库零日期经 parseTime 解码后可能已经丢失原值。
+		columns += ", CASE WHEN YEAR(applied_at) = 0 OR MONTH(applied_at) = 0 OR DAYOFMONTH(applied_at) = 0 THEN '' END AS unknown_applied_at"
 	}
-	rows, err := store.activeExecutor().QueryContext(ctx, query)
+	rows, err := store.activeExecutor().QueryContext(ctx, columns+" FROM "+migrationHistoryTable+order)
 	if err != nil {
 		return nil, err
 	}
@@ -139,30 +164,17 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		// 没有物理插入次序的方言用迁移名称打破完整时间的平局。
 		slices.SortFunc(history, func(a, b History) int { return compareMigrationNames(a.Name, b.Name) })
 	}
-	incomplete := orderAppliedHistory(history)
-	if batches, _ := ctx.Value(rollbackBatchesKey{}).(int); batches > 0 && store.dialect != "sqlite" && len(incomplete) != 0 {
-		for end := len(history); end > 0 && batches > 0; batches-- {
-			batch := history[end-1].Batch
-			start := end - 1
-			for start > 0 && history[start-1].Batch == batch {
-				start--
-			}
-			if end-start > 1 && incomplete[batch] {
-				return nil, fmt.Errorf("%w: 批次 %d 有不完整的应用时间，无法确认回滚顺序", ErrMigrationDrift, batch)
-			}
-			end = start
-		}
-	}
+	orderAppliedHistory(history)
 	return history, nil
 }
 
 func (store *DatabaseStore) historyAppliedAt(row map[string]any) (string, error) {
+	if unknown := migrationRowValue(row, "unknown_applied_at"); unknown != nil {
+		return migrationOptionalText(unknown)
+	}
 	value := migrationRowValue(row, "applied_at")
 	if at, ok := value.(time.Time); ok && at.IsZero() {
 		switch store.dialect {
-		case "mysql":
-			// MySQL TIMESTAMP 不能表示公元一年；驱动把旧库零日期解码成 Go 零时间。
-			return "", nil
 		case "sqlite":
 			// 驱动把无法解析的 DATETIME 文本也解码为零时间。仅在这里重读原文，整数仍沿用驱动解码。
 			if raw, ok := migrationRowValue(row, "stored_time").(string); ok {
@@ -179,7 +191,16 @@ func (store *DatabaseStore) historyAppliedAt(row map[string]any) (string, error)
 			}
 		}
 	}
-	return migrationText(value)
+	switch text := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return text, nil
+	case []byte:
+		return string(text), nil
+	default:
+		return migrationText(value)
+	}
 }
 
 // Apply 在逐迁移事务中执行 Up，并仅在成功后写入历史。

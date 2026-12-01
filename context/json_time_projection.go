@@ -164,7 +164,7 @@ func (v jsonTimeFieldView) MarshalJSON() ([]byte, error) {
 	var data bytes.Buffer
 	e := json.NewEncoder(&data)
 	e.SetEscapeHTML(false)
-	err := v.encode(e.Encode, false)
+	err := v.encode(e.Encode, false, nil)
 	return bytes.TrimSuffix(data.Bytes(), []byte{'\n'}), err
 }
 
@@ -192,7 +192,7 @@ func (view *jsonTimeOmitView) IsZero() bool {
 	return v.IsZero() || view.empty
 }
 
-func (view jsonTimeFieldView) encode(write func(any) error, fallback bool) error {
+func (view jsonTimeFieldView) encode(write func(any) error, fallback bool, streamChild func(jsonTimeFieldView) error) error {
 	v := view.value
 	if !v.IsValid() {
 		return write(nil)
@@ -216,7 +216,12 @@ func (view jsonTimeFieldView) encode(write func(any) error, fallback bool) error
 		if v.IsNil() {
 			return write(nil)
 		}
-		return view.child(v.Elem(), false).encode(write, fallback)
+		child := view.child(v.Elem(), false)
+		if streamChild != nil {
+			// 外层指针没有方法时，内层仍可能通过自己的流式方法接管同一编码位置。
+			return streamChild(child)
+		}
+		return child.encode(write, fallback, nil)
 	case reflect.Map:
 		return write(view.projectMap().Interface())
 	case reflect.Slice, reflect.Array:

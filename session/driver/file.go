@@ -253,14 +253,14 @@ func fileSessionLockShard(id string) int {
 func (f *File) withCrossProcessLock(id string, operation func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), fileSessionLockWait)
 	defer cancel()
-	return sessionGuardError(f.withMutationGuard(ctx, fileSessionLockShard(id), operation))
+	return f.withMutationGuard(ctx, fileSessionLockShard(id), operation)
 }
 
 // 每个本地分片只允许一个内核锁等待者，排队和内核等待共用同一获取期限。
 // 获得所有权后不再用该期限中断业务回调，退出时始终归还本地令牌。
 func (f *File) withMutationGuard(ctx context.Context, shard int, operation func() error) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sessionGuardAcquisitionError(err)
 	}
 	f.keyLocksOnce.Do(func() {
 		for index := range f.keyLocks {
@@ -272,10 +272,18 @@ func (f *File) withMutationGuard(ctx context.Context, shard int, operation func(
 	case lock <- struct{}{}:
 		defer func() { <-lock }()
 	case <-ctx.Done():
-		return ctx.Err()
+		return sessionGuardAcquisitionError(ctx.Err())
 	}
-	// WithGuard 会在打开文件前及取得内核锁后再次检查期限，避免取消竞争漏入回调。
-	return winfile.WithGuard(ctx, f.shardGuardPath(shard), operation)
+	// WithGuard 复核身份和期限后才进入回调。此后的业务、内层分片和释放错误应原样传递。
+	acquired := false
+	err := winfile.WithGuard(ctx, f.shardGuardPath(shard), func() error {
+		acquired = true
+		return operation()
+	})
+	if acquired {
+		return err
+	}
+	return sessionGuardAcquisitionError(err)
 }
 
 // 全量操作固定按分片升序获取本地和内核锁，全部获准后才执行读写。
@@ -290,10 +298,10 @@ func (f *File) withAllMutationGuards(operation func() error) error {
 		}
 		return f.withMutationGuard(ctx, shard, func() error { return acquire(shard + 1) })
 	}
-	return sessionGuardError(acquire(0))
+	return acquire(0)
 }
 
-func sessionGuardError(err error) error {
+func sessionGuardAcquisitionError(err error) error {
 	if errors.Is(err, winfile.ErrUnsafeGuard) {
 		return errors.Join(ErrUnsafeSessionFile, err)
 	}

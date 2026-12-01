@@ -1,0 +1,318 @@
+package openapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"strings"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+)
+
+// validateOpenAPIDocument 让文档库完整检查 OpenAPI 结构与引用。需要精确十进制时，
+// 默认值和示例在相同的原始文档位置交给实例校验器，避免由舍入后的边界决定组合分支。
+func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
+	var source map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&source); err != nil {
+		return err
+	}
+	loader := openapi3.NewLoader()
+	loader.Context = ctx
+	needsExact := needsExactOpenAPINumbers(source)
+	if needsExact {
+		if projection, changed := loadableOpenAPINumbers(source); changed {
+			data, err := json.Marshal(projection)
+			if err != nil {
+				return err
+			}
+			encoded = data
+		}
+	}
+	document, err := loader.LoadFromData(encoded)
+	if err != nil {
+		return err
+	}
+	if !needsExact {
+		return document.Validate(ctx, openapi3.EnableMultiError())
+	}
+	plan := exactDocumentPlan{
+		source: source, seen: make(map[exactDocumentVisit]bool),
+		compilers: make(map[exactSchemaMode]*exactSchemaCompiler), schemaRisk: make(map[*openapi3.Schema]bool),
+	}
+	if err := plan.collect(document); err != nil {
+		return err
+	}
+	for _, clear := range plan.clearSamples {
+		clear()
+	}
+	if err := document.Validate(ctx, openapi3.EnableMultiError()); err != nil {
+		return err
+	}
+	// 暂时用空 Schema 承载了示例的成员仍需检查其原 Schema（包括引用的兄弟字段）。
+	for _, schema := range plan.detachedSchemas {
+		if err := schema.Validate(ctx, openapi3.IsOpenAPI31OrLater(), openapi3.EnableMultiError()); err != nil {
+			return err
+		}
+	}
+	for _, check := range plan.checks {
+		if err := plan.validate(check); err != nil {
+			return fmt.Errorf("%s: %w", check.name, err)
+		}
+	}
+	return nil
+}
+
+// 高位整数既要保留导出文本，也要交给整数格式回调；float64 的最短文本可能掩盖实际整数舍入。
+const firstFloat64IntegerWithGaps = 1 << 53
+
+func needsExactOpenAPINumbers(value any) bool {
+	switch v := value.(type) {
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return true
+		}
+		return math.Abs(f) >= firstFloat64IntegerWithGaps || !numberRoundTrips(v, f)
+	case map[string]any:
+		for _, child := range v {
+			if needsExactOpenAPINumbers(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if needsExactOpenAPINumbers(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type exactSchemaMode struct {
+	direction string
+	legacy    bool
+	root      string
+}
+
+type exactInstanceCheck struct {
+	schema    *openapi3.Schema
+	location  wireLocation
+	value     any
+	name      string
+	direction string
+	native    bool
+}
+
+type exactDocumentPlan struct {
+	source          map[string]any
+	seen            map[exactDocumentVisit]bool
+	clearSamples    []func()
+	detachedSchemas []*openapi3.SchemaRef
+	checks          []exactInstanceCheck
+	compilers       map[exactSchemaMode]*exactSchemaCompiler
+	schemaRisk      map[*openapi3.Schema]bool
+	resources       []string
+	legacySource    map[string]any
+}
+
+func (p *exactDocumentPlan) validate(check exactInstanceCheck) error {
+	if check.native {
+		opts := []openapi3.SchemaValidationOption{openapi3.MultiErrors(), openapi3.EnableJSONSchema2020()}
+		switch check.direction {
+		case "request":
+			opts = append(opts, openapi3.VisitAsRequest())
+		case "response":
+			opts = append(opts, openapi3.VisitAsResponse())
+		}
+		return check.schema.VisitJSON(check.value, opts...)
+	}
+	modern := requiresDraft2020(check.schema)
+	legacy := hasInternalSchemaRef(check.location.value) && !modern
+	schema, err := p.compile(check, legacy)
+	if err != nil && !legacy && p.canUseLegacyCompiler(check, err, modern) {
+		// 旧库对未实现的方言和编译限制使用 OpenAPI 访值规则；只重试编译，业务校验只运行一次。
+		if modern {
+			compiler, target, fallbackErr := p.fallbackWithLegacyKeywords(check)
+			if fallbackErr != nil {
+				return fallbackErr
+			}
+			schema, err = compiler.Compile(target)
+		} else {
+			schema, err = p.compile(check, true)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return schema.Validate(check.value)
+}
+
+func (p *exactDocumentPlan) canUseLegacyCompiler(check exactInstanceCheck, err error, modern bool) bool {
+	if _, ok := errors.AsType[*jsonschema.JSONPointerNotFoundError](err); ok && modern {
+		return false
+	}
+	if unavailable, ok := errors.AsType[*jsonschema.LoadURLError](err); ok {
+		// 只有本次实际编译资源中的方言可以回退，其他组件不能授权忽略一个未加载的引用。
+		compiler := p.compilers[exactSchemaMode{direction: check.direction, root: check.location.pointer}]
+		return compiler != nil && declaresSchemaDialect(compiler.document, unavailable.URL)
+	}
+	return true
+}
+
+func (p *exactDocumentPlan) compile(check exactInstanceCheck, legacy bool) (*jsonschema.Schema, error) {
+	mode := exactSchemaMode{direction: check.direction, legacy: legacy}
+	target := exactOpenAPIDocumentURL
+	if legacy {
+		target += (&url.URL{Fragment: check.location.pointer}).String()
+	} else {
+		// 每个实际校验的 Schema 都是独立资源；同名动态锚只在当前资源的作用域中可见。
+		mode.root = check.location.pointer
+	}
+	compiler := p.compilers[mode]
+	if compiler == nil {
+		var source any
+		var err error
+		if legacy {
+			source = p.legacyCompilerSource()
+		} else {
+			source, err = p.instanceSchemaResource(check.location.value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		compiler, err = newExactSchemaCompiler(source, mode.direction, legacy)
+		if err != nil {
+			return nil, err
+		}
+		p.compilers[mode] = compiler
+	}
+	return compiler.Compile(target)
+}
+
+// 旧访值器按 OpenAPI 文档解析引用，忽略子 Schema 自己的资源标识和方言声明。
+func (p *exactDocumentPlan) legacyCompilerSource() map[string]any {
+	if len(p.resources) == 0 {
+		return p.source
+	}
+	if p.legacySource != nil {
+		return p.legacySource
+	}
+	p.legacySource = cloneSchemaWire(p.source).(map[string]any)
+	root := wireLocation{value: p.legacySource}
+	for _, pointer := range p.resources {
+		object := schemaObject(root.atPointer(pointer).value)
+		delete(object, "$id")
+		delete(object, "$schema")
+	}
+	return p.legacySource
+}
+
+// 示例本身或它能观察到的数值断言存在精度损失时才交接；同份文档中无关的实例及其业务回调沿用原校验器。
+func (p *exactDocumentPlan) needsExactInstance(schema *openapi3.Schema, loc wireLocation, value any) bool {
+	if needsExactOpenAPINumbers(value) {
+		return true
+	}
+	if !hasInstanceNumber(value) {
+		return false
+	}
+	if known, ok := p.schemaRisk[schema]; ok {
+		return known
+	}
+	risk := p.hasRiskySchemaNumber(schemaObject(loc.value), make(map[string]bool))
+	p.schemaRisk[schema] = risk
+	return risk
+}
+
+func hasInstanceNumber(value any) bool {
+	switch v := value.(type) {
+	case json.Number:
+		return true
+	case map[string]any:
+		for _, child := range v {
+			if hasInstanceNumber(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if hasInstanceNumber(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *exactDocumentPlan) hasRiskySchemaNumber(schema map[string]any, seen map[string]bool) bool {
+	if schema == nil {
+		return false
+	}
+	if schema["$dynamicRef"] != nil || schema["$recursiveRef"] != nil {
+		// 动态目标由编译器根据资源作用域选择，不能仅凭当前静态位置排除数值断言。
+		return true
+	}
+	for _, keyword := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "enum", "const"} {
+		if needsExactOpenAPINumbers(schema[keyword]) {
+			return true
+		}
+	}
+	if ref, ok := schema["$ref"].(string); ok && !seen[ref] {
+		seen[ref] = true
+		if target, err := p.dereference(wireLocation{value: schema}); err == nil && p.hasRiskySchemaNumber(schemaObject(target.value), seen) {
+			return true
+		}
+	}
+	found := false
+	visitSchemaChildren(schema, func(child any) {
+		if !found {
+			found = p.hasRiskySchemaNumber(schemaObject(child), seen)
+		}
+	})
+	return found
+}
+
+// 与固定文档库的引用兼容路径相同，是否使用旧版 OpenAPI 注解行为只取决于本次实例的 Schema。
+func hasInternalSchemaRef(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		if ref, ok := v["$ref"].(string); ok && strings.HasPrefix(ref, "#/components/schemas/") {
+			return true
+		}
+		for _, child := range v {
+			if hasInternalSchemaRef(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if hasInternalSchemaRef(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func requiresDraft2020(schema *openapi3.Schema) bool {
+	found := false
+	_ = openapi3.NewSchemaRef("", schema).WalkSubtree(func(_ string, ref *openapi3.SchemaRef) error {
+		s := ref.Value
+		if s.Const != nil || len(s.PrefixItems) > 0 || s.Contains != nil || len(s.PatternProperties) > 0 ||
+			len(s.DependentSchemas) > 0 || s.PropertyNames != nil || s.UnevaluatedItems.Has != nil ||
+			s.UnevaluatedItems.Schema != nil || s.UnevaluatedProperties.Has != nil || s.UnevaluatedProperties.Schema != nil ||
+			s.If != nil || s.Then != nil || s.Else != nil || len(s.DependentRequired) > 0 || len(s.Defs) > 0 || s.ContentSchema != nil {
+			found = true
+			return openapi3.SkipSubtree
+		}
+		return nil
+	})
+	return found
+}
