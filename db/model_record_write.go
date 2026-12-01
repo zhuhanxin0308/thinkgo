@@ -174,7 +174,7 @@ func (mq *ModelQuery) updateResult(data map[string]any) (UpdateResult, error) {
 		return UpdateResult{}, err
 	}
 	// 框架自动追加的软删除条件不能替代业务 WHERE。
-	if len(mq.query.where) == 0 {
+	if mq.query.clauseCount() == 0 {
 		return UpdateResult{}, ErrUnsafeFullTableMutation
 	}
 	workingData, err := cloneDatabaseMap(data)
@@ -201,4 +201,65 @@ func (mq *ModelQuery) updateResult(data map[string]any) (UpdateResult, error) {
 		return result, fmt.Errorf("%w: %w", ErrPartialWrite, err)
 	}
 	return result, nil
+}
+
+func (mq *ModelQuery) deleteResult() (int64, map[string]any, error) {
+	if err := mq.validationError(); err != nil {
+		return 0, nil, err
+	}
+	if mq.query.clauseCount() == 0 {
+		return 0, nil, ErrUnsafeFullTableMutation
+	}
+	beforeData, allowed, err := mq.model.dispatchBeforeEvent(ModelBeforeDelete, map[string]interface{}{})
+	if err != nil {
+		return 0, nil, err
+	}
+	if !allowed {
+		return 0, nil, fmt.Errorf("before_delete 事件回调阻止了删除操作")
+	}
+	q := mq.prepareQuery()
+	var affected int64
+	var afterData map[string]interface{}
+	var persistedData map[string]any
+	mq.model.mu.RLock()
+	softDelete := mq.model.softDelete
+	deleteTimeField := mq.model.deleteTimeField
+	mq.model.mu.RUnlock()
+	if softDelete {
+		data := map[string]interface{}{}
+		mq.seedTimestampFieldZeroValue(data, deleteTimeField)
+		if err := mq.model.setTimestamp(data, deleteTimeField, q.now()); err != nil {
+			return 0, nil, err
+		}
+		if q.autoTimestamp {
+			mq.seedTimestampFieldZeroValue(data, q.updateTimeField)
+		}
+		var result UpdateResult
+		result, err = q.UpdateResult(data)
+		if err == nil {
+			affected = result.Count()
+			afterData, err = updateEventResultData(result)
+			persistedData = result.Data
+			if err != nil {
+				return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
+			}
+		}
+	} else {
+		var result DeleteResult
+		result, err = q.DeleteResult()
+		if err == nil {
+			affected = result.Deleted
+			afterData, err = deleteEventResultData(beforeData, result)
+			if err != nil {
+				return affected, nil, fmt.Errorf("%w: %w", ErrPartialWrite, err)
+			}
+		}
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := mq.model.dispatchAfterEvent(ModelAfterDelete, afterData); err != nil {
+		return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
+	}
+	return affected, persistedData, nil
 }

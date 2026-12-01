@@ -145,20 +145,33 @@ func sanitizeLogReflectValue(value reflect.Value, key string, visiting map[logRe
 		}
 		sanitized := make(map[string]interface{}, value.Len())
 		iterator := value.MapRange()
-		unsupportedKeyIndex := 0
+		var unnamed []any
 		for iterator.Next() {
-			innerKey := logMapKey(iterator.Key())
-			if innerKey == logUnsupportedValue {
-				innerKey = fmt.Sprintf("%s_%d", logUnsupportedValue, unsupportedKeyIndex)
-				unsupportedKeyIndex++
-			}
-			if !budget.text(innerKey) {
+			innerKey, represented := logMapKey(iterator.Key())
+			if represented && !budget.text(innerKey) {
 				return logTruncatedPlaceholder
 			}
-			sanitized[innerKey] = sanitizeLogReflectValue(iterator.Value(), innerKey, visiting, budget, depth+1)
+			item := sanitizeLogReflectValue(iterator.Value(), innerKey, visiting, budget, depth+1)
 			if budget.exhausted {
 				return logTruncatedPlaceholder
 			}
+			if _, exists := sanitized[innerKey]; represented && !exists {
+				sanitized[innerKey] = item
+			} else {
+				unnamed = append(unnamed, item)
+			}
+		}
+		// 合法的文字键全部就位后再命名其余值，不受映射迭代次序影响。
+		for index, next := 0, 0; index < len(unnamed); next++ {
+			name := logUnsupportedValue + "_" + strconv.Itoa(next)
+			if _, exists := sanitized[name]; exists {
+				continue
+			}
+			if !budget.text(name) {
+				return logTruncatedPlaceholder
+			}
+			sanitized[name] = unnamed[index]
+			index++
 		}
 		return sanitized
 	case reflect.Slice, reflect.Array:
@@ -175,7 +188,11 @@ func sanitizeLogReflectValue(value reflect.Value, key string, visiting map[logRe
 		return sanitized
 	case reflect.Struct:
 		if value.Type() == timeType && value.CanInterface() {
-			return value.Interface()
+			timestamp := value.Interface().(time.Time)
+			if _, err := timestamp.MarshalJSON(); err != nil {
+				return logUnsupportedValue
+			}
+			return timestamp
 		}
 		return sanitizeLogStruct(value, visiting, budget, depth)
 	case reflect.Bool:
@@ -247,18 +264,22 @@ func logJSONFieldName(field reflect.StructField) (string, bool) {
 	return name, true
 }
 
-func logMapKey(value reflect.Value) string {
+func logMapKey(value reflect.Value) (string, bool) {
+	// 混合映射只把真正的文字键作为字段名，保留原有非文字键的占位规则。
+	if value.Kind() == reflect.Interface && !value.IsNil() && value.Elem().Kind() == reflect.String {
+		value = value.Elem()
+	}
 	switch value.Kind() {
 	case reflect.String:
-		return value.String()
+		return value.String(), true
 	case reflect.Bool:
-		return strconv.FormatBool(value.Bool())
+		return strconv.FormatBool(value.Bool()), true
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(value.Int(), 10)
+		return strconv.FormatInt(value.Int(), 10), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(value.Uint(), 10)
+		return strconv.FormatUint(value.Uint(), 10), true
 	default:
-		return logUnsupportedValue
+		return "", false
 	}
 }
 

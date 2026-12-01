@@ -57,7 +57,7 @@ func operationWithDocumentation(input, output reflect.Type, operationID string, 
 		default:
 			location := item.source
 			schema := builder.fieldSchema(item)
-			parameter := map[string]any{"name": item.name, "in": location, "required": location == "path" || ruleRequired(item.rules), "schema": schema}
+			parameter := map[string]any{"name": item.name, "in": location, "required": item.requiredFromClient(), "schema": schema}
 			if item.description != "" {
 				parameter["description"] = item.description
 			}
@@ -86,7 +86,7 @@ func operationWithDocumentation(input, output reflect.Type, operationID string, 
 		bodyPlan := &node{typ: plan.typ, fields: fields}
 		required := false
 		for _, item := range fields {
-			required = required || ruleRequired(item.rules)
+			required = required || item.requiredFromClient()
 		}
 		media := map[string]any{"schema": builder.componentSchema(bodyPlan, "request_"+mediaType, builder.objectDefinition)}
 		content := map[string]any{mediaType: media}
@@ -152,10 +152,10 @@ func (builder *schemaBuilder) schemaValue(plan *node) map[string]any {
 	if plan.optional || plan.typ.Kind() == reflect.Pointer {
 		return map[string]any{"anyOf": []any{builder.schema(plan.elem), map[string]any{"type": "null"}}}
 	}
-	if plan.binary {
+	if plan.binarySchema() {
 		return map[string]any{"type": []string{"string", "null"}, "contentEncoding": "base64"}
 	}
-	if plan.text {
+	if plan.schemaText {
 		result := map[string]any{"type": "string"}
 		if plan.typ.PkgPath() == "time" && plan.typ.Name() == "Time" {
 			result["format"] = "date-time"
@@ -241,6 +241,9 @@ func schemaComponentName(plan *node, suffix string, output bool) string {
 	buf.WriteString(suffix)
 	buf.WriteByte('|')
 	buf.WriteString(strconv.FormatBool(output))
+	if plan.addressable {
+		buf.WriteString("|addressable")
+	}
 	buf.WriteByte('|')
 	visited := make(map[reflect.Type]int)
 	writeTypeFingerprint(&buf, plan.typ, visited)
@@ -258,7 +261,7 @@ func schemaComponentName(plan *node, suffix string, output bool) string {
 		buf.WriteByte(':')
 		buf.WriteString(strconv.FormatBool(item.omitEmpty))
 		buf.WriteByte(':')
-		buf.WriteString(strconv.FormatBool(item.quoted))
+		buf.WriteString(strconv.FormatBool(item.schemaQuoted))
 		buf.WriteByte(':')
 		buf.WriteString(strconv.FormatBool(item.hasDefault))
 		buf.WriteByte(';')
@@ -343,7 +346,7 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 		result["not"] = map[string]any{"type": "null"}
 		kind := underlyingNode(item.node).typ.Kind()
 		nonEmpty := make(map[string]any)
-		if underlyingNode(item.node).binary || underlyingNode(item.node).text {
+		if underlyingNode(item.node).binarySchema() || underlyingNode(item.node).schemaText {
 			kind = reflect.String
 		}
 		switch kind {
@@ -378,7 +381,7 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 	if underlyingNode(item.node).number {
 		kind = reflect.Float64
 	}
-	if underlyingNode(item.node).binary || underlyingNode(item.node).text {
+	if underlyingNode(item.node).binarySchema() || underlyingNode(item.node).schemaText {
 		kind = reflect.String
 	}
 	for _, rule := range rules {
@@ -395,23 +398,23 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 			if kind != reflect.String && kind != reflect.Slice && kind != reflect.Array && kind != reflect.Map {
 				continue
 			}
-			constraint[keys[0]] = json.Number(rule.Arguments[0])
-			constraint[keys[1]] = json.Number(rule.Arguments[len(rule.Arguments)-1])
+			constraint[keys[0]], _ = strconv.Atoi(rule.Arguments[0])
+			constraint[keys[1]], _ = strconv.Atoi(rule.Arguments[len(rule.Arguments)-1])
 		case "min", "max", "gt", "lt", "egt", "elt", "between":
 			if kind < reflect.Int || kind > reflect.Float64 {
 				continue
 			}
 			switch rule.Name {
 			case "min", "egt":
-				constraint["minimum"] = json.Number(rule.Parameter)
+				constraint["minimum"] = jsonRuleNumber(rule.Parameter)
 			case "max", "elt":
-				constraint["maximum"] = json.Number(rule.Parameter)
+				constraint["maximum"] = jsonRuleNumber(rule.Parameter)
 			case "gt":
-				constraint["exclusiveMinimum"] = json.Number(rule.Parameter)
+				constraint["exclusiveMinimum"] = jsonRuleNumber(rule.Parameter)
 			case "lt":
-				constraint["exclusiveMaximum"] = json.Number(rule.Parameter)
+				constraint["exclusiveMaximum"] = jsonRuleNumber(rule.Parameter)
 			case "between":
-				constraint["minimum"], constraint["maximum"] = json.Number(rule.Arguments[0]), json.Number(rule.Arguments[1])
+				constraint["minimum"], constraint["maximum"] = jsonRuleNumber(rule.Arguments[0]), jsonRuleNumber(rule.Arguments[1])
 			}
 		case "in":
 			// 数值集合规则使用原始十进制文本比较，不能无损转换为 JSON Schema 的数值相等。
@@ -442,6 +445,30 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 		}
 	}
 	return quotedSchema(result, item)
+}
+
+// 输入已经由验证器判定为有限十进制。这里只修正 JSON 的书写形式，保留有效数字和指数。
+func jsonRuleNumber(literal string) json.Number {
+	sign := ""
+	if literal[0] == '-' || literal[0] == '+' {
+		if literal[0] == '-' {
+			sign = "-"
+		}
+		literal = literal[1:]
+	}
+	exponent := ""
+	if index := strings.IndexAny(literal, "eE"); index >= 0 {
+		literal, exponent = literal[:index], literal[index:]
+	}
+	integer, fraction, _ := strings.Cut(literal, ".")
+	integer = strings.TrimLeft(integer, "0")
+	if integer == "" {
+		integer = "0"
+	}
+	if fraction != "" {
+		fraction = "." + fraction
+	}
+	return json.Number(sign + integer + fraction + exponent)
 }
 
 func underlyingNode(plan *node) *node {

@@ -2,7 +2,6 @@ package context
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
 )
 
@@ -55,13 +54,9 @@ func (r *Request) ApplyApplicationContext() error {
 	if !exists {
 		return nil
 	}
-	rewritten := application.RewrittenPath()
-	if rewritten == "" {
-		rewritten = "/"
-	}
-	parsed, err := url.ParseRequestURI(rewritten)
-	if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" || !strings.HasPrefix(parsed.Path, "/") {
-		return fmt.Errorf("%w: 重写路径 %q 非法", ErrInvalidApplicationPath, rewritten)
+	path, err := application.routingPath()
+	if err != nil {
+		return err
 	}
 	r.metadataMu.Lock()
 	if r.raw == nil || r.raw.URL == nil {
@@ -71,13 +66,13 @@ func (r *Request) ApplyApplicationContext() error {
 	cloned := r.raw.Clone(r.raw.Context())
 	cloned.Body = r.raw.Body
 	cloned.GetBody = r.raw.GetBody
-	cloned.URL.Path = parsed.Path
+	cloned.URL.Path = path
 	cloned.URL.RawPath = ""
 	cloned.RequestURI = cloned.URL.RequestURI()
 	r.raw = cloned
 	r.rootValue = strings.TrimSuffix(application.PathPrefix(), "/")
 	r.rootSet = true
-	r.pathinfoValue = strings.TrimLeft(parsed.Path, "/")
+	r.pathinfoValue = strings.TrimLeft(path, "/")
 	r.pathinfoSet = true
 	r.metadataMu.Unlock()
 	return nil

@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
 
 var (
@@ -256,6 +258,9 @@ func (w *statusTrackingResponseWriter) Flush() {
 	_ = w.flushResponse()
 }
 
+// FlushError 让标准控制器在旧具体写入器上也能观察刷新错误。
+func (w *statusTrackingResponseWriter) FlushError() error { return w.flushResponse() }
+
 func (w *statusTrackingResponseWriter) flushResponse() error {
 	if w == nil {
 		return ErrResponseBoundaryCrossed
@@ -266,12 +271,7 @@ func (w *statusTrackingResponseWriter) flushResponse() error {
 	if w.state == responseStateOpen {
 		w.commitFinal(http.StatusOK)
 	}
-	flusher, ok := w.ResponseWriter.(http.Flusher)
-	if !ok {
-		return http.ErrNotSupported
-	}
-	flusher.Flush()
-	return w.commitErr
+	return errors.Join(w.commitErr, httpwriter.Flush(w.ResponseWriter))
 }
 
 // Hijack 是旧具体类型的兼容入口；不支持时稳定返回 http.ErrNotSupported。
@@ -350,8 +350,11 @@ func (w *headResponseWriter) Flush() {
 	_ = w.flushResponse()
 }
 
+// FlushError 保留 HEAD 包装层之下的同步刷新错误。
+func (w *headResponseWriter) FlushError() error { return w.flushResponse() }
+
 func (w *headResponseWriter) flushResponse() error {
-	return http.NewResponseController(w.ResponseWriter).Flush()
+	return httpwriter.Flush(w.ResponseWriter)
 }
 
 func (w *headResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {

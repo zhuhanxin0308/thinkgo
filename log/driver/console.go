@@ -9,7 +9,10 @@ import (
 	"sync"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
+	"github.com/zhuhanxin0308/thinkgo/v3/log/internal/formatonly"
 )
+
+func init() { formatonly.Register[*Console]() }
 
 // ANSI 颜色常量。
 const (

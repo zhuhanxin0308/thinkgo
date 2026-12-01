@@ -123,15 +123,15 @@ func (state *projectConfigurationState) load() {
 	if err := owner.LoadConfig(); err != nil {
 		loadErr = errors.Join(loadErr, fmt.Errorf("load config failed: %w", err))
 	}
-	if err := owner.config.ApplyEnvironment(owner.env); err != nil {
+	// 配置映射与后续应用共用同一份文件及进程环境，业务解码期间的宿主变更留给下次启动。
+	state.environment = owner.env.Snapshot()
+	if err := owner.config.ApplyEnvironment(state.environment); err != nil {
 		loadErr = errors.Join(loadErr, fmt.Errorf("合并环境配置失败: %w", err))
 	}
-	if err := applyStandardApplicationEnvironment(owner.config, owner.env); err != nil {
+	if err := applyStandardApplicationEnvironment(owner.config, state.environment); err != nil {
 		loadErr = errors.Join(loadErr, fmt.Errorf("合并环境配置失败: %w", err))
 	}
 
-	// 先捕获环境，再冻结入口 Env；后续进程环境变化不会影响应用覆盖层。
-	state.environment = owner.env.Snapshot()
 	owner.env.ReplaceWithSnapshot(state.environment)
 	state.config = owner.config.Clone()
 	state.baseEnvName = baseEnvName

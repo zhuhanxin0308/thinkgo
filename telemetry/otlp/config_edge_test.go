@@ -18,6 +18,32 @@ func enabledTelemetryValues() map[string]interface{} {
 	}
 }
 
+// JSON 字符串配置和结构化对象只接受字符串头值，合法空字符串仍应完整保留。
+func TestTelemetryHeaderNullAndEmptyHaveDistinctMeanings(t *testing.T) {
+	for _, value := range []any{nil, false, 2, "", "tenant"} {
+		headers := map[string]any{"X-Custom": value}
+		encoded, err := json.Marshal(headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, input := range []any{headers, string(encoded)} {
+			config := enabledTelemetryValues()
+			config["headers"] = input
+			parsed, err := parseProviderConfig(config, "app", "1", "test")
+			want, valid := value.(string)
+			if !valid {
+				if err == nil {
+					t.Errorf("接受了非字符串头值：%T / %T", input, value)
+				}
+				continue
+			}
+			if received, exists := parsed.Headers["X-Custom"]; err != nil || !exists || received != want {
+				t.Errorf("合法头值没有保留：%v, %v", parsed.Headers, err)
+			}
+		}
+	}
+}
+
 // 三种公开配置表示都要在构造导出器前拒绝 HTTP 传输不能发送的字段值。
 func TestProviderValidatesHeaderValueBeforeExport(t *testing.T) {
 	for _, value := range []string{"private\x01value", "private\x7fvalue", "tenant id\tregion"} {

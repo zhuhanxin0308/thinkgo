@@ -25,13 +25,17 @@ var (
 )
 
 type controllerDispatchPlan struct {
+	target             *controllerTarget
+	contextPath        []int
 	controllerType     reflect.Type
-	actionMethod       reflect.Method
+	actionName         string
+	actionFunc         reflect.Value
+	initializeFunc     reflect.Value
 	actionArguments    []controllerActionArgument
+	recursiveContext   bool
 	actionVariadic     bool
 	actionErrorOnly    bool
 	actionReturnsError bool
-	initializeMethod   *reflect.Method
 }
 
 type controllerActionArgumentKind uint8
@@ -93,17 +97,17 @@ func (h *Http) dispatch(matchedRoute *route.Route, req *context.Request) *contex
 	if !ok {
 		return h.dispatchInternalError("", fmt.Errorf("不支持的路由处理器类型 %T", handler))
 	}
-	controllerName, actionName, layerName, requestControllerName, requestActionName, validHandler := parseControllerHandler(handlerName)
-	if !validHandler {
+	target, cached := h.controllerTarget(handlerName)
+	if target.action == "" {
 		return h.dispatchInternalError(handlerName, errors.New("控制器路由格式非法"))
 	}
-	if matchedRoute.IsAuto() && isReservedControllerMethod(actionName) {
+	if matchedRoute.IsAuto() && isReservedControllerMethod(target.action) {
 		return context.NewResponse().Code(http.StatusNotFound).Content("404 Not Found")
 	}
 	// ThinkPHP 在实例化控制器前由 parseDispatch 写入调度元数据，
 	// 因而 BaseController.Initialize 和控制器中间件都可以直接读取。
-	req.SetLayer(layerName).SetController(requestControllerName).SetAction(requestActionName)
-	resolvedControllerName, resolvedActionName := h.configuredControllerAction(controllerName, actionName)
+	req.SetLayer(target.layer).SetController(target.requestController).SetAction(target.requestAction)
+	resolvedControllerName, resolvedActionName := h.configuredControllerAction(target.controller, target.action)
 
 	controllerInstance, err := h.resolveController(req, resolvedControllerName)
 	if err != nil && matchedRoute.IsAuto() {
@@ -127,7 +131,7 @@ func (h *Http) dispatch(matchedRoute *route.Route, req *context.Request) *contex
 		return h.dispatchInternalError(handlerName, errors.New("控制器实例为空"))
 	}
 	// 自动路由的处理器名称和控制器类型同样稳定，复用反射计划可避免每次请求重复解析方法签名。
-	plan, err := h.resolveDispatchPlan(handlerName, resolvedActionName, controllerValue.Type(), true)
+	plan, err := h.resolveDispatchPlan(target, resolvedActionName, controllerValue.Type(), cached)
 	if err != nil {
 		if matchedRoute.IsAuto() {
 			return context.NewResponse().Code(http.StatusNotFound).Content("404 Not Found")
@@ -135,13 +139,13 @@ func (h *Http) dispatch(matchedRoute *route.Route, req *context.Request) *contex
 		return h.dispatchInternalError(handlerName, err)
 	}
 
-	if err = injectControllerContext(controllerValue, h.app, req); err != nil {
+	if err = plan.injectContext(controllerValue, h.app, req); err != nil {
 		return h.dispatchInternalError(handlerName, err)
 	}
-	if plan.initializeMethod != nil {
-		plan.initializeMethod.Func.Call([]reflect.Value{controllerValue})
+	if plan.initializeFunc.IsValid() {
+		plan.initializeFunc.Call([]reflect.Value{controllerValue})
 	}
-	handlers, err := h.resolveControllerMiddleware(controllerInstance, actionName)
+	handlers, err := h.resolveControllerMiddleware(controllerInstance, target.action)
 	if err != nil {
 		return h.dispatchInternalError(handlerName, err)
 	}
@@ -155,14 +159,47 @@ func (h *Http) dispatch(matchedRoute *route.Route, req *context.Request) *contex
 	return middleware.ThenHandlers(req, handlers, invokeAction)
 }
 
-// injectControllerContext 在内核内部完成 ThinkPHP BaseController 构造阶段的
-// App、Request 注入。业务控制器只需要嵌入 Controller 并按需实现 Initialize。
-func injectControllerContext(controller reflect.Value, app *framework.App, request *context.Request) error {
-	_, err := injectEmbeddedControllerContext(controller, app, request, make(map[reflect.Type]bool))
-	return err
+func (plan *controllerDispatchPlan) injectContext(value reflect.Value, app *framework.App, request *context.Request) error {
+	if plan.contextPath == nil {
+		return nil
+	}
+	if plan.recursiveContext {
+		_, err := injectRecursiveController(value, app, request, make(map[reflect.Type]bool))
+		return err
+	}
+	value = reflect.Indirect(value)
+	for _, index := range plan.contextPath {
+		field, err := controllerContextField(value, index)
+		if err != nil {
+			return err
+		}
+		value = reflect.Indirect(field)
+	}
+	return bindBaseController(value, app, request)
 }
 
-func injectEmbeddedControllerContext(value reflect.Value, app *framework.App, request *context.Request, visiting map[reflect.Type]bool) (bool, error) {
+func controllerContextField(value reflect.Value, index int) (reflect.Value, error) {
+	field := value.Field(index)
+	if field.Kind() == reflect.Pointer && field.IsNil() {
+		if !field.CanSet() {
+			return reflect.Value{}, fmt.Errorf("嵌入基础控制器字段 %s 不可写", value.Type().Field(index).Name)
+		}
+		field.Set(reflect.New(field.Type().Elem()))
+	}
+	return field, nil
+}
+
+func bindBaseController(value reflect.Value, app *framework.App, request *context.Request) error {
+	if !value.CanAddr() || !value.Addr().CanInterface() {
+		return errors.New("基础控制器不可写")
+	}
+	base := value.Addr().Interface().(*framework.Controller)
+	base.App = app
+	base.Request = request
+	return nil
+}
+
+func injectRecursiveController(value reflect.Value, app *framework.App, request *context.Request, visiting map[reflect.Type]bool) (bool, error) {
 	for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) {
 		if value.IsNil() {
 			return false, nil
@@ -173,63 +210,32 @@ func injectEmbeddedControllerContext(value reflect.Value, app *framework.App, re
 		return false, nil
 	}
 	if value.Type() == baseControllerValueType {
-		if !value.CanAddr() || !value.Addr().CanInterface() {
-			return false, errors.New("基础控制器不可写")
-		}
-		base, ok := value.Addr().Interface().(*framework.Controller)
-		if !ok {
-			return false, errors.New("基础控制器类型非法")
-		}
-		base.App = app
-		base.Request = request
-		return true, nil
+		return true, bindBaseController(value, app, request)
 	}
-	if visiting[value.Type()] {
+	typ := value.Type()
+	if visiting[typ] {
 		return false, nil
 	}
-	visiting[value.Type()] = true
-	defer delete(visiting, value.Type())
-
-	typeOfValue := value.Type()
-	for index := 0; index < value.NumField(); index++ {
-		definition := typeOfValue.Field(index)
-		if !definition.Anonymous || !typeEmbedsBaseController(definition.Type, make(map[reflect.Type]bool)) {
+	visiting[typ] = true
+	defer delete(visiting, typ)
+	for index := 0; index < typ.NumField(); index++ {
+		fieldType := typ.Field(index)
+		if !fieldType.Anonymous {
 			continue
 		}
-		field := value.Field(index)
-		if field.Kind() == reflect.Pointer && field.IsNil() {
-			if !field.CanSet() {
-				return false, fmt.Errorf("嵌入基础控制器字段 %s 不可写", definition.Name)
-			}
-			field.Set(reflect.New(field.Type().Elem()))
+		if _, found := controllerInjectionPath(fieldType.Type, 0, make(map[reflect.Type]bool), nil); !found {
+			continue
 		}
-		injected, err := injectEmbeddedControllerContext(field, app, request, visiting)
+		field, err := controllerContextField(value, index)
+		if err != nil {
+			return false, err
+		}
+		injected, err := injectRecursiveController(field, app, request, visiting)
 		if err != nil || injected {
 			return injected, err
 		}
 	}
 	return false, nil
-}
-
-func typeEmbedsBaseController(candidate reflect.Type, visiting map[reflect.Type]bool) bool {
-	for candidate.Kind() == reflect.Pointer {
-		candidate = candidate.Elem()
-	}
-	if candidate == baseControllerValueType {
-		return true
-	}
-	if candidate.Kind() != reflect.Struct || visiting[candidate] {
-		return false
-	}
-	visiting[candidate] = true
-	defer delete(visiting, candidate)
-	for index := 0; index < candidate.NumField(); index++ {
-		field := candidate.Field(index)
-		if field.Anonymous && typeEmbedsBaseController(field.Type, visiting) {
-			return true
-		}
-	}
-	return false
 }
 
 // configuredControllerAction 把 ThinkPHP 的 controller_suffix 和 action_suffix
@@ -254,45 +260,47 @@ func (h *Http) configuredControllerAction(controllerName, actionName string) (st
 }
 
 // parseControllerHandler 同时支持 ThinkPHP 的 controller/action 写法和旧版
-// Controller@Action 写法。前两个返回值供 Go 反射分发，后三个名称保持
-// ThinkPHP parseDispatch 写入 Request 时的大小写和分层语义。
-func parseControllerHandler(handlerName string) (string, string, string, string, string, bool) {
-	handlerName = strings.TrimSpace(handlerName)
+// Controller@Action 写法，并保留写入 Request 的原始动作大小写和分层语义。
+func parseControllerHandler(name string) controllerTarget {
+	handlerName := strings.TrimSpace(name)
 	if handlerName == "" {
-		return "", "", "", "", "", false
+		return controllerTarget{}
 	}
 	if strings.Contains(handlerName, "@") {
 		controllerName, actionName, found := strings.Cut(handlerName, "@")
 		if !found || controllerName == "" || actionName == "" || strings.Contains(actionName, "@") {
-			return "", "", "", "", "", false
+			return controllerTarget{}
 		}
 		controllerParts := strings.Split(controllerName, ".")
 		layerName := ""
 		if len(controllerParts) > 1 {
 			layerName = strings.Join(controllerParts[:len(controllerParts)-1], ".")
 		}
-		return controllerName, actionName, layerName, controllerName, actionName, true
+		return controllerTarget{
+			name: name, controller: controllerName, action: actionName,
+			layer: layerName, requestController: controllerName, requestAction: actionName,
+		}
 	}
 	parts := strings.Split(strings.Trim(handlerName, "/"), "/")
 	if len(parts) < 2 {
-		return "", "", "", "", "", false
+		return controllerTarget{}
 	}
 	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
-			return "", "", "", "", "", false
+			return controllerTarget{}
 		}
 	}
 	controllerParts := make([]string, 0, len(parts)-1)
 	for _, part := range parts[:len(parts)-1] {
 		name := studlyRouteIdentifier(part)
 		if name == "" {
-			return "", "", "", "", "", false
+			return controllerTarget{}
 		}
 		controllerParts = append(controllerParts, name)
 	}
 	actionName := studlyRouteIdentifier(parts[len(parts)-1])
 	if actionName == "" {
-		return "", "", "", "", "", false
+		return controllerTarget{}
 	}
 	layerName := ""
 	if len(parts) > 2 {
@@ -302,7 +310,10 @@ func parseControllerHandler(handlerName string) (string, string, string, string,
 	if layerName != "" {
 		requestControllerName = layerName + "." + requestControllerName
 	}
-	return strings.Join(controllerParts, "."), actionName, layerName, requestControllerName, parts[len(parts)-1], true
+	return controllerTarget{
+		name: name, controller: strings.Join(controllerParts, "."), action: actionName,
+		layer: layerName, requestController: requestControllerName, requestAction: parts[len(parts)-1],
+	}
 }
 
 func studlyRouteIdentifier(value string) string {
@@ -365,7 +376,7 @@ func (h *Http) invokeControllerAction(handlerName string, controller reflect.Val
 		return h.responseForRecoveredRequest(req, err)
 	}
 	compiled := binding.CallPlan{Variadic: plan.actionVariadic, ErrorOnly: plan.actionErrorOnly, ReturnsError: plan.actionReturnsError}
-	return h.invokeActionCall(plan.actionMethod.Func, arguments, compiled, req, 0, handlerName)
+	return h.invokeActionCall(plan.actionFunc, arguments, compiled, req, 0, handlerName)
 }
 
 // bindControllerActionArguments 按 ThinkPHP action_bind_param 规则绑定动作参数。
@@ -499,10 +510,7 @@ func (h *Http) availableControllerActionParameterNames(req *context.Request) []s
 			keys = append(keys, key)
 		}
 	} else {
-		query, _ := req.QueryValues()
-		for key := range query {
-			keys = append(keys, key)
-		}
+		keys, _ = req.QueryKeys()
 	}
 	sort.Strings(keys)
 	return keys
@@ -523,18 +531,14 @@ func (h *Http) controllerActionSourceValue(req *context.Request, name string) (i
 		value, exists := req.All()[name]
 		return value, exists
 	}
-	query, err := req.QueryValues()
-	if err != nil {
-		return nil, false
-	}
-	values, exists := query[name]
-	if !exists || len(values) == 0 {
+	values, exists, err := req.QueryValuesFor(name)
+	if err != nil || !exists || len(values) == 0 {
 		return nil, false
 	}
 	if len(values) == 1 {
 		return values[0], true
 	}
-	return append([]string(nil), values...), true
+	return values, true
 }
 
 func (h *Http) controllerActionBindMode() string {
@@ -703,14 +707,9 @@ func controllerActionScalarText(raw interface{}) (string, error) {
 	}
 }
 
-func (h *Http) resolveDispatchPlan(handlerName, actionName string, controllerType reflect.Type, cacheable bool) (*controllerDispatchPlan, error) {
-	if cacheable {
-		h.dispatchPlanMu.RLock()
-		cached := h.dispatchPlans[handlerName]
-		h.dispatchPlanMu.RUnlock()
-		if cached != nil && cached.controllerType == controllerType && cached.actionMethod.Name == actionName {
-			return cached, nil
-		}
+func (h *Http) resolveDispatchPlan(target controllerTarget, actionName string, controllerType reflect.Type, cached *controllerDispatchPlan) (*controllerDispatchPlan, error) {
+	if cached != nil && cached.controllerType == controllerType && cached.actionName == actionName {
+		return cached, nil
 	}
 
 	if actionName == "" || strings.Contains(actionName, "@") {
@@ -720,33 +719,37 @@ func (h *Http) resolveDispatchPlan(handlerName, actionName string, controllerTyp
 	if !exists {
 		return nil, fmt.Errorf("控制器方法不存在: %s", actionName)
 	}
-	plan := &controllerDispatchPlan{controllerType: controllerType, actionMethod: actionMethod}
+	plan := &controllerDispatchPlan{controllerType: controllerType, actionName: actionName, actionFunc: actionMethod.Func}
 	if err := validateActionSignature(plan); err != nil {
 		return nil, fmt.Errorf("控制器动作 %s 签名非法: %w", actionName, err)
 	}
 	if initializeMethod, ok := controllerType.MethodByName("Initialize"); ok {
-		copied := initializeMethod
-		plan.initializeMethod = &copied
-		if err := validateInitializeSignature(plan); err != nil {
+		if err := validateInitializeSignature(initializeMethod.Type); err != nil {
 			return nil, fmt.Errorf("控制器 Initialize 签名非法: %w", err)
 		}
+		plan.initializeFunc = initializeMethod.Func
 	}
 
-	if cacheable {
-		h.dispatchPlanMu.Lock()
-		// 缓存条目可以替换，但计划本身保持不可变，进行中的请求继续持有自己的动作和参数计划。
-		if existing := h.dispatchPlans[handlerName]; existing != nil && existing.controllerType == controllerType && existing.actionMethod.Name == actionName {
-			plan = existing
-		} else {
-			h.dispatchPlans[handlerName] = plan
-		}
-		h.dispatchPlanMu.Unlock()
+	if cached != nil {
+		plan.target = cached.target
+	} else {
+		names := target
+		plan.target = &names
 	}
+	plan.contextPath, _ = controllerInjectionPath(controllerType, 0, make(map[reflect.Type]bool), &plan.recursiveContext)
+	h.dispatchPlanMu.Lock()
+	// 缓存条目可以替换，但计划本身保持不可变，进行中的请求继续持有自己的动作和参数计划。
+	if existing := h.dispatchPlans[target.name]; existing != nil && existing.controllerType == controllerType && existing.actionName == actionName {
+		plan = existing
+	} else {
+		h.dispatchPlans[target.name] = plan
+	}
+	h.dispatchPlanMu.Unlock()
 	return plan, nil
 }
 
 func validateActionSignature(plan *controllerDispatchPlan) error {
-	compiled, arguments, err := compileActionCall(plan.actionMethod.Type, true)
+	compiled, arguments, err := compileActionCall(plan.actionFunc.Type(), true)
 	if err != nil {
 		return err
 	}
@@ -755,8 +758,7 @@ func validateActionSignature(plan *controllerDispatchPlan) error {
 	return nil
 }
 
-func validateInitializeSignature(plan *controllerDispatchPlan) error {
-	methodType := plan.initializeMethod.Type
+func validateInitializeSignature(methodType reflect.Type) error {
 	if methodType.IsVariadic() || methodType.NumIn() != 1 {
 		return errors.New("不能接收参数")
 	}

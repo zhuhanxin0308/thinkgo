@@ -76,7 +76,7 @@ func selectRelationBatches(query *Query, field string, keys []interface{}, uniqu
 	if err := query.ensureValid(); err != nil {
 		return nil, err
 	}
-	budget := maxQueryArgumentsForQuery(query) - len(query.args) - len(query.havingArgs)
+	budget := maxQueryArgumentsForQuery(query) - query.argumentCount() - len(query.havingArgs)
 	if len(keys) <= budget {
 		return query.WhereIn(field, keys).Select()
 	}

@@ -209,7 +209,7 @@ func (q *Query) Save(data map[string]interface{}, forceInsert ...bool) (int64, e
 	if len(forceInsert) > 1 {
 		return 0, q.reportError("save", fmt.Errorf("%w: Save accepts at most one forceInsert flag", ErrInvalidQuery), nil)
 	}
-	if (len(forceInsert) == 1 && forceInsert[0]) || len(q.where) == 0 {
+	if (len(forceInsert) == 1 && forceInsert[0]) || q.clauseCount() == 0 {
 		return q.Insert(data)
 	}
 	return q.Update(data)
@@ -351,7 +351,7 @@ func (q *Query) UpdateResult(data map[string]interface{}) (UpdateResult, error) 
 	if err := q.ensureValid(); err != nil {
 		return UpdateResult{}, q.reportError("update", err, nil)
 	}
-	if len(q.where) == 0 {
+	if q.clauseCount() == 0 {
 		return UpdateResult{}, q.reportError("update", fmt.Errorf("%w: 表 %s 缺少 WHERE 条件", ErrUnsafeFullTableMutation, q.table), nil)
 	}
 	if len(data) == 0 && len(q.setExprs) == 0 {
@@ -382,7 +382,7 @@ func (q *Query) UpdateResult(data map[string]interface{}) (UpdateResult, error) 
 			return UpdateResult{}, q.reportWriteError("update", err, data, nil)
 		}
 	}
-	if err := q.validateQueryStatementArguments(len(workingData), len(q.setExprs), len(q.args)); err != nil {
+	if err := q.validateQueryStatementArguments(len(workingData), len(q.setExprs), q.argumentCount()); err != nil {
 		return UpdateResult{}, q.reportError("update", err, nil)
 	}
 
@@ -398,8 +398,12 @@ func (q *Query) UpdateResult(data map[string]interface{}) (UpdateResult, error) 
 			return UpdateResult{}, q.reportError("update", connectionErr, nil)
 		}
 		builder := sqlConn.Builder
-		query, values := builder.Update(q.resolveTable(), workingData, q.where)
-		values = append(values, q.args...)
+		where, args, err := q.driverSQLParts()
+		if err != nil {
+			return UpdateResult{}, q.reportError("update", err, nil)
+		}
+		query, values := builder.Update(q.resolveTable(), workingData, where)
+		values = append(values, args...)
 		result, err := q.txExecutor.ExecContext(q.context(), builder.Rebind(query), values...)
 		if err != nil {
 			return UpdateResult{}, q.reportWriteError("update", err, workingData, nil)
@@ -465,10 +469,14 @@ func (q *Query) updateWithSetExprs(data map[string]interface{}) (int64, error) {
 
 	sqlBuilder.WriteString(strings.Join(setParts, ", "))
 
-	if len(q.where) > 0 {
+	if q.clauseCount() > 0 {
+		where, args, err := q.driverSQLParts()
+		if err != nil {
+			return 0, q.reportWriteError("update", err, data, q.setExprs)
+		}
 		sqlBuilder.WriteString(" WHERE ")
-		sqlBuilder.WriteString(strings.Join(q.where, " AND "))
-		allArgs = append(allArgs, q.args...)
+		sqlBuilder.WriteString(strings.Join(where, " AND "))
+		allArgs = append(allArgs, args...)
 	}
 
 	if q.txExecutor != nil {
@@ -520,7 +528,7 @@ func (q *Query) deleteResult(detachRelations bool) (DeleteResult, error) {
 	if err := q.ensureValid(); err != nil {
 		return DeleteResult{}, q.reportError("delete", err, nil)
 	}
-	if len(q.where) == 0 {
+	if q.clauseCount() == 0 {
 		return DeleteResult{}, q.reportError("delete", fmt.Errorf("%w: 表 %s 缺少 WHERE 条件", ErrUnsafeFullTableMutation, q.table), nil)
 	}
 	q, cancel := q.withOperationContext()
@@ -533,8 +541,12 @@ func (q *Query) deleteResult(detachRelations bool) (DeleteResult, error) {
 			return DeleteResult{}, q.reportError("delete", connectionErr, nil)
 		}
 		builder := sqlConn.Builder
-		query := builder.Delete(q.resolveTable(), q.where)
-		result, err := q.txExecutor.ExecContext(q.context(), builder.Rebind(query), q.args...)
+		where, args, err := q.driverSQLParts()
+		if err != nil {
+			return DeleteResult{}, q.reportError("delete", err, nil)
+		}
+		query := builder.Delete(q.resolveTable(), where)
+		result, err := q.txExecutor.ExecContext(q.context(), builder.Rebind(query), args...)
 		if err != nil {
 			return DeleteResult{}, q.reportError("delete", err, nil)
 		}
@@ -592,8 +604,12 @@ func (q *Query) Count() (int64, error) {
 			return 0, q.reportError("count", connectionErr, nil)
 		}
 		builder := sqlConn.Builder
-		sqlStr := builder.Count(q.resolveTable(), q.where)
-		rows, err := q.querySQLInTx(sqlStr, q.args...)
+		where, args, err := q.driverSQLParts()
+		if err != nil {
+			return 0, q.reportError("count", err, nil)
+		}
+		sqlStr := builder.Count(q.resolveTable(), where)
+		rows, err := q.querySQLInTx(sqlStr, args...)
 		if err != nil {
 			return 0, q.reportError("count", err, nil)
 		}

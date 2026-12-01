@@ -186,11 +186,11 @@ func readLogFileOptions(config map[string]interface{}) (logDriver.FileOptions, e
 	if err != nil {
 		return logDriver.FileOptions{}, err
 	}
-	if retentionDays > int64(maxIntValue()) {
-		return logDriver.FileOptions{}, fmt.Errorf("日志配置 retention_days 超出平台整数范围: %d", retentionDays)
+	if retentionDays < 0 || retentionDays > int64(maxIntValue()) {
+		return logDriver.FileOptions{}, fmt.Errorf("日志配置 retention_days 超出平台非负整数范围: %d", retentionDays)
 	}
-	if maxFiles > int64(maxIntValue()) {
-		return logDriver.FileOptions{}, fmt.Errorf("日志配置 max_files 超出平台整数范围: %d", maxFiles)
+	if maxFiles < 0 || maxFiles > int64(maxIntValue()) {
+		return logDriver.FileOptions{}, fmt.Errorf("日志配置 max_files 超出平台非负整数范围: %d", maxFiles)
 	}
 	return logDriver.FileOptions{
 		MaxFileSize:   maxFileSize,

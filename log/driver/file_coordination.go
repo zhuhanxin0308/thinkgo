@@ -57,7 +57,7 @@ func verifyLogDirectory(path string, directory *os.File, expected os.FileInfo) (
 	if err != nil {
 		return nil, err
 	}
-	current, err := os.Lstat(path)
+	current, err := winfile.LstatIdentity(path)
 	if err != nil {
 		return nil, err
 	}

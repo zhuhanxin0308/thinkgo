@@ -1,8 +1,11 @@
 """在各自 Go 模块上下文中执行安全扫描，并严格校验每份结果。"""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +15,7 @@ GOSEC_TOOL = "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
 EXCLUDED_PARTS = frozenset({"vendor", "testdata", "tmp", "bin"})
 MAX_VISIBLE_FINDINGS = 20
 MAX_ERROR_TEXT_LENGTH = 4096
+REPORT_OWNER = b"thinkgo-gosec-v1 "
 
 
 def discover_modules(raw_paths: bytes) -> list[Path]:
@@ -94,6 +98,7 @@ def validate_report(result: object) -> None:
 
 def scan_module(module: Path, report_path: Path, *, nested: bool = False) -> None:
     """只读解析本模块依赖；保留扫描器退出失败，不复用旧报告。"""
+    report_path.unlink(missing_ok=True)
     environment = {**os.environ, "GOWORK": "off", "CGO_ENABLED": "0"}
     if nested:
         # 中文注释：嵌套基准模块保留冻结的 go.mod 版本，仅该模块允许自动获取工具链。
@@ -104,7 +109,6 @@ def scan_module(module: Path, report_path: Path, *, nested: bool = False) -> Non
     )
     directories = package_directories(packages.stdout, module)
     patterns = module_package_patterns(directories, module)
-    report_path.unlink(missing_ok=True)
     scanned = subprocess.run(
         ["go", "run", "-mod=readonly", GOSEC_TOOL, "-no-fail", "-fmt=json", f"-out={report_path}", *patterns],
         cwd=module, env=environment, check=False,
@@ -115,12 +119,70 @@ def scan_module(module: Path, report_path: Path, *, nested: bool = False) -> Non
         raise ValueError(f"安全扫描器退出失败：{scanned.returncode}")
 
 
+@contextmanager
+def owned_reports(directory: Path):
+    """同一目录只允许一个发布者；文件描述符关闭或进程退出时由操作系统释放锁。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    # 保留锁文件的目录项，防止后来者锁住另一个文件。Windows 允许锁定 EOF 后的一个字节。
+    lock_path = directory / ".gosec-reports.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"报告目录的所有权记录不能是符号链接：{lock_path}")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"报告目录的所有权记录不是独立普通文件：{lock_path}")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"无法取得报告目录的独占锁：{directory}") from error
+        lock.seek(0)
+        # 模块索引从零连续分配，只需记录上轮保留的数量。未知同名文件可能属于其他工具。
+        limit = len(REPORT_OWNER) + len(str(sys.maxsize)) + 1
+        metadata = lock.read(limit + 1)
+        claimed = 0
+        if metadata:
+            record = re.fullmatch(REPORT_OWNER + rb"(0|[1-9][0-9]*)\n", metadata)
+            if record is None or len(metadata) > limit or int(record[1]) > sys.maxsize:
+                raise ValueError(f"无法识别报告目录的所有权记录，请使用独立空目录：{lock_path}")
+            claimed = int(record[1])
+        previous = []
+        for path in directory.iterdir():
+            report = re.fullmatch(r"module-(0|[1-9][0-9]*)\.json", path.name)
+            if report is not None:
+                if int(report[1]) >= claimed:
+                    raise ValueError(f"报告文件归属未知，请使用独立空目录：{path}")
+                previous.append(path)
+        for path in previous:
+            path.unlink()
+        record_module_count(lock, 0)
+        yield lock
+
+
+def record_module_count(lock, count: int) -> None:
+    lock.seek(0)
+    lock.write(REPORT_OWNER + str(count).encode("ascii") + b"\n")
+    lock.truncate()
+    lock.flush()
+
+
 def run_scans(repository: Path, reports_directory: Path) -> bool:
     """所有受版本控制的非夹具模块都必须扫描，单模块失败不跳过其余模块。"""
     repository, reports_directory = repository.resolve(), reports_directory.resolve()
-    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=repository, check=True, stdout=subprocess.PIPE)
-    modules = discover_modules(tracked.stdout)
-    reports_directory.mkdir(parents=True, exist_ok=True)
+    with owned_reports(reports_directory) as lock:
+        tracked = subprocess.run(["git", "ls-files", "-z"], cwd=repository, check=True, stdout=subprocess.PIPE)
+        modules = discover_modules(tracked.stdout)
+        record_module_count(lock, len(modules))
+        return scan_tracked_modules(repository, reports_directory, modules)
+
+
+def scan_tracked_modules(repository: Path, reports_directory: Path, modules: list[Path]) -> bool:
     passed = True
     for index, relative in enumerate(modules):
         report_path = reports_directory / f"module-{index}.json"

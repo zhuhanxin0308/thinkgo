@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -163,14 +164,91 @@ type RequestSources struct {
 
 // QueryValues 返回覆盖规则生效后的查询参数，严格报告原始查询字符串的编码错误。
 func (r *Request) QueryValues() (url.Values, error) {
-	if values, overridden := r.getSnapshot(); overridden {
+	if values, mayFormat := r.getOverrides(); values != nil {
+		// 格式化集合可能调用用户实现的 String 方法，不能把已发布的原始集合交给它。
+		if mayFormat {
+			values = cloneRequestMap(values)
+		}
 		return sourceValues(values), nil
 	}
+	values, err := r.strictParsedQuery()
+	if err != nil {
+		return nil, err
+	}
+	return cloneSourceValues(values), nil
+}
+
+func (r *Request) strictParsedQuery() (url.Values, error) {
 	values, err := r.parsedQuery()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidQuery, err)
 	}
-	return cloneSourceValues(values), nil
+	return values, nil
+}
+
+// QueryKeys 返回严格查询解析后的独立键列表，顺序未定义。显式 WithGet 覆盖优先，
+// 其中的自定义格式化与 QueryValues 相同，仍按完整覆盖集合执行。
+func (r *Request) QueryKeys() ([]string, error) {
+	values, plain, err := r.queryProjection()
+	if err != nil {
+		return nil, err
+	}
+	if plain != nil {
+		return requestSourceKeys(plain), nil
+	}
+	return requestSourceKeys(values), nil
+}
+
+// QueryValuesFor 读取当前查询中单个键的全部值，使用与 QueryValues 相同的覆盖和严格解析规则。
+// 返回切片归调用者所有，存在标志可区分缺失与空集合。
+func (r *Request) QueryValuesFor(key string) ([]string, bool, error) {
+	values, plain, err := r.queryProjection()
+	if err != nil {
+		return nil, false, err
+	}
+	if plain != nil {
+		value, ok := plain[key]
+		return sourceValueStrings(value), ok, nil
+	}
+	items, ok := values[key]
+	return slices.Clone(items), ok, nil
+}
+
+// 每次读取当前发布版本。普通覆盖可按键取值；复杂覆盖须保留整次格式化的调用时点及隔离。
+func (r *Request) queryProjection() (encoded url.Values, plain map[string]any, err error) {
+	if values, mayFormat := r.getOverrides(); values != nil {
+		if mayFormat {
+			return sourceValues(cloneRequestMap(values)), nil, nil
+		}
+		return nil, values, nil
+	}
+	encoded, err = r.strictParsedQuery()
+	return encoded, nil, err
+}
+
+func queryMayCallFormatter(values map[string]any) bool {
+	for _, value := range values {
+		if value == nil {
+			continue
+		}
+		t := reflect.TypeOf(value)
+		if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+			// sourceValueStrings 逐项格式化集合，元素类型决定是否可能调用外部方法。
+			t = t.Elem()
+		}
+		if t.PkgPath() != "" {
+			return true
+		}
+		switch t.Kind() {
+		case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		default:
+			// 接口、嵌套对象等可能有自定义格式化行为，沿用完整转换。
+			return true
+		}
+	}
+	return false
 }
 
 // Sources 在严格解析后创建统一快照，复用已经校验的 JSON 树，不重新读取或解码请求体。
@@ -276,20 +354,30 @@ func cloneSourceValues(values url.Values) url.Values {
 func sourceValues(values map[string]any) url.Values {
 	result := make(url.Values, len(values))
 	for key, value := range values {
-		if value == nil {
-			result[key] = nil
-			continue
-		}
-		reflected := reflect.ValueOf(value)
-		if reflected.Kind() == reflect.Slice || reflected.Kind() == reflect.Array {
-			items := make([]string, reflected.Len())
-			for index := range items {
-				items[index] = fmt.Sprint(reflected.Index(index).Interface())
-			}
-			result[key] = items
-		} else {
-			result[key] = []string{fmt.Sprint(value)}
-		}
+		result[key] = sourceValueStrings(value)
 	}
 	return result
+}
+
+func sourceValueStrings(value any) []string {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{v}
+	case []string:
+		// 显式空切片仍表示存在的集合，与 nil 接口的来源值区别开。
+		items := make([]string, len(v))
+		copy(items, v)
+		return items
+	}
+	reflected := reflect.ValueOf(value)
+	if reflected.Kind() != reflect.Slice && reflected.Kind() != reflect.Array {
+		return []string{fmt.Sprint(value)}
+	}
+	items := make([]string, reflected.Len())
+	for index := range items {
+		items[index] = fmt.Sprint(reflected.Index(index).Interface())
+	}
+	return items
 }

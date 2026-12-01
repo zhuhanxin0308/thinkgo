@@ -24,6 +24,7 @@ type ApplicationContext struct {
 	host          string
 	canonicalHost string
 	domainBound   bool
+	pathIsDecoded bool
 }
 
 // NewApplicationContext 创建请求级应用上下文。
@@ -49,6 +50,31 @@ func NewApplicationContextWithURLPrefix(name, originalPath, rewrittenPath, pathP
 		canonicalHost: canonicalHost,
 		domainBound:   domainBound,
 	}
+}
+
+// NewApplicationContextFromURLPath 从已解码的 URL.Path 创建应用上下文，百分号和问号是路径数据。
+// ApplyApplicationContext 将空路径视为根路径，拒绝非绝对路径、反斜线和 ASCII 控制字符。
+func NewApplicationContextFromURLPath(name, originalPath, rewrittenPath, pathPrefix, urlPrefix, host, canonicalHost string, domainBound bool) ApplicationContext {
+	application := NewApplicationContextWithURLPrefix(name, originalPath, rewrittenPath, pathPrefix, urlPrefix, host, canonicalHost, domainBound)
+	application.pathIsDecoded = true
+	return application
+}
+
+func (application ApplicationContext) routingPath() (string, error) {
+	path := application.rewrittenPath
+	if path == "" {
+		return "/", nil
+	}
+	if application.pathIsDecoded {
+		if strings.HasPrefix(path, "/") && !strings.ContainsFunc(path, func(char rune) bool {
+			return char == '\\' || char < ' ' || char == unicode.MaxASCII
+		}) {
+			return path, nil
+		}
+	} else if parsed, err := url.ParseRequestURI(path); err == nil && parsed.RawQuery == "" && parsed.Fragment == "" && strings.HasPrefix(parsed.Path, "/") {
+		return parsed.Path, nil
+	}
+	return "", fmt.Errorf("%w: 重写路径 %q 非法", ErrInvalidApplicationPath, path)
 }
 
 // Name 返回当前应用名称。

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -171,40 +173,41 @@ func (c *File) clearLocked() error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	resultErr := error(nil)
+	return c.clearEntries(entries, time.Now())
+}
+
+func (c *File) clearEntries(entries []os.DirEntry, now time.Time) error {
+	var resultErr error
+	temporaryCutoff := now.Add(-staleTempFileAge)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		remove := isManagedCacheFilename(name)
-		if strings.HasPrefix(name, ".tmp-cache-") {
-			if info, infoErr := entry.Info(); infoErr == nil && now.Sub(info.ModTime()) >= staleTempFileAge {
-				remove = true
-			}
-		}
-		if remove {
+		switch {
+		case isManagedCacheFilename(name):
 			path := filepath.Join(c.path, name)
-			if isManagedCacheFilename(name) {
-				preserve, preserveErr := c.shouldPreserveFenceEntry(path)
-				if preserveErr != nil {
-					resultErr = errors.Join(resultErr, preserveErr)
-					continue
-				}
-				if preserve {
-					continue
-				}
+			data, identity, found, err := c.readManagedFile(path, maxFileCacheEntryBytes)
+			if err == nil {
+				err = clearObservedCacheEntry(path, data, identity, found)
 			}
-			info, infoErr := os.Lstat(path)
-			if errors.Is(infoErr, os.ErrNotExist) {
+			resultErr = errors.Join(resultErr, err)
+		case strings.HasPrefix(name, ".tmp-cache-"):
+			// 枚举属性只用于筛选候选，删除资格须在取得当前文件身份时重新确认。
+			listed, err := entry.Info()
+			if err != nil || listed.ModTime().After(temporaryCutoff) {
 				continue
 			}
+			path := filepath.Join(c.path, name)
+			info, infoErr := winfile.LstatIdentity(path)
 			if infoErr != nil {
-				resultErr = errors.Join(resultErr, infoErr)
+				resultErr = errors.Join(resultErr, ignoreNotExist(infoErr))
 				continue
 			}
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			if info.ModTime().After(temporaryCutoff) {
+				continue
+			}
+			if !info.Mode().IsRegular() {
 				resultErr = errors.Join(resultErr, ErrUnsafeCacheEntry)
 				continue
 			}
@@ -215,16 +218,19 @@ func (c *File) clearLocked() error {
 	return resultErr
 }
 
-func (c *File) shouldPreserveFenceEntry(path string) (bool, error) {
-	data, _, found, err := c.readManagedFile(path, maxFileCacheEntryBytes)
-	if err != nil || !found {
-		return false, err
+func clearObservedCacheEntry(path string, data []byte, identity os.FileInfo, found bool) error {
+	if !found {
+		return nil
 	}
 	var item storedItem
-	if err = json.Unmarshal(data, &item); err != nil || len(item.Value) == 0 {
-		return false, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
+	if err := json.Unmarshal(data, &item); err != nil || len(item.Value) == 0 {
+		return fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
 	}
-	return strings.HasPrefix(item.Key, cacheFenceMetadataPrefix), nil
+	if strings.HasPrefix(item.Key, cacheFenceMetadataPrefix) {
+		return nil
+	}
+	_, err := removeFileIfSame(path, identity)
+	return ignoreNotExist(err)
 }
 
 func (c *File) Inc(key string, step int64) (int64, error) {
@@ -525,7 +531,7 @@ func (c *File) readManagedFileWithOpen(path string, limit int64, open func(strin
 		return nil, linkInfo, false, err
 	}
 	info, statErr := handle.Stat()
-	verifiedInfo, verifyErr := os.Lstat(path)
+	verifiedInfo, verifyErr := winfile.LstatIdentity(path)
 	if statErr != nil || verifyErr != nil || !info.Mode().IsRegular() || verifiedInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(info, verifiedInfo) {
 		_ = handle.Close()
 		return nil, info, false, errors.Join(ErrUnsafeCacheEntry, statErr, verifyErr)
@@ -566,7 +572,7 @@ func (c *File) openLockedCacheLockFile(path string) (*os.File, os.FileInfo, erro
 		return nil, linkInfo, errors.Join(err, handle.Close())
 	}
 	info, statErr := handle.Stat()
-	verifiedInfo, verifyErr := os.Lstat(path)
+	verifiedInfo, verifyErr := winfile.LstatIdentity(path)
 	if statErr != nil || verifyErr != nil || !info.Mode().IsRegular() || verifiedInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(info, verifiedInfo) {
 		return nil, info, errors.Join(ErrUnsafeCacheEntry, statErr, verifyErr, closeLockedCacheLockFile(handle))
 	}

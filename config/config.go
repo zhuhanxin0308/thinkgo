@@ -134,7 +134,8 @@ func (c *Config) Load(file string, name string) error {
 	if err != nil {
 		return err
 	}
-	data, err := loadConfigFile(file)
+	remaining := int64(maxConfigFileBytes)
+	data, err := loadConfigFile(file, &remaining)
 	if err != nil {
 		return err
 	}
@@ -143,30 +144,27 @@ func (c *Config) Load(file string, name string) error {
 	defer c.lock.Unlock()
 	c.ensureInitializedLocked()
 
-	if name != "" {
-		// ThinkPHP 的命名空间合并只在命名空间的第一层合并，嵌套 map 会整体替换。
-		existing, ok := c.config[name].(map[string]interface{})
-		if !ok || existing == nil {
-			existing = make(map[string]interface{})
-		}
-		mergeConfigMap(existing, data)
-		c.config[name] = existing
-	} else {
-		mergeConfigMap(c.config, data)
-	}
+	c.mergeLoadedLocked(name, data)
 	c.invalidateLookupCacheLocked()
 	return nil
 }
 
-// mergeConfigMap 按 ThinkPHP 的一层规则合并 map，后加载的同名键覆盖先加载的键。
-func mergeConfigMap(dst, src map[string]interface{}) {
-	for key, value := range src {
-		dst[key] = deepCopyValue(value)
+// mergeLoadedLocked 只接收本次文件解析独占的映射，按一级覆盖规则移交新值。
+func (c *Config) mergeLoadedLocked(name string, data map[string]any) {
+	dst := c.config
+	if name != "" {
+		existing, _ := c.config[name].(map[string]any)
+		if existing == nil {
+			c.config[name] = data
+			return
+		}
+		dst = existing
 	}
+	maps.Copy(dst, data)
 }
 
 // loadConfigFile 读取并校验单个 JSON 配置文件，所有 I/O 都在配置锁外完成。
-func loadConfigFile(file string) (map[string]interface{}, error) {
+func loadConfigFile(file string, remaining *int64) (map[string]interface{}, error) {
 	info, err := os.Lstat(file)
 	if err != nil {
 		return nil, err
@@ -198,13 +196,20 @@ func loadConfigFile(file string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("%w: %s", ErrConfigFileChanged, file)
 	}
 
-	content, err := io.ReadAll(io.LimitReader(opened, maxConfigFileBytes+1))
+	// 目录元数据只用于保守预检，实际打开的文件版本按读取字节结算批次余额。
+	limit := min(maxConfigFileBytes, *remaining)
+	content, err := io.ReadAll(io.LimitReader(opened, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(content)) > maxConfigFileBytes {
+	size := int64(len(content))
+	if size > maxConfigFileBytes {
 		return nil, fmt.Errorf("%w: %s", ErrConfigFileTooLarge, file)
 	}
+	if size > *remaining {
+		return nil, fmt.Errorf("%w: %s", ErrConfigTotalTooLarge, file)
+	}
+	*remaining -= size
 	return decodeConfigJSON(content)
 }
 
@@ -592,9 +597,15 @@ func (c *Config) LoadAll(dir string) error {
 	sort.Slice(candidates, func(left, right int) bool {
 		return candidates[left].path < candidates[right].path
 	})
+	return c.loadCandidates(candidates, maxConfigTotalBytes)
+}
+
+// loadCandidates 在锁外完成整批读取与校验，只在所有文件成功后发布。
+func (c *Config) loadCandidates(candidates []configFileCandidate, remaining int64) error {
 	loaded := make([]map[string]interface{}, len(candidates))
 	for index, candidate := range candidates {
-		loaded[index], err = loadConfigFile(candidate.path)
+		var err error
+		loaded[index], err = loadConfigFile(candidate.path, &remaining)
 		if err != nil {
 			return fmt.Errorf("load config %s failed: %w", candidate.path, err)
 		}
@@ -603,16 +614,9 @@ func (c *Config) LoadAll(dir string) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.ensureInitializedLocked()
-	working := deepCopyMap(c.config)
 	for index, candidate := range candidates {
-		existing, ok := working[candidate.name].(map[string]interface{})
-		if !ok || existing == nil {
-			existing = make(map[string]interface{})
-		}
-		mergeConfigMap(existing, loaded[index])
-		working[candidate.name] = existing
+		c.mergeLoadedLocked(candidate.name, loaded[index])
 	}
-	c.config = working
 	c.invalidateLookupCacheLocked()
 	return nil
 }

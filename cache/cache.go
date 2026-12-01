@@ -16,6 +16,7 @@ import (
 
 	"github.com/zhuhanxin0308/thinkgo/v3/debug"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachekey"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 const (
@@ -671,15 +672,33 @@ func (c *Cache) Close() error {
 		// closed 已阻止新操作；释放生命周期锁后再执行外部 Close，避免驱动回调造成死锁。
 		c.state.operationMu.Unlock()
 
-		closeErrors := make([]error, 0)
-		for _, driver := range drivers {
-			if closer, ok := driver.(interface{ Close() error }); ok {
-				closeErrors = append(closeErrors, closer.Close())
-			}
-		}
-		c.state.closeErr = errors.Join(closeErrors...)
+		c.state.closeDrivers(drivers)
 	})
 	return c.state.closeErr
+}
+
+func (s *cacheState) closeDrivers(drivers []Driver) {
+	var failures []error
+	defer func() { s.closeErr = errors.Join(failures...) }()
+	// 逆序登记，以原收集顺序逐个关闭；即使某个驱动退出当前协程，其他驱动仍会执行。
+	for i := len(drivers) - 1; i >= 0; i-- {
+		closer, ok := drivers[i].(interface{ Close() error })
+		if !ok {
+			continue
+		}
+		defer func() {
+			err := cleanup.Call(closer.Close, func(panicked bool) {
+				if panicked {
+					failures = append(failures, errors.New("缓存驱动关闭发生 panic"))
+					return
+				}
+				failures = append(failures, cleanup.ErrAborted)
+			})
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}()
+	}
 }
 
 // Acquire 获取缓存锁；同一 Lock 实例不会重复获取。

@@ -281,31 +281,19 @@ func (h *Http) End(response *fwcontext.Response) {
 	}
 	endContext, cancelEnd := requestEndContext(request, h.srvConf.RequestEndTimeout)
 	defer cancelEnd()
-	if err := h.endRequestContext(endContext, response, state); err != nil {
+	if err := h.endRequestContext(endContext, response, state, h.requestEndPlan()); err != nil {
 		// 错误日志复用同一收尾预算；若事件已耗尽截止时间，RecordContext
 		// 会立即返回并累计拒绝数，不能在 End 返回前再开启第二段等待。
 		_ = h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err)
 	}
 }
 
-// endWithContext 让 ServeHTTP 的访问日志、HttpEnd、terminator 与资源清理共享
-// 同一个整体截止时间；多应用委托也沿用该上下文，不能重新获得一段新预算。
-func (h *Http) endWithContext(ctx stdcontext.Context, response *fwcontext.Response) error {
-	if h == nil || response == nil {
-		return nil
-	}
-	if h.applicationHost != nil {
-		if handled, err := h.applicationHost.endWithContext(ctx, response); handled {
-			return err
-		}
-	}
-	return h.endRequestContext(ctx, response, h.takeRequestEndState(response))
-}
-
+// endRequestContext 让 ServeHTTP 的日志和真实收尾共用预算；直接 End 也复用同一监督原语。
 func (h *Http) endRequestContext(
 	endContext stdcontext.Context,
 	response *fwcontext.Response,
 	state *requestEndState,
+	plan event.TerminalPlan,
 ) error {
 	result := make(chan error, 1)
 	go func() {
@@ -316,7 +304,7 @@ func (h *Http) endRequestContext(
 			}
 			result <- endErr
 		}()
-		h.runRequestEndLifecycle(endContext, response, state, &endErr)
+		h.runRequestEndLifecycle(endContext, response, state, plan, &endErr)
 	}()
 	select {
 	case err := <-result:
@@ -332,12 +320,12 @@ func (h *Http) endRequestContext(
 }
 
 // endRequestInline 在已确认没有可阻塞扩展时同步完成轻量收尾，避免普通请求创建监督协程。
-func (h *Http) endRequestInline(response *fwcontext.Response) error {
+func (h *Http) endRequestInline(response *fwcontext.Response, plan event.TerminalPlan) error {
 	if h == nil || response == nil {
 		return nil
 	}
 	var err error
-	h.runRequestEndLifecycle(stdcontext.Background(), response, h.takeRequestEndState(response), &err)
+	h.runRequestEndLifecycle(stdcontext.Background(), response, h.takeRequestEndState(response), plan, &err)
 	return err
 }
 
@@ -347,6 +335,7 @@ func (h *Http) runRequestEndLifecycle(
 	endContext stdcontext.Context,
 	response *fwcontext.Response,
 	state *requestEndState,
+	plan event.TerminalPlan,
 	endErr *error,
 ) {
 	if state != nil {
@@ -364,8 +353,8 @@ func (h *Http) runRequestEndLifecycle(
 		}
 	}
 
-	if h.event != nil && h.event.HasListeners(event.EventHttpEnd) {
-		// 只有当前存在监听器时才创建事件，普通请求不承担未使用的载荷分配。
+	if plan.HasListeners() {
+		// 只消费准入时捕获的监听器，普通请求不承担未使用的载荷分配。
 		endEvent := event.NewHttpEndEvent(response.GetStatus())
 		endEvent.Data = response
 		// 监听器可能退出整个监督协程，此时返回值无法交付，使用分发器在同一栈上留下的完整结果。
@@ -376,7 +365,7 @@ func (h *Http) runRequestEndLifecycle(
 			}
 		}()
 		eventErr = runRequestEndStage(func() error {
-			return h.event.DispatchTerminalSerialContext(cleanup.WithTerminalResult(endContext, &eventErr), endEvent)
+			return plan.DispatchSerialContext(cleanup.WithTerminalResult(endContext, &eventErr), endEvent)
 		})
 	}
 	// 访问日志保持异步批处理；显式 Flush 仅作为调用方屏障，应用关停时
@@ -556,10 +545,20 @@ func requestEndContext(request *fwcontext.Request, timeout time.Duration) (stdco
 	return stdcontext.WithTimeout(base, timeout)
 }
 
-// requestEndRequiresSupervisor 只要存在可能阻塞的事件、终结回调或请求资源，
+// requestEndPlan 在收尾准入点捕获一次集合，之后的动态变更由下一次收尾计划观察。
+func (h *Http) requestEndPlan() event.TerminalPlan {
+	if h == nil || h.event == nil {
+		return event.TerminalPlan{}
+	}
+	// 非空调度器和框架固定事件名满足 PlanTerminal 的全部验证条件。
+	plan, _ := h.event.PlanTerminal(event.EventHttpEnd)
+	return plan
+}
+
+// requestEndRequiresSupervisor 只要计划内存在可阻塞事件，或存在终结回调、请求资源，
 // 就保留独立截止时间和后台监督；普通空闲请求走同步零分配路径。
-func (h *Http) requestEndRequiresSupervisor(state *requestServeState) bool {
-	if h != nil && h.event != nil && h.event.HasListeners(event.EventHttpEnd) {
+func (h *Http) requestEndRequiresSupervisor(state *requestServeState, plan event.TerminalPlan) bool {
+	if plan.HasListeners() {
 		return true
 	}
 	if state == nil || state.req == nil {

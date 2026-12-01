@@ -1,15 +1,26 @@
 package binding
 
+// 路径参数由路由强制提供；其余来源的合法默认值会在执行 required 之前填充缺失值。
+func (item field) requiredFromClient() bool {
+	return item.source == "path" || !item.hasDefault && ruleRequired(item.rules)
+}
+
 // objectPresence 描述提升字段的实际 JSON 出现规则：匿名指针允许整组缺省，
 // 组内任一字段出现时，其各层已存在父节点的非缺省字段必须同时存在。
 func (builder *schemaBuilder) objectPresence(plan *node, object map[string]any) {
 	required := make([]string, 0)
 	groups := make(map[string][]string)
 	for _, item := range plan.fields {
-		if !ruleRequired(item.rules) && (!builder.output || item.omitEmpty) {
+		if !builder.output {
+			if item.requiredFromClient() {
+				required = append(required, item.name)
+			}
 			continue
 		}
-		if !builder.output || len(item.optionalParents) == 0 {
+		if !ruleRequired(item.rules) && item.omitEmpty {
+			continue
+		}
+		if len(item.optionalParents) == 0 {
 			required = append(required, item.name)
 			continue
 		}

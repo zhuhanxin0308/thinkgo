@@ -104,10 +104,10 @@ func (q *Query) validateQueryArgumentAppend(additional int) error {
 		return fmt.Errorf("%w: 查询构建器为空", ErrInvalidQuery)
 	}
 	limit := maxQueryArgumentsForQuery(q)
-	if len(q.havingArgs) > int(^uint(0)>>1)-len(q.args) {
+	if len(q.havingArgs) > int(^uint(0)>>1)-q.argumentCount() {
 		return fmt.Errorf("%w: 查询参数数量溢出", ErrQueryArgumentsTooMany)
 	}
-	return validateArgumentBudget(len(q.args)+len(q.havingArgs), additional, limit)
+	return validateArgumentBudget(q.argumentCount()+len(q.havingArgs), additional, limit)
 }
 
 // appendQueryArguments 接收条件编译器已经隔离的参数，在追加前执行统一预算检查。
@@ -156,7 +156,7 @@ func (q *Query) replaceHavingArguments(values []interface{}) bool {
 		q.setError(fmt.Errorf("%w: 查询构建器为空", ErrInvalidQuery))
 		return false
 	}
-	if err := validateArgumentBudget(len(q.args), len(values), maxQueryArgumentsForQuery(q)); err != nil {
+	if err := validateArgumentBudget(q.argumentCount(), len(values), maxQueryArgumentsForQuery(q)); err != nil {
 		q.setError(err)
 		return false
 	}

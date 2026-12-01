@@ -79,7 +79,12 @@ func TestLiteralLikeQuerySnapshotsAndValidation(t *testing.T) {
 		t.Fatal("node snapshot aliases query")
 	}
 	model := NewModel(db, "users").Where("tenant_id", 7).WhereLikeLiteral("name", "_")
-	if model.query.err != nil || model.query.predicate.nodes[1].Kind != PredicateLikeLiteral {
+	modelPredicate, err := model.query.Predicate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelNodes, err := modelPredicate.Nodes()
+	if err != nil || len(modelNodes) != 2 || modelNodes[1].Kind != PredicateLikeLiteral {
 		t.Fatal("model wrapper did not retain literal")
 	}
 	for _, bad := range []string{"x\x00%", string([]byte{0xff})} {

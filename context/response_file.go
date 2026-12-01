@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/regularfile"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -97,10 +98,13 @@ func (r *Response) sendOpenedDownload(w http.ResponseWriter, file io.ReadCloser,
 		// 文件响应的长度由已核验文件决定，与普通 GET 的覆盖规则一致。
 		w.Header().Del("Content-Length")
 		setHeadContentLength(w, policy, r.status, info.Size(), nil)
-		return r.commitHead(w)
+		return r.commitHeader(w)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.WriteHeader(r.status)
+	if err := responseCommitError(w); err != nil {
+		return errors.Join(r.err, markResponseTransmissionError(err))
+	}
 	_, copyErr := io.Copy(w, file)
 	return errors.Join(r.err, markResponseTransmissionError(copyErr))
 }
@@ -133,7 +137,7 @@ func (r *Response) openDownloadFile() (*os.File, os.FileInfo, error) {
 	if !pathWithinDownloadRoot(rootReal, verifiedReal) {
 		return nil, nil, errors.Join(ErrUnsafeDownloadPath, file.Close())
 	}
-	verifiedInfo, verifiedStatErr := os.Stat(verifiedReal)
+	verifiedInfo, verifiedStatErr := winfile.LstatIdentity(verifiedReal)
 	if verifiedStatErr != nil {
 		return nil, nil, errors.Join(verifiedStatErr, file.Close())
 	}

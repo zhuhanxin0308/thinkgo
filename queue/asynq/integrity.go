@@ -237,6 +237,7 @@ func integrityMAC(metadata signedMetadata, payload []byte, headers map[string]st
 	return mac.Sum(nil)
 }
 
+// task 在复制负载前校验任务和原始计划；无签名策略时直接构造普通任务。
 func (policy *SigningPolicy) task(task queue.Task, options queue.EnqueueOptions, now time.Time) (*backend.Task, string, error) {
 	if task.Type() == "" {
 		return nil, "", queue.ErrInvalidTask
@@ -244,7 +245,10 @@ func (policy *SigningPolicy) task(task queue.Task, options queue.EnqueueOptions,
 	if err := options.Validate(now); err != nil {
 		return nil, "", err
 	}
-	options = signedScheduleOptions(options)
+	if policy == nil {
+		return backend.NewTaskWithHeaders(task.Type(), task.Payload(), task.Headers()), "", nil
+	}
+	options.ProcessAt = backendProcessAt(options.ProcessAt)
 	if !options.ProcessAt.IsZero() && !options.ProcessAt.Add(options.EffectiveTimeout()).Before(now.Add(policy.config.ValidFor)) ||
 		options.ProcessAt.IsZero() && options.EffectiveTimeout() >= policy.config.ValidFor {
 		return nil, "", fmt.Errorf("%w: signed validity must cover schedule and execution timeout", queue.ErrInvalidOptions)
@@ -279,15 +283,6 @@ func (policy *SigningPolicy) task(task queue.Task, options queue.EnqueueOptions,
 	}
 	headers[integrityHeader] = string(encoded)
 	return backend.NewTaskWithHeaders(task.Type(), payload, headers), id, nil
-}
-
-// Asynq persists schedule/timeout values at whole-second precision. Round a
-// signed schedule upward so a legitimate task cannot be pulled before NotBefore.
-func signedScheduleOptions(options queue.EnqueueOptions) queue.EnqueueOptions {
-	if !options.ProcessAt.IsZero() && options.ProcessAt.Nanosecond() != 0 {
-		options.ProcessAt = options.ProcessAt.Truncate(time.Second).Add(time.Second)
-	}
-	return options
 }
 
 func (policy *VerificationPolicy) verify(task *backend.Task, now time.Time) (queue.Task, signedMetadata, error) {

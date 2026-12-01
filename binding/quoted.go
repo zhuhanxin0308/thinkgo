@@ -28,7 +28,7 @@ func (state *bindState) unquote(raw any, path string) (any, bool) {
 
 // quotedSchema 描述字符串中的 JSON 内容，具体值的规则仍由运行时完整执行。
 func quotedSchema(schema map[string]any, item field) map[string]any {
-	if !item.quoted {
+	if !item.schemaQuoted {
 		return schema
 	}
 	result := map[string]any{"type": "string", "contentMediaType": "application/json", "contentSchema": schema}

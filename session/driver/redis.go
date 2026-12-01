@@ -370,50 +370,18 @@ func (r *Redis) withSessionLock(id string, callback func(string) error) error {
 	return r.withSessionLockContext(context.Background(), id, callback)
 }
 
-func (r *Redis) withSessionLockContext(parent context.Context, id string, callback func(string) error) error {
+func (r *Redis) withSessionLockContext(parent context.Context, id string, callback func(string) error) (resultErr error) {
 	if parent == nil {
 		return ErrInvalidRedisSessionContext
 	}
-	owner, err := redisSessionOwner()
-	if err != nil {
-		return err
-	}
-	generation, err := r.readGeneration(parent)
-	if err != nil {
-		return err
-	}
-	// 把清理代际绑定到锁 owner，所有提交都在 Lua 中同时核对租约与代际。
-	owner += "|" + generation
-	deadline := time.Now().Add(redisSessionLockWait)
 	lockKey := r.lockKey(id)
-	for {
-		ctx, cancel := r.contextWithParent(parent)
-		acquired, acquireErr := r.client.SetNX(ctx, lockKey, owner, redisSessionLockTTL).Result()
-		cancel()
-		if acquireErr != nil {
-			return acquireErr
-		}
-		if acquired {
-			break
-		}
-		if !time.Now().Before(deadline) {
-			return ErrSessionLockTimeout
-		}
-		timer := time.NewTimer(redisSessionLockRetry)
-		select {
-		case <-timer.C:
-		case <-parent.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return parent.Err()
-		}
+	owner, err := r.acquireSessionLock(parent, lockKey)
+	if err != nil {
+		return err
 	}
 	stopRenewal := make(chan struct{})
 	renewalFinished := make(chan struct{})
-	renewalErrors := make(chan error, 1)
-	var stopOnce sync.Once
-	stop := func() { stopOnce.Do(func() { close(stopRenewal) }) }
+	var renewalErr error
 	go func() {
 		defer close(renewalFinished)
 		ticker := time.NewTicker(redisSessionLockRenew)
@@ -425,11 +393,11 @@ func (r *Redis) withSessionLockContext(parent context.Context, id string, callba
 				result, renewErr := r.client.Eval(ctx, redisSessionRenewLuaScript, []string{lockKey}, owner, redisSessionLockTTL.Milliseconds()).Result()
 				cancel()
 				if renewErr != nil {
-					renewalErrors <- errors.Join(ErrSessionLockLost, renewErr)
+					renewalErr = errors.Join(ErrSessionLockLost, renewErr)
 					return
 				}
 				if renewed, ok := result.(int64); !ok || renewed != 1 {
-					renewalErrors <- ErrSessionLockLost
+					renewalErr = ErrSessionLockLost
 					return
 				}
 			case <-stopRenewal:
@@ -437,23 +405,86 @@ func (r *Redis) withSessionLockContext(parent context.Context, id string, callba
 			}
 		}
 	}()
-	// 释放操作使用原子脚本，只会删除仍属于当前 owner 的锁；即使回调 panic 也会停止续租。
 	defer func() {
-		stop()
+		close(stopRenewal)
 		<-renewalFinished
-		ctx, cancel := r.context()
-		_, _ = r.client.Eval(ctx, redisSessionReleaseLuaScript, []string{lockKey}, owner).Result()
-		cancel()
+		r.releaseSessionLock(lockKey, owner)
+		// 提交脚本确认了所有者和代际。只有提交被拒绝或结果未知时，续租错误才补充失败原因。
+		if resultErr != nil && renewalErr != nil {
+			resultErr = errors.Join(resultErr, renewalErr)
+		}
 	}()
-	callbackErr := callback(owner)
-	stop()
-	<-renewalFinished
-	select {
-	case renewalErr := <-renewalErrors:
-		callbackErr = errors.Join(callbackErr, renewalErr)
-	default:
+	return callback(owner)
+}
+
+func (r *Redis) acquireSessionLock(parent context.Context, lockKey string) (string, error) {
+	wait, stop := context.WithTimeout(parent, redisSessionLockWait)
+	defer stop()
+	deadline, _ := wait.Deadline()
+	parentDeadline, parentTimed := parent.Deadline()
+	// 到期时取消信号可能尚未调度；直接核对截止时间，避免再发起命令或接受迟到的所有权。
+	checkBudget := func(commandErr error) error {
+		limitErr := parent.Err()
+		if limitErr == nil {
+			if time.Now().Before(deadline) {
+				return commandErr
+			}
+			limitErr = ErrSessionLockTimeout
+			if parentTimed && parentDeadline.Equal(deadline) {
+				limitErr = context.DeadlineExceeded
+			}
+		}
+		if commandErr != nil && !errors.Is(commandErr, limitErr) {
+			return errors.Join(limitErr, commandErr)
+		}
+		return limitErr
 	}
-	return callbackErr
+	owner, err := redisSessionOwner()
+	if err != nil {
+		return "", err
+	}
+	if err := checkBudget(nil); err != nil {
+		return "", err
+	}
+	generation, err := r.readGeneration(wait)
+	if err := checkBudget(err); err != nil {
+		return "", err
+	}
+	// 把清理代际绑定到锁 owner，所有提交都在 Lua 中同时核对租约与代际。
+	owner += "|" + generation
+	mayOwnLock := false
+	defer func() {
+		if mayOwnLock {
+			// 首次已取锁但回执丢失时，客户端透明重试会返回 false。凡已尝试却未交接，一律按 owner 异步释放。
+			go r.releaseSessionLock(lockKey, owner)
+		}
+	}()
+	for {
+		if err := checkBudget(nil); err != nil {
+			return "", err
+		}
+		ctx, cancel := r.contextWithParent(wait)
+		mayOwnLock = true
+		acquired, commandErr := r.client.SetNX(ctx, lockKey, owner, redisSessionLockTTL).Result()
+		cancel()
+		if err := checkBudget(commandErr); err != nil {
+			return "", err
+		}
+		if acquired {
+			mayOwnLock = false
+			return owner, nil
+		}
+		select {
+		case <-time.After(redisSessionLockRetry):
+		case <-wait.Done():
+		}
+	}
+}
+
+func (r *Redis) releaseSessionLock(lockKey, owner string) {
+	ctx, cancel := r.context()
+	defer cancel()
+	_, _ = r.client.Eval(ctx, redisSessionReleaseLuaScript, []string{lockKey}, owner).Result()
 }
 
 func (r *Redis) validate(id string) error {

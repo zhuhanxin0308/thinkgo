@@ -309,6 +309,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -p 1 -mod=readonly -shuffle=on -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 输出原生 CreateFileW 与标准库在同一长路径上的对照，区分实际传统限制与已启用长路径的宿主。
+          go test -v -mod=readonly -run '^TestFileCacheWindowsLongPath$' -count=1 -timeout=2m ./cache/driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows race and process contention
         shell: pwsh
@@ -432,6 +435,22 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
           check-latest: false
+
+      - name: Run ARMv7 log driver error counters
+        if: matrix.goarch == 'arm' && matrix.goarm == '7'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y qemu-user
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
 
       - name: Cross-build supported target
         shell: bash

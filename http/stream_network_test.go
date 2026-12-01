@@ -12,6 +12,7 @@ import (
 	"time"
 
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // TestStreamFailureAbortsRealTCPResponse 验证已提交的失败响应不会以正常 EOF 冒充完整成功。
@@ -19,6 +20,7 @@ func TestStreamFailureAbortsRealTCPResponse(t *testing.T) {
 	for _, mode := range []string{"plain", "gzip", "abort-handler", "committed-panic"} {
 		t.Run(mode, func(t *testing.T) {
 			app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": mode == "gzip", "min_size": 1, "levels": map[string]interface{}{"gzip": 1}})
+			_, spans := recordingHTTPTracing(t, app)
 			if mode == "abort-handler" || mode == "committed-panic" {
 				_, err := mustHTTPRoute(t, app).Get("/failure", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					_, _ = io.WriteString(w, "partial\n")
@@ -54,6 +56,11 @@ func TestStreamFailureAbortsRealTCPResponse(t *testing.T) {
 			body, readErr := io.ReadAll(response.Body)
 			if len(body) == 0 || readErr == nil {
 				t.Fatalf("部分响应必须以传输错误终止: status=%d bytes=%d error=%v", response.StatusCode, len(body), readErr)
+			}
+			ended := spans.Ended()
+			if len(ended) != 1 || ended[0].Status().Code != codes.Error || len(ended[0].Events()) == 0 ||
+				recordedHTTPStatus(ended[0]) != int64(response.StatusCode) || response.StatusCode != http.StatusOK {
+				t.Fatalf("传输中止应有失败事件且保留已发送的 200：status=%d, spans=%v", response.StatusCode, ended)
 			}
 		})
 	}

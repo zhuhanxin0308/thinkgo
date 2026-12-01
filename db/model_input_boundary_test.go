@@ -226,7 +226,10 @@ func TestWithSearchHasOnePrivatePayloadPerCallback(t *testing.T) {
 	}
 	for i, fields := range [][]string{{"ids", "first"}, {"first", "ids"}} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			got := model.WithSearch(fields, input).PrepareQuery().args
+			_, got, err := model.WithSearch(fields, input).PrepareQuery().BuildSelectSQL()
+			if err != nil {
+				t.Fatal(err)
+			}
 			want := []any{1, 3}
 			if i == 1 {
 				want = []any{3, 1}

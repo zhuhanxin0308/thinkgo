@@ -188,8 +188,8 @@ func TestModelSearcher(t *testing.T) {
 	)
 
 	finalQ := q.PrepareQuery()
-	if len(finalQ.where) != 2 {
-		t.Fatalf("搜索器应生成 2 个条件，实际 %d 个: %v", len(finalQ.where), finalQ.where)
+	if finalQ.clauseCount() != 2 {
+		t.Fatalf("搜索器应生成 2 个条件，实际 %d 个", finalQ.clauseCount())
 	}
 }
 

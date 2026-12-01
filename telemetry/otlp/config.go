@@ -242,8 +242,8 @@ func decodeHeaderJSON(encoded string) (map[string]interface{}, error) {
 		if _, duplicate := values[name]; duplicate {
 			return nil, fmt.Errorf("telemetry.headers 包含重复字段 %q", name)
 		}
-		var value string
-		if err := decoder.Decode(&value); err != nil {
+		value, err := decoder.Token()
+		if _, valid := value.(string); err != nil || !valid {
 			return nil, fmt.Errorf("telemetry.headers.%s 必须是字符串", name)
 		}
 		values[name] = value

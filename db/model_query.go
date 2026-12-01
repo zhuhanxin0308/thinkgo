@@ -355,73 +355,12 @@ func (mq *ModelQuery) Delete() (int64, error) {
 	return affected, err
 }
 
-func (mq *ModelQuery) deleteResult() (int64, map[string]any, error) {
-	if err := mq.validationError(); err != nil {
-		return 0, nil, err
-	}
-	if len(mq.query.where) == 0 {
-		return 0, nil, ErrUnsafeFullTableMutation
-	}
-	beforeData, allowed, err := mq.model.dispatchBeforeEvent(ModelBeforeDelete, map[string]interface{}{})
-	if err != nil {
-		return 0, nil, err
-	}
-	if !allowed {
-		return 0, nil, fmt.Errorf("before_delete 事件回调阻止了删除操作")
-	}
-	q := mq.prepareQuery()
-	var affected int64
-	var afterData map[string]interface{}
-	var persistedData map[string]any
-	mq.model.mu.RLock()
-	softDelete := mq.model.softDelete
-	deleteTimeField := mq.model.deleteTimeField
-	mq.model.mu.RUnlock()
-	if softDelete {
-		data := map[string]interface{}{}
-		mq.seedTimestampFieldZeroValue(data, deleteTimeField)
-		if err := mq.model.setTimestamp(data, deleteTimeField, q.now()); err != nil {
-			return 0, nil, err
-		}
-		if q.autoTimestamp {
-			mq.seedTimestampFieldZeroValue(data, q.updateTimeField)
-		}
-		var result UpdateResult
-		result, err = q.UpdateResult(data)
-		if err == nil {
-			affected = result.Count()
-			afterData, err = updateEventResultData(result)
-			persistedData = result.Data
-			if err != nil {
-				return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-			}
-		}
-	} else {
-		var result DeleteResult
-		result, err = q.DeleteResult()
-		if err == nil {
-			affected = result.Deleted
-			afterData, err = deleteEventResultData(beforeData, result)
-			if err != nil {
-				return affected, nil, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-			}
-		}
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	if err := mq.model.dispatchAfterEvent(ModelAfterDelete, afterData); err != nil {
-		return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-	}
-	return affected, persistedData, nil
-}
-
 // ForceDelete 强制物理删除记录，忽略软删除配置，但触发删除事件。
 func (mq *ModelQuery) ForceDelete() (int64, error) {
 	if err := mq.validationError(); err != nil {
 		return 0, err
 	}
-	if len(mq.query.where) == 0 {
+	if mq.query.clauseCount() == 0 {
 		return 0, ErrUnsafeFullTableMutation
 	}
 	beforeData, allowed, err := mq.model.dispatchBeforeEvent(ModelBeforeDelete, map[string]interface{}{})
@@ -432,7 +371,7 @@ func (mq *ModelQuery) ForceDelete() (int64, error) {
 		return 0, fmt.Errorf("before_delete 事件回调阻止了物理删除操作")
 	}
 	q := mq.query.clone()
-	if len(q.where) == 0 {
+	if q.clauseCount() == 0 {
 		return 0, ErrUnsafeFullTableMutation
 	}
 	result, err := q.DeleteResult()
@@ -467,7 +406,7 @@ func (mq *ModelQuery) restoreResult() (UpdateResult, error) {
 		return UpdateResult{}, fmt.Errorf("%w: Restore 仅适用于软删除模型", ErrInvalidModel)
 	}
 	// 恢复条件必须由业务方明确限定，自动追加的“已删除”条件不能放开全表恢复。
-	if len(mq.query.where) == 0 {
+	if mq.query.clauseCount() == 0 {
 		return UpdateResult{}, ErrUnsafeFullTableMutation
 	}
 	q := mq.query.clone()

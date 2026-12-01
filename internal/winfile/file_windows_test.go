@@ -7,10 +7,39 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestNativePathPreservesWindowsNamespaces(t *testing.T) {
+	segment := strings.Repeat("a", 90)
+	relative := filepath.Join(segment, segment, segment, "data")
+	absolute, err := filepath.Abs(relative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unc := `\\server\share\` + relative
+	extended := `\\?\` + absolute
+	if strings.HasPrefix(absolute, `\\`) {
+		extended = `\\?\UNC\` + absolute[2:]
+	}
+	shortUnicode := `C:\` + strings.Repeat("界", 100)
+	for _, pair := range [][2]string{
+		{"", ""}, {"short", "short"}, {`C:\short`, `C:\short`},
+		{relative, extended}, {absolute, extended},
+		{unc, `\\?\UNC\` + strings.TrimPrefix(unc, `\\`)},
+		{extended, extended}, {`\\.\` + relative, `\\.\` + relative},
+		{`\??\` + relative, `\??\` + relative}, {shortUnicode, shortUnicode},
+	} {
+		input, want := pair[0], pair[1]
+		got, err := nativePath(input)
+		if err != nil || got != want {
+			t.Errorf("系统路径不符: input=%q got=%q want=%q err=%v", input, got, want, err)
+		}
+	}
+}
 
 // TestReplaceWhileReaderRetainsOldFile 验证读者保留旧文件句柄时路径仍可原子指向新内容。
 func TestReplaceWhileReaderRetainsOldFile(t *testing.T) {

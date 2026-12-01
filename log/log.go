@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/log/internal/formatonly"
 )
 
 var (
@@ -104,11 +105,11 @@ type Log struct {
 	flushInterval    time.Duration
 	fallbackWriter   io.Writer
 	fallbackMu       sync.Mutex
-	driverErrorCount int64
+	driverErrorCount atomic.Int64
 	errorMu          sync.Mutex
 	pendingErrors    []error
 	droppedErrors    uint64
-	droppedEntries   uint64
+	droppedEntries   atomic.Uint64
 	overflowPolicy   OverflowPolicy
 	closeErr         error
 	closed           bool
@@ -149,12 +150,7 @@ func (l *Log) SetLocation(location *time.Location) {
 	l.stateMu.Lock()
 	l.location = location
 	drivers := append([]Driver(nil), l.drivers...)
-	channels := make([]*Log, 0, len(l.channels))
-	for _, channel := range l.channels {
-		if channel != nil && channel != l {
-			channels = append(channels, channel)
-		}
-	}
+	channels := l.childChannelsLocked()
 	l.stateMu.Unlock()
 
 	for _, driver := range drivers {
@@ -242,7 +238,7 @@ func (l *Log) DroppedEntryCount() uint64 {
 	if l == nil {
 		return 0
 	}
-	return atomic.LoadUint64(&l.droppedEntries)
+	return l.droppedEntries.Load()
 }
 
 // newLevelSnapshot 创建不会再被修改的级别快照，避免请求热路径重复规范化字符串。
@@ -392,6 +388,7 @@ func logChannelReaches(start *Log, target *Log) bool {
 
 // Channel 返回指定命名通道，未找到时回退到当前日志器，保证调用方无需额外判空。
 func (l *Log) Channel(name string) *Log {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return l
 	}
@@ -404,9 +401,22 @@ func (l *Log) Channel(name string) *Log {
 	return channel
 }
 
+// 调用方持有状态锁；按实例采集快照，让别名共享通知和关停错误。
+func (l *Log) childChannelsLocked() []*Log {
+	channels := make([]*Log, 0, len(l.channels))
+	seen := make(map[*Log]bool, len(l.channels))
+	for _, channel := range l.channels {
+		if channel != nil && channel != l && !seen[channel] {
+			seen[channel] = true
+			channels = append(channels, channel)
+		}
+	}
+	return channels
+}
+
 // DriverErrorCount 返回驱动失败累计次数。
 func (l *Log) DriverErrorCount() int64 {
-	return atomic.LoadInt64(&l.driverErrorCount)
+	return l.driverErrorCount.Load()
 }
 
 // recordEntry 创建并记录一条日志条目。
@@ -444,7 +454,7 @@ func (l *Log) recordEntry(msg string, level string, ctx map[string]interface{}, 
 		l.stateMu.RUnlock()
 	default:
 		if l.overflowPolicy == OverflowDrop {
-			atomic.AddUint64(&l.droppedEntries, 1)
+			l.droppedEntries.Add(1)
 			l.stateMu.RUnlock()
 			return
 		}
@@ -503,6 +513,7 @@ func (l *Log) writeEntryToDrivers(drivers []Driver, fallbackWriter io.Writer, en
 
 // asyncFlushLoop 在后台批量刷盘日志。
 func (l *Log) asyncFlushLoop() {
+	defer close(l.asyncDone)
 	bufferSize := l.getBufferSize()
 	buffer := make([]*LogEntry, 0, bufferSize)
 	ticker := time.NewTicker(l.getFlushInterval())
@@ -515,7 +526,6 @@ func (l *Log) asyncFlushLoop() {
 			buffer = make([]*LogEntry, 0, bufferSize)
 			flushed <- struct{}{}
 			if channelClosed {
-				close(l.asyncDone)
 				return
 			}
 
@@ -524,7 +534,6 @@ func (l *Log) asyncFlushLoop() {
 				if len(buffer) > 0 {
 					l.flushToDrivers(buffer)
 				}
-				close(l.asyncDone)
 				return
 			}
 
@@ -589,11 +598,34 @@ func (l *Log) flushToDrivers(entries []*LogEntry) {
 	fallbackWriter := l.fallbackWriter
 	l.stateMu.RUnlock()
 
-	for _, driver := range drivers {
-		if err := safeDriverSave(driver, entries); err != nil {
-			l.reportDriverError(driver, "save", err, fallbackWriter, len(entries))
-		}
+	l.runBackgroundDrivers(drivers, fallbackWriter, "save", len(entries), func(driver Driver) error {
+		return safeDriverSave(driver, entries)
+	})
+}
+
+// 每批只启动一个受监督的协程，逆序登记以保持驱动的调用顺序。
+// 驱动或其兜底报告退出时，剩余驱动仍会执行，刷盘协程在全部结算后接收通知。
+func (l *Log) runBackgroundDrivers(drivers []Driver, fallback io.Writer, action string, batchSize int, call func(Driver) error) {
+	if len(drivers) == 0 {
+		return
 	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for index := len(drivers) - 1; index >= 0; index-- {
+			driver := drivers[index]
+			defer func() {
+				err := cleanup.ErrAborted
+				defer func() {
+					if err != nil {
+						l.reportDriverError(driver, action, err, fallback, batchSize)
+					}
+				}()
+				err = call(driver)
+			}()
+		}
+	}()
+	<-done
 }
 
 // Write 立即同步写入一条日志。
@@ -723,15 +755,50 @@ func (l *Log) reportDriverError(driver Driver, action string, err error, fallbac
 		return
 	}
 
-	atomic.AddInt64(&l.driverErrorCount, 1)
-	wrapped := fmt.Errorf("日志驱动 %T 执行 %s 失败: %w", driver, action, err)
-	l.storePendingError(wrapped)
+	l.driverErrorCount.Add(1)
+	fallbackErr := cleanup.ErrAborted
+	defer func() {
+		if fallbackErr != nil {
+			l.publishStageError("日志兜底输出失败", fallbackErr)
+		}
+	}()
+	text := l.publishStageError(fmt.Sprintf("日志驱动 %T 执行 %s 失败", driver, action), err)
+	fallbackErr = catchLogPanic("日志兜底输出", func() error {
+		return l.writeFallback(driver, action, text, fallbackWriter, batchSize)
+	})
+}
 
+type logStageError struct {
+	text  string
+	cause error
+}
+
+func (err *logStageError) Error() string { return err.text }
+func (err *logStageError) Unwrap() error { return err.cause }
+
+// 扩展释放资源前只读取一次错误描述；格式化自身退出时也发布可安全读取的阶段与错误身份。
+func (l *Log) publishStageError(stage string, cause error) (text string) {
+	text = cleanup.ErrAborted.Error()
+	completed := false
+	defer func() {
+		if !completed {
+			cause = errors.Join(cause, cleanup.ErrAborted)
+		}
+		l.storePendingError(&logStageError{text: stage + ": " + text, cause: cause})
+	}()
+	text = cleanup.Catch(cause.Error, func(value any) string {
+		return fmt.Sprintf("错误描述发生 panic (%T)", value)
+	})
+	completed = true
+	return text
+}
+
+func (l *Log) writeFallback(driver Driver, action, text string, fallbackWriter io.Writer, batchSize int) error {
 	var builder strings.Builder
 	builder.WriteString("[log-driver-error]")
 	builder.WriteString(" action=" + action)
 	builder.WriteString(fmt.Sprintf(" driver=%T", driver))
-	builder.WriteString(" error=" + sanitizeDriverErrorText(err.Error()))
+	builder.WriteString(" error=" + sanitizeDriverErrorText(text))
 	if batchSize > 0 {
 		builder.WriteString(fmt.Sprintf(" batch=%d", batchSize))
 	}
@@ -741,11 +808,8 @@ func (l *Log) reportDriverError(driver Driver, action string, err error, fallbac
 		fallbackWriter = os.Stderr
 	}
 	l.fallbackMu.Lock()
-	fallbackErr := safeFallbackWrite(fallbackWriter, builder.String())
-	l.fallbackMu.Unlock()
-	if fallbackErr != nil {
-		l.storePendingError(fmt.Errorf("日志兜底输出失败: %w", fallbackErr))
-	}
+	defer l.fallbackMu.Unlock()
+	return safeFallbackWrite(fallbackWriter, builder.String())
 }
 
 func (l *Log) storePendingError(err error) {
@@ -778,7 +842,12 @@ func safeDriverWrite(driver Driver, entry *LogEntry) error {
 	if isNilDriver(driver) {
 		return ErrNilLogDriver
 	}
-	return catchLogPanic("日志驱动 WriteEntry", func() error { return driver.WriteEntry(entry.forDriver()) })
+	return catchLogPanic("日志驱动 WriteEntry", func() error {
+		if !formatonly.Match(driver) {
+			entry = entry.forDriver()
+		}
+		return driver.WriteEntry(entry)
+	})
 }
 
 func safeDriverSave(driver Driver, entries []*LogEntry) error {
@@ -786,6 +855,9 @@ func safeDriverSave(driver Driver, entries []*LogEntry) error {
 		return ErrNilLogDriver
 	}
 	return catchLogPanic("日志驱动 SaveEntries", func() error {
+		if formatonly.Match(driver) {
+			return driver.SaveEntries(entries)
+		}
 		isolation := make([]*LogEntry, len(entries))
 		for index, entry := range entries {
 			isolation[index] = entry.forDriver()

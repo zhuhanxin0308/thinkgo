@@ -12,7 +12,7 @@ import (
 )
 
 func openGuard(path string) (*os.File, error) {
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := nativePathPointer(path)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}

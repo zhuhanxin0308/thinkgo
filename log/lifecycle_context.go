@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
-	"sync/atomic"
 )
 
 // RecordContext 在调用方上下文边界内把日志加入现有批量队列。
@@ -28,7 +27,7 @@ func (l *Log) RecordContext(
 		return nil
 	}
 	if contextErr := ctx.Err(); contextErr != nil {
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return errors.Join(ErrLogEntryDropped, contextErr)
 	}
 
@@ -51,17 +50,17 @@ func (l *Log) RecordContext(
 	default:
 	}
 	if overflowPolicy == OverflowDrop {
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return ErrLogEntryDropped
 	}
 	select {
 	case asyncCh <- entry:
 		return nil
 	case <-ctx.Done():
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return errors.Join(ErrLogEntryDropped, ctx.Err())
 	case <-closing:
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return errors.Join(ErrLogEntryDropped, ErrLogClosed)
 	}
 }
@@ -83,7 +82,7 @@ func (l *Log) RecordContextNonBlocking(
 		return nil
 	}
 	if contextErr := ctx.Err(); contextErr != nil {
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return errors.Join(ErrLogEntryDropped, contextErr)
 	}
 
@@ -104,7 +103,7 @@ func (l *Log) RecordContextNonBlocking(
 	case asyncCh <- entry:
 		return nil
 	default:
-		atomic.AddUint64(&l.droppedEntries, 1)
+		l.droppedEntries.Add(1)
 		return ErrLogEntryDropped
 	}
 }
@@ -210,12 +209,7 @@ func (l *Log) CloseContext(ctx context.Context) error {
 		close(l.closing)
 		asyncCh := l.asyncCh
 		asyncDone := l.asyncDone
-		channels := make([]*Log, 0, len(l.channels))
-		for _, channel := range l.channels {
-			if channel != nil && channel != l {
-				channels = append(channels, channel)
-			}
-		}
+		channels := l.childChannelsLocked()
 		done := l.closeDone
 		l.stateMu.Unlock()
 		channelRegistryMu.Unlock()
@@ -273,11 +267,7 @@ func (l *Log) closeResources(
 	drivers := append([]Driver(nil), l.drivers...)
 	fallbackWriter := l.fallbackWriter
 	l.stateMu.RUnlock()
-	for _, driver := range drivers {
-		if err := safeDriverClose(driver); err != nil {
-			l.reportDriverError(driver, "close", err, fallbackWriter, 0)
-		}
-	}
+	l.runBackgroundDrivers(drivers, fallbackWriter, "close", 0, safeDriverClose)
 
 	for _, channel := range channels {
 		closeErr = errors.Join(closeErr, channel.Close())

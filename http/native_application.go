@@ -37,7 +37,7 @@ type applicationResolution struct {
 }
 
 func (resolution applicationResolution) requestContext(host string) fwcontext.ApplicationContext {
-	return fwcontext.NewApplicationContextWithURLPrefix(
+	return fwcontext.NewApplicationContextFromURLPath(
 		resolution.name,
 		resolution.originalPath,
 		resolution.rewrittenPath,
@@ -741,17 +741,6 @@ func (host *nativeApplicationHost) run(request *fwcontext.Request) (*fwcontext.R
 		host.endMu.Unlock()
 	}
 	return response, true
-}
-
-func (host *nativeApplicationHost) endWithContext(
-	ctx stdcontext.Context,
-	response *fwcontext.Response,
-) (bool, error) {
-	handler := host.takeEndHandler(response)
-	if handler == nil {
-		return false, nil
-	}
-	return true, handler.endWithContext(ctx, response)
 }
 
 func (host *nativeApplicationHost) endAndReport(response *fwcontext.Response) bool {

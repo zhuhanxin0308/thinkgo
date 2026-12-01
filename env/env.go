@@ -108,8 +108,9 @@ func (e *Env) ReplaceWithSnapshot(snapshot *Env) {
 	}
 	frozen := snapshot.Snapshot()
 	e.mu.Lock()
-	e.data = cloneEnvironmentValues(frozen.data)
-	e.processSnapshot = cloneEnvironmentValues(frozen.processSnapshot)
+	// Snapshot 已为本次调用生成独立的两层映射，锁内只发布所有权。
+	e.data = frozen.data
+	e.processSnapshot = frozen.processSnapshot
 	e.mu.Unlock()
 }
 

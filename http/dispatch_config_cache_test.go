@@ -59,12 +59,13 @@ func TestDispatchPlanConcurrentActionChanges(t *testing.T) {
 				action = "IndexAction"
 			}
 			for range iterations {
-				plan, err := handler.resolveDispatchPlan("Changing/Index", action, controllerType, true)
-				if err != nil || plan.actionMethod.Name != action {
+				target, cached := handler.controllerTarget("Changing/Index")
+				plan, err := handler.resolveDispatchPlan(target, action, controllerType, cached)
+				if err != nil || plan.actionName != action {
 					t.Errorf("并发解析动作 %q 返回错误计划: %v", action, err)
 					return
 				}
-				value := plan.actionMethod.Func.Call(func() []reflect.Value {
+				value := plan.actionFunc.Call(func() []reflect.Value {
 					arguments := []reflect.Value{reflect.ValueOf(&changingActionController{})}
 					if action == "IndexAction" {
 						request := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil))

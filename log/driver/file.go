@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,8 +14,12 @@ import (
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/logcoord"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
+	"github.com/zhuhanxin0308/thinkgo/v3/log/internal/formatonly"
 )
+
+func init() { formatonly.Register[*File]() }
 
 const (
 	DefaultMaxFileSize   int64 = 10 * 1024 * 1024
@@ -154,7 +159,7 @@ func (d *File) WriteEntry(entry *log.LogEntry) error {
 	if entry == nil {
 		return errors.New("日志条目不能为空")
 	}
-	return d.withDirectoryWrite(func() error { return d.appendEntryLocked(entry) })
+	return d.withDirectoryWrite(func() error { return d.appendEntryLocked(entry, nil) })
 }
 
 // SaveEntries 按日期顺序批量写入，每个目标文件仅同步一次。
@@ -181,8 +186,12 @@ func (d *File) SaveEntries(entries []*log.LogEntry) error {
 
 	return d.withDirectoryWrite(func() error {
 		for _, date := range dates {
+			var index *segmentCapacityIndex
+			if len(groups[date]) > 1 {
+				index = &segmentCapacityIndex{}
+			}
 			for _, entry := range groups[date] {
-				if err := d.appendEntryLocked(entry); err != nil {
+				if err := d.appendEntryLocked(entry, index); err != nil {
 					return err
 				}
 			}
@@ -212,9 +221,9 @@ func (d *File) withDirectoryWrite(write func() error) error {
 	})
 }
 
-func (d *File) appendEntryLocked(entry *log.LogEntry) error {
+func (d *File) appendEntryLocked(entry *log.LogEntry, index *segmentCapacityIndex) error {
 	line := entry.FormatEntry() + "\n"
-	filename, err := d.getLogFileForSize(entry.Time, int64(len(line)))
+	filename, err := d.getLogFileForSize(entry.Time, int64(len(line)), index)
 	if err != nil {
 		return err
 	}
@@ -224,6 +233,9 @@ func (d *File) appendEntryLocked(entry *log.LogEntry) error {
 	}
 	written, err := file.WriteString(line)
 	d.currentSize += int64(written)
+	if index != nil && index.count != 0 {
+		index.set(index.current, d.remainingSegmentCapacity(d.currentSize))
+	}
 	if err == nil && written != len(line) {
 		err = io.ErrShortWrite
 	}
@@ -316,7 +328,7 @@ func inspectLogHandle(filename string, file *os.File) (os.FileInfo, bool, error)
 	if err != nil {
 		return nil, false, fmt.Errorf("获取已打开日志文件信息失败: %w", err)
 	}
-	pathInfo, err := os.Lstat(filename)
+	pathInfo, err := winfile.LstatIdentity(filename)
 	if errors.Is(err, os.ErrNotExist) {
 		return openedInfo, false, nil
 	}
@@ -403,39 +415,19 @@ func (d *File) ensureDir() (result error) {
 
 // getLogFile 返回可继续追加的日期或轮转日志文件，并传播非“不存在”类文件系统错误。
 func (d *File) getLogFile(current time.Time) (string, error) {
-	return d.getLogFileForSize(current, 0)
+	return d.getLogFileForSize(current, 0, nil)
 }
 
-func (d *File) getLogFileForSize(current time.Time, incomingSize int64) (string, error) {
+func (d *File) getLogFileForSize(current time.Time, incomingSize int64, index *segmentCapacityIndex) (string, error) {
 	date := current.Format("2006-01-02")
-	base := filepath.Join(d.path, date+".log")
 	if d.currentFile != nil && isLogFileForDate(d.currentName, date) && hasLogFileCapacity(d.currentSize, incomingSize, d.maxFileSize) {
 		return d.currentName, nil
 	}
-	info, err := os.Stat(base)
-	if os.IsNotExist(err) {
-		return base, nil
+	path, segment, err := d.selectFileSegment(date, incomingSize, index, os.Stat)
+	if index != nil && err == nil {
+		index.current = segment
 	}
-	if err != nil {
-		return "", err
-	}
-	if hasLogFileCapacity(info.Size(), incomingSize, d.maxFileSize) {
-		return base, nil
-	}
-
-	for index := 1; ; index++ {
-		rotated := filepath.Join(d.path, fmt.Sprintf("%s_%d.log", date, index))
-		rotatedInfo, statErr := os.Stat(rotated)
-		if os.IsNotExist(statErr) {
-			return rotated, nil
-		}
-		if statErr != nil {
-			return "", statErr
-		}
-		if hasLogFileCapacity(rotatedInfo.Size(), incomingSize, d.maxFileSize) {
-			return rotated, nil
-		}
-	}
+	return path, err
 }
 
 func hasLogFileCapacity(currentSize int64, incomingSize int64, maxFileSize int64) bool {
@@ -473,49 +465,72 @@ func (d *File) cleanupLocked(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	currentDate := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	cutoff := currentDate.AddDate(0, 0, -d.retentionDays)
-	for index := 0; index < len(files); {
-		file := files[index]
-		if file.date.Before(cutoff) && !d.isCurrentFile(file.path) {
-			removed, err := removeIdleLogFile(file)
-			if err != nil {
-				return fmt.Errorf("删除过期日志 %s 失败: %w", file.name, err)
-			}
-			if removed {
-				files = append(files[:index], files[index+1:]...)
-				continue
-			}
-			// 其他进程仍持有候选文件，下次写入重试，无需等满一小时。
-			d.lastCleanupTime = time.Time{}
-		}
-		index++
-	}
+	return d.enforceRetention(files, now, removeIdleLogFile)
+}
 
-	for len(files) > d.maxFiles {
-		var removed bool
-		files, removed, err = d.removeOldestLocked(files)
+// 文件已按日期和修改时间从旧到新排列，容量和数量只在成功删除后结算。
+func (d *File) enforceRetention(files []managedLogFile, now time.Time, remove func(managedLogFile) (bool, error)) error {
+	count, today := len(files), calendarDay(now)
+	var total, delta big.Int
+	for _, file := range files {
+		total.Add(&total, delta.SetInt64(file.info.Size()))
+	}
+	limit := big.NewInt(d.maxTotalSize)
+	overLimit := func() bool { return count > d.maxFiles || total.Cmp(limit) > 0 }
+	discard := func(file managedLogFile) (bool, error) {
+		removed, err := remove(file)
+		if err != nil {
+			return false, fmt.Errorf("删除日志 %s 失败: %w", file.name, err)
+		}
+		if removed {
+			count--
+			total.Sub(&total, delta.SetInt64(file.info.Size()))
+		}
+		return removed, nil
+	}
+	var busy []managedLogFile
+	for _, file := range files {
+		expired := today-calendarDay(file.date) > int64(d.retentionDays)
+		if !expired && !overLimit() {
+			break
+		}
+		if d.isCurrentFile(file.path) {
+			continue
+		}
+		removed, err := discard(file)
 		if err != nil {
 			return err
 		}
 		if !removed {
-			return fmt.Errorf("当前日志文件数量 %d 超过限制 %d 且无可清理文件", len(files), d.maxFiles)
+			busy = append(busy, file)
+			if expired {
+				d.lastCleanupTime = time.Time{}
+			}
 		}
 	}
-
-	totalSize := managedFilesSize(files)
-	for totalSize > d.maxTotalSize {
-		var removed bool
-		files, removed, err = d.removeOldestLocked(files)
-		if err != nil {
+	// 只在仍超限时复核忙候选，每个候选最多两次，兼容治理中途释放的其他进程。
+	for _, file := range busy {
+		if !overLimit() {
+			break
+		}
+		if _, err := discard(file); err != nil {
 			return err
 		}
-		if !removed {
-			return fmt.Errorf("当前日志总容量 %d 超过限制 %d 且无可清理文件", totalSize, d.maxTotalSize)
-		}
-		totalSize = managedFilesSize(files)
+	}
+	if count > d.maxFiles {
+		return fmt.Errorf("当前日志文件数量 %d 超过限制 %d 且无可清理文件", count, d.maxFiles)
+	}
+	if total.Cmp(limit) > 0 {
+		return fmt.Errorf("当前日志总容量 %s 超过限制 %d 且无可清理文件", &total, d.maxTotalSize)
 	}
 	return nil
+}
+
+// 将应用时区的公历年月日映射到 UTC 的整日序号，避开夏令时及极大保留期的日期运算溢出。
+func calendarDay(date time.Time) int64 {
+	year, month, day := date.Date()
+	const secondsPerDay = int64(24 * time.Hour / time.Second)
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Unix() / secondsPerDay
 }
 
 func (d *File) managedLogFilesLocked(location *time.Location) ([]managedLogFile, error) {
@@ -578,30 +593,6 @@ func parseManagedLogName(name string, location *time.Location) (time.Time, bool)
 	return logcoord.ManagedDate(name, location)
 }
 
-func (d *File) removeOldestLocked(files []managedLogFile) ([]managedLogFile, bool, error) {
-	for index, file := range files {
-		if d.isCurrentFile(file.path) {
-			continue
-		}
-		removed, err := removeIdleLogFile(file)
-		if err != nil {
-			return files, false, fmt.Errorf("删除日志 %s 失败: %w", file.name, err)
-		}
-		if removed {
-			return append(files[:index], files[index+1:]...), true, nil
-		}
-	}
-	return files, false, nil
-}
-
 func (d *File) isCurrentFile(path string) bool {
 	return d.currentName != "" && filepath.Clean(path) == filepath.Clean(d.currentName)
-}
-
-func managedFilesSize(files []managedLogFile) int64 {
-	var size int64
-	for _, file := range files {
-		size += file.info.Size()
-	}
-	return size
 }

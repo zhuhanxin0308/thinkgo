@@ -78,6 +78,24 @@ func databaseScalarKind(kind reflect.Kind) bool {
 	}
 }
 
+func databaseTimeType(typ reflect.Type) bool {
+	return typ.Kind() == reflect.Struct && typ.ConvertibleTo(reflect.TypeFor[time.Time]())
+}
+
+func databaseByteSequence(typ reflect.Type) bool {
+	return (typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array) && typ.Elem().Kind() == reflect.Uint8
+}
+
+// 单节点仅说明遍历成本，字节切片在参数进入或离开查询时仍须复制。
+func databaseSingleNodeValue(value any) bool {
+	switch value.(type) {
+	case nil, []byte, time.Time:
+		return true
+	}
+	typ := reflect.TypeOf(value)
+	return databaseScalarKind(typ.Kind()) || databaseTimeType(typ) || databaseByteSequence(typ)
+}
+
 func (state *databaseValueSnapshot) copy(value reflect.Value, depth int) (copied reflect.Value, copyErr error) {
 	if depth >= maxDatabaseValueDepth || state.remaining <= 0 {
 		return reflect.Value{}, fmt.Errorf("%w: 参数快照超过深度或节点预算", ErrInvalidQuery)
@@ -90,7 +108,7 @@ func (state *databaseValueSnapshot) copy(value reflect.Value, depth int) (copied
 		return value, nil
 	}
 	// 原生时间别名沿用 time.Time 的不可变值语义；保留具体类型与日历/时区组成。
-	if value.Kind() == reflect.Struct && value.Type().ConvertibleTo(reflect.TypeFor[time.Time]()) {
+	if databaseTimeType(value.Type()) {
 		return value, nil
 	}
 	if native, handled := snapshotNativeDatabaseValue(value); handled {
@@ -170,7 +188,7 @@ func (state *databaseValueSnapshot) copy(value reflect.Value, depth int) (copied
 		return result, nil
 	case reflect.Slice, reflect.Array:
 		// 字节数据本身没有引用边，直接复制，避免按字节消耗图遍历预算。
-		binary := value.Type().Elem().Kind() == reflect.Uint8
+		binary := databaseByteSequence(value.Type())
 		if !binary && value.Len() > state.remaining {
 			return reflect.Value{}, fmt.Errorf("%w: 序列超过参数节点预算", ErrInvalidQuery)
 		}
@@ -227,7 +245,7 @@ func (state *databaseValueSnapshot) immutable(value reflect.Value, depth int) bo
 		return false
 	}
 	state.remaining--
-	if value.Kind() == reflect.Struct && value.Type().ConvertibleTo(reflect.TypeFor[time.Time]()) {
+	if databaseTimeType(value.Type()) {
 		return true
 	}
 	switch value.Kind() {
@@ -242,7 +260,7 @@ func (state *databaseValueSnapshot) immutable(value reflect.Value, depth int) bo
 			}
 		}
 	case reflect.Array:
-		if value.Type().Elem().Kind() == reflect.Uint8 {
+		if databaseByteSequence(value.Type()) {
 			return true
 		}
 		for index := 0; index < value.Len(); index++ {
@@ -269,7 +287,7 @@ func (state *databaseValueSnapshot) resolveOpaqueValuer(elem reflect.Value, dept
 		}
 		structVal = structVal.Elem()
 	}
-	if structVal.Kind() != reflect.Struct || structVal.Type() == reflect.TypeFor[time.Time]() || structVal.Type().ConvertibleTo(reflect.TypeFor[time.Time]()) {
+	if structVal.Kind() != reflect.Struct || databaseTimeType(structVal.Type()) {
 		return reflect.Value{}, false, nil
 	}
 	if _, handled := snapshotNativeDatabaseValue(elem); handled {

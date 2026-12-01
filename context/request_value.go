@@ -269,10 +269,14 @@ func stringifyRequestValue(value interface{}) (string, bool) {
 }
 
 func normalizeStringSliceValue(values []string) interface{} {
-	if len(values) == 1 {
+	switch len(values) {
+	case 0:
+		return []string(nil)
+	case 1:
 		return values[0]
+	default:
+		return values
 	}
-	return append([]string(nil), values...)
 }
 
 func deepCloneRequestValue(value interface{}) interface{} {

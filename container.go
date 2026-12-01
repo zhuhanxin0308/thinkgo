@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,15 +78,16 @@ type containerState struct {
 	nodeSequence uint64
 }
 
-// resolution 保存当前依赖解析链；作用域副本只共享不可变切片，已完成构建帧通过原子标记退役。
+// resolution 保存当前依赖解析链；作用域副本共享不可变祖先，已完成构建帧通过原子标记退役。
 type resolution struct {
-	stack           []resolutionFrame
+	stack           *resolutionFrame
 	context         context.Context
 	contextDone     *atomic.Bool
 	singletonOrigin bool
 }
 
 type resolutionFrame struct {
+	parent    *resolutionFrame
 	name      string
 	node      string
 	lifecycle LifecycleType
@@ -541,8 +543,7 @@ func (r *resolution) enclosingDone() *atomic.Bool {
 	if r == nil {
 		return nil
 	}
-	for index := len(r.stack) - 1; index >= 0; index-- {
-		frame := r.stack[index]
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.done != nil && !frame.done.Load() {
 			return frame.done
 		}
@@ -551,7 +552,7 @@ func (r *resolution) enclosingDone() *atomic.Bool {
 }
 
 func (r *resolution) contains(abstract string) bool {
-	for _, current := range r.stack {
+	for current := r.stack; current != nil; current = current.parent {
 		if current.isActive() && current.name == abstract {
 			return true
 		}
@@ -571,47 +572,66 @@ func (r *resolution) pushWithDone(abstract string, node string, lifecycle Lifecy
 	}
 	singletonOrigin := r.singletonOrigin || lifecycle == Singleton
 
-	activeCount := 0
-	for _, frame := range r.stack {
-		if frame.isActive() {
-			activeCount++
-		}
-	}
-	if activeCount == 0 {
-		// 首层解析状态与唯一栈帧共用一次分配；发布后仍保持不可变，嵌套解析继续复制栈。
-		next := &struct {
-			resolution
-			frame [1]resolutionFrame
-		}{}
-		next.frame[0] = resolutionFrame{name: abstract, node: node, lifecycle: lifecycle, done: done}
-		next.resolution = resolution{
-			stack:           next.frame[:],
-			context:         ctx,
-			contextDone:     ctxDone,
-			singletonOrigin: singletonOrigin,
-		}
-		return &next.resolution
-	}
-	stack := make([]resolutionFrame, 0, activeCount+1)
-	for _, frame := range r.stack {
-		if frame.isActive() {
-			stack = append(stack, frame)
-		}
-	}
-	stack = append(stack, resolutionFrame{name: abstract, node: node, lifecycle: lifecycle, done: done})
-	return &resolution{
-		stack:           stack,
+	// 解析状态和本层帧共用一次分配，只读祖先链共享，不再逐层复制整个依赖栈。
+	next := &struct {
+		resolution
+		frame resolutionFrame
+	}{}
+	next.frame = resolutionFrame{parent: r.activeStack(), name: abstract, node: node, lifecycle: lifecycle, done: done}
+	next.resolution = resolution{
+		stack:           &next.frame,
 		context:         ctx,
 		contextDone:     ctxDone,
 		singletonOrigin: singletonOrigin,
 	}
+	return &next.resolution
+}
+
+// activeStack 复制当前帧后共享只读祖先链，避免子解析持有父解析对象及其上下文。
+// 仅在出现退役祖先时压缩整条链，防止异步嵌套解析长期保留已完成的历史帧。
+// 帧的原子标记只会从活跃变为完成，第二遍收集可安全少于先前计数。
+func (r *resolution) activeStack() *resolutionFrame {
+	activeCount, retired := 0, false
+	for frame := r.stack; frame != nil; frame = frame.parent {
+		if frame.isActive() {
+			activeCount++
+		} else {
+			retired = true
+		}
+	}
+	if !retired {
+		if r.stack == nil {
+			return nil
+		}
+		head := *r.stack
+		return &head
+	}
+	if activeCount == 0 {
+		return nil
+	}
+	frames := make([]resolutionFrame, 0, activeCount)
+	for frame := r.stack; frame != nil; frame = frame.parent {
+		if frame.isActive() {
+			frames = append(frames, *frame)
+		}
+	}
+	if len(frames) == 0 {
+		return nil
+	}
+	for index := range frames {
+		frames[index].parent = nil
+		if index+1 < len(frames) {
+			frames[index].parent = &frames[index+1]
+		}
+	}
+	return &frames[0]
 }
 
 func (r *resolution) containsLifecycle(lifecycle LifecycleType) bool {
 	if lifecycle == Singleton && r.singletonOrigin {
 		return true
 	}
-	for _, frame := range r.stack {
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() && frame.lifecycle == lifecycle {
 			return true
 		}
@@ -620,32 +640,34 @@ func (r *resolution) containsLifecycle(lifecycle LifecycleType) bool {
 }
 
 func (r *resolution) circularError(abstract string) error {
-	chain := make([]string, 0, len(r.stack)+1)
-	for _, frame := range r.stack {
+	var chain []string
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() {
 			chain = append(chain, frame.name)
 		}
 	}
+	slices.Reverse(chain)
 	chain = append(chain, abstract)
 	return fmt.Errorf("circular singleton dependency detected: %s", strings.Join(chain, " -> "))
 }
 
 func (r *resolution) circularWaitError(fromNode string, toName string, scoped bool) error {
-	chain := make([]string, 0, len(r.stack)+1)
-	started := false
-	for _, frame := range r.stack {
+	var chain []string
+	found := false
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if !frame.isActive() {
 			continue
 		}
+		chain = append(chain, frame.name)
 		if frame.node == fromNode {
-			started = true
-		}
-		if started {
-			chain = append(chain, frame.name)
+			found = true
+			break
 		}
 	}
-	if len(chain) == 0 {
-		chain = append(chain, fromNode)
+	if !found {
+		chain = []string{fromNode}
+	} else {
+		slices.Reverse(chain)
 	}
 	chain = append(chain, toName)
 	kind := "singleton"
@@ -673,7 +695,7 @@ func (s *containerState) addWaitEdgesLocked(scope *resolution, toNode string, to
 	}
 	targets := make(map[string]struct{})
 	var sourceNodes []string
-	for _, frame := range scope.stack {
+	for frame := scope.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() && frame.lifecycle == Singleton && frame.node != "" {
 			if _, seen := targets[frame.node]; !seen {
 				targets[frame.node] = struct{}{}
@@ -684,6 +706,7 @@ func (s *containerState) addWaitEdgesLocked(scope *resolution, toNode string, to
 	if len(sourceNodes) == 0 {
 		return nil, nil
 	}
+	slices.Reverse(sourceNodes)
 	if hitNode, found := findReachableWaitTarget(s.waiting, toNode, targets, make(map[string]bool)); found {
 		return nil, scope.circularWaitError(hitNode, toName, false)
 	}

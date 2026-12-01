@@ -1,0 +1,90 @@
+package binding
+
+import (
+	"encoding"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+)
+
+func scalarJSONKind(kind reflect.Kind) bool {
+	return kind >= reflect.Bool && kind <= reflect.Float64 && kind != reflect.Uintptr || kind == reflect.String
+}
+
+func hasScalarTextEncoder(typ reflect.Type) bool {
+	return typ.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || hasTextAppender(typ)
+}
+
+// 值字段和数组元素继承父值的可寻址性。指针、切片、映射和 Optional 各自决定元素如何编码。
+// 仅为确实会因指针接收者而改变响应的类型区分计划，其他组件和递归引用可继续复用。
+func (compiler *nodeCompiler) addressChangesEncoding(typ reflect.Type) bool {
+	if sensitive, ok := compiler.sensitive[typ]; ok {
+		return sensitive
+	}
+	sensitive := false
+	switch {
+	case scalarJSONKind(typ.Kind()):
+		pointer := reflect.PointerTo(typ)
+		sensitive = !hasScalarTextEncoder(typ) && hasScalarTextEncoder(pointer) ||
+			!hasTextAppender(typ) && hasTextAppender(pointer) ||
+			!hasStreamJSONEncoder(typ) && hasStreamJSONEncoder(pointer)
+	case typ.Kind() == reflect.Array:
+		sensitive = compiler.addressChangesEncoding(typ.Elem())
+	case typ.Kind() == reflect.Struct && !reflect.PointerTo(typ).Implements(optionalInterface):
+		for field := range typ.Fields() {
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if field.IsExported() && name != "-" && compiler.addressChangesEncoding(field.Type) {
+				sensitive = true
+				break
+			}
+		}
+	}
+	compiler.sensitive[typ] = sensitive
+	return sensitive
+}
+
+func (plan *node) binarySchema() bool { return plan.binary && plan.elem == nil }
+
+// 默认值先用请求规则绑定一次。类型图完整后，将含有自定义标量的默认值按其响应位置编码，
+// 保留复合值内的字段及容器语义，避免为推导契约再次调用业务解码器。
+func (compiler *nodeCompiler) projectResponseDefaults() error {
+	for _, plan := range compiler.nodes {
+		for index := range plan.fields {
+			item := &plan.fields[index]
+			if item.defaultProbe == nil {
+				continue
+			}
+			value := *item.defaultProbe
+			item.defaultProbe = nil
+			if !hasResponseScalarCodec(item.node, make(map[*node]bool)) {
+				continue
+			}
+			if item.node.addressable {
+				value = value.Addr()
+			}
+			encoded, err := json.Marshal(value.Interface())
+			if err != nil {
+				return fmt.Errorf("%w: 字段 %s 默认值无法编码: %v", ErrDefinition, item.goName, err)
+			}
+			item.defaultValue = json.RawMessage(encoded)
+		}
+	}
+	return nil
+}
+
+func hasResponseScalarCodec(plan *node, seen map[*node]bool) bool {
+	if plan == nil || seen[plan] {
+		return false
+	}
+	seen[plan] = true
+	if scalarJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) || hasResponseScalarCodec(plan.elem, seen) {
+		return true
+	}
+	for _, item := range plan.fields {
+		if hasResponseScalarCodec(item.node, seen) {
+			return true
+		}
+	}
+	return false
+}

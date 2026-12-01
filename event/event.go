@@ -594,14 +594,11 @@ func (d *Dispatcher) prepareTerminalDispatch(
 	if ctx == nil {
 		return "", nil, ErrInvalidEventContext
 	}
-	if d == nil || isNilEventValue(currentEvent) {
+	if d == nil {
 		return "", nil, fmt.Errorf("%w: 事件不能为空", ErrInvalidEvent)
 	}
-	eventName, err := safeEventName(currentEvent)
+	eventName, err := terminalEventName(currentEvent)
 	if err != nil {
-		return "", nil, err
-	}
-	if err := validateEventName(eventName, false); err != nil {
 		return "", nil, err
 	}
 	return eventName, d.resolveListeners(eventName), nil
