@@ -279,8 +279,8 @@ func (store *DatabaseStore) recordSQLiteSavepointFailure(err error) {
 	if err == nil {
 		return
 	}
-	store.savepointMu.Lock()
-	defer store.savepointMu.Unlock()
+	store.sessionMu.Lock()
+	defer store.sessionMu.Unlock()
 	if store.savepointErr == nil {
 		store.savepointErr = err
 	} else {
@@ -289,8 +289,8 @@ func (store *DatabaseStore) recordSQLiteSavepointFailure(err error) {
 }
 
 func (store *DatabaseStore) sqliteSavepointFailure() error {
-	store.savepointMu.Lock()
-	defer store.savepointMu.Unlock()
+	store.sessionMu.Lock()
+	defer store.sessionMu.Unlock()
 	return store.savepointErr
 }
 

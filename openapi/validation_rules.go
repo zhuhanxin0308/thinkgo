@@ -134,19 +134,26 @@ func omitSchemaValidationRules(value any) {
 		return
 	}
 	delete(schema, "x-thinkgo-validation")
+	visitSchemaChildren(schema, omitSchemaValidationRules)
+}
+
+// 只访问标准关键字的子 Schema，属性名、示例与注解值始终保留各自的业务含义。
+func visitSchemaChildren(schema map[string]any, visit func(any)) {
 	// 字段名、组件名或示例中的同名键不是注解。仅对这些映射的值递归。
 	for _, key := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"} {
 		for _, child := range schemaObject(schema[key]) {
-			omitSchemaValidationRules(child)
+			visit(child)
 		}
 	}
 	for _, key := range []string{"items", "not", "if", "then", "else", "contains", "propertyNames", "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems", "contentSchema"} {
-		omitSchemaValidationRules(schema[key])
+		if child := schema[key]; child != nil {
+			visit(child)
+		}
 	}
 	for _, key := range []string{"allOf", "anyOf", "oneOf", "prefixItems", "items"} {
 		children, _ := schema[key].([]any)
 		for _, child := range children {
-			omitSchemaValidationRules(child)
+			visit(child)
 		}
 	}
 }

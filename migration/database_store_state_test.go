@@ -16,7 +16,7 @@ func TestDatabaseStoreReadOnlyStatePathsWithoutCGO(t *testing.T) {
 		dialect: "postgres",
 		queryResults: map[string][]map[string]interface{}{
 			"information_schema.tables": {{"present": int64(1)}},
-			"SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable: {{
+			"FROM " + migrationHistoryTable + " ORDER BY batch ASC": {{
 				"name": name, "checksum": firstChecksum, "batch": int64(2), "applied_at": "2026-08-15T00:00:00Z",
 			}},
 			"SELECT name, checksum, batch, operation, state, fencing_token, started_at, finished_at, failure_code FROM " + migrationJournalTable: {{
@@ -107,8 +107,8 @@ func TestDatabaseStoreRejectsCorruptReadOnlyRowsWithoutCGO(t *testing.T) {
 	session := &migrationJournalSessionProbe{
 		dialect: "postgres",
 		queryResults: map[string][]map[string]interface{}{
-			"information_schema.tables": {{"present": int64(1)}},
-			"SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable: {{"name": "bad", "checksum": firstChecksum, "batch": "not-an-int", "applied_at": "now"}},
+			"information_schema.tables":                             {{"present": int64(1)}},
+			"FROM " + migrationHistoryTable + " ORDER BY batch ASC": {{"name": "bad", "checksum": firstChecksum, "batch": "not-an-int", "applied_at": "now"}},
 		},
 	}
 	store := newLockedJournalStore("postgres", session)
