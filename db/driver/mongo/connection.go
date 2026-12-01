@@ -25,15 +25,22 @@ const (
 
 // MongoConnection 将统一查询接口映射为有界上下文的 MongoDB 操作。
 type MongoConnection struct {
-	Client           *mongo.Client
-	Database         string
-	OperationTimeout time.Duration
-	closeOnce        sync.Once
-	closeErr         error
-	locationMu       sync.RWMutex
-	location         *time.Location
-	identity         ConnectionID
-	identityOnce     sync.Once
+	Client            *mongo.Client
+	Database          string
+	OperationTimeout  time.Duration
+	defaultBSONClient *mongo.Client
+	closeOnce         sync.Once
+	closeErr          error
+	locationMu        sync.RWMutex
+	location          *time.Location
+	identity          ConnectionID
+	identityOnce      sync.Once
+}
+
+// NewConnectionWithDefaultBSON 包装使用驱动默认 BSON 注册表的客户端。
+// 默认解码器为每行分配独占的二进制缓冲区；自定义解码器应通过 MongoConnection 的 Client 字段注入。
+func NewConnectionWithDefaultBSON(client *mongo.Client, database string, timeout time.Duration) *MongoConnection {
+	return &MongoConnection{Client: client, Database: database, OperationTimeout: timeout, defaultBSONClient: client}
 }
 
 func (c *MongoConnection) ConnectionID() ConnectionID {
@@ -374,12 +381,19 @@ func (c *MongoConnection) iterateMongoCursor(parent context.Context, request Sel
 		resultErr = errors.Join(resultErr, closeMongoCursor(ctx, cursor))
 	}()
 
+	// 回调可以替换连接上的 Client，已有游标始终使用创建它时的解码器。
+	ownedDocument := c.defaultBSONClient != nil && c.defaultBSONClient == collection.Database().Client()
 	for cursor.Next(ctx) {
 		var document bson.M
 		if err := cursor.Decode(&document); err != nil {
 			return err
 		}
-		row := normalizeMongoDocumentInPlaceWithAliasInLocation(document, request.PrimaryKey(), request.ModelPrimaryKey(), c.Location())
+		var target bson.M
+		if ownedDocument {
+			target = document
+		}
+		normalizer := mongoResultNormalizer{location: c.Location(), ownedBinary: ownedDocument}
+		row := normalizer.document(document, target, request.PrimaryKey(), request.ModelPrimaryKey())
 		if mongoProjectionExcludesID(request.Fields()) {
 			delete(row, "_id")
 		}

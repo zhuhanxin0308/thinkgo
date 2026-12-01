@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -26,19 +27,17 @@ func (s *Sqlite) Connect(config db.Config) (db.Connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	dsn, err := buildSqliteDSN(validated)
+	dsn, path, err := buildSqliteDSN(validated)
 	if err != nil {
 		return nil, err
 	}
-	created, err := prepareSqliteFile(validated.Database)
+	created, err := prepareSqliteFile(path)
 	if err != nil {
 		return nil, err
 	}
 	connection, err := openSQLConnectionWithPool("sqlite3", dsn, &builder.Sqlite{}, settings)
-	if err != nil && created {
-		if removeErr := os.Remove(validated.Database); removeErr != nil && !os.IsNotExist(removeErr) {
-			return nil, fmt.Errorf("%w；清理新建 SQLite 文件失败: %v", err, removeErr)
-		}
+	if err != nil && created != nil {
+		return nil, errors.Join(err, removeCreatedSqliteFile(path, created))
 	}
 	return connection, err
 }
@@ -58,9 +57,14 @@ func sqlitePoolConfig(config db.Config) (sqlConnectionPoolConfig, error) {
 	return resolveSQLConnectionPoolConfig(config)
 }
 
-func buildSqliteDSN(config db.Config) (string, error) {
+func buildSqliteDSN(config db.Config) (string, string, error) {
 	if config.Database != ":memory:" && (strings.ContainsAny(config.Database, "?#") || strings.HasPrefix(strings.ToLower(config.Database), "file:")) {
-		return "", fmt.Errorf("%w: SQLite database 必须是普通文件路径，不能包含 URI 参数", db.ErrInvalidDatabaseConfig)
+		return "", "", fmt.Errorf("%w: SQLite database 必须是普通文件路径，不能包含 URI 参数", db.ErrInvalidDatabaseConfig)
+	}
+	path := filepath.Clean(config.Database)
+	// 消去路径段后仍保留原来的文件语义，不能把普通文件变成内存库或 URI。
+	if config.Database != ":memory:" && (path == ":memory:" || strings.HasPrefix(strings.ToLower(path), "file:")) {
+		path = "." + string(filepath.Separator) + path
 	}
 	params := map[string]string{
 		"_busy_timeout": "5000",
@@ -76,36 +80,47 @@ func buildSqliteDSN(config db.Config) (string, error) {
 	for key, value := range params {
 		query.Set(key, value)
 	}
-	return config.Database + "?" + query.Encode(), nil
+	return path + "?" + query.Encode(), path, nil
 }
 
-func prepareSqliteFile(path string) (bool, error) {
+func prepareSqliteFile(path string) (os.FileInfo, error) {
 	if path == ":memory:" {
-		return false, nil
+		return nil, nil
 	}
-	cleaned := filepath.Clean(path)
-	info, err := os.Lstat(cleaned)
+	info, err := os.Lstat(path)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return false, fmt.Errorf("%w: SQLite 路径必须是普通文件", db.ErrInvalidDatabaseConfig)
+			return nil, fmt.Errorf("%w: SQLite 路径必须是普通文件", db.ErrInvalidDatabaseConfig)
 		}
 		if runtime.GOOS != "windows" {
-			if err := os.Chmod(cleaned, 0o600); err != nil {
-				return false, err
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, err
 			}
 		}
-		return false, nil
+		return nil, nil
 	}
 	if !os.IsNotExist(err) {
-		return false, err
+		return nil, err
 	}
-	handle, err := os.OpenFile(cleaned, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	handle, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if err := handle.Close(); err != nil {
-		_ = os.Remove(cleaned)
-		return false, err
+	created, statErr := handle.Stat()
+	if err := errors.Join(statErr, handle.Close()); err != nil {
+		return nil, errors.Join(err, removeCreatedSqliteFile(path, created))
 	}
-	return true, nil
+	return created, nil
+}
+
+// removeCreatedSqliteFile 仅清理本次预创建的文件，跳过已经删除或替换的目标。
+func removeCreatedSqliteFile(path string, created os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if os.IsNotExist(err) || err == nil && !os.SameFile(created, current) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Remove(path)
 }

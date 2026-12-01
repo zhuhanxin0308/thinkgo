@@ -105,7 +105,7 @@ func TestMysqlRejectsDangerousDriverFlags(t *testing.T) {
 
 // TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults 验证 SQLite 参数不会通过字符串拼接串改。
 func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
-	dsn, err := buildSqliteDSN(db.Config{
+	dsn, _, err := buildSqliteDSN(db.Config{
 		Database: "runtime/app data.db",
 		Params:   map[string]string{"cache": "shared&mode=memory"},
 	})
@@ -123,7 +123,7 @@ func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
 	if query.Get("cache") != "shared&mode=memory" {
 		t.Fatalf("SQLite 参数值未正确转义: %q", query.Get("cache"))
 	}
-	if _, err := buildSqliteDSN(db.Config{Database: "file:test.db?mode=memory"}); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
+	if _, _, err := buildSqliteDSN(db.Config{Database: "file:test.db?mode=memory"}); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
 		t.Fatalf("原始 URI 路径应被拒绝，实际为 %v", err)
 	}
 }
@@ -132,7 +132,7 @@ func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
 func TestPrepareSqliteFileCreatesPrivateRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	created, err := prepareSqliteFile(path)
-	if err != nil || !created {
+	if err != nil || created == nil {
 		t.Fatalf("创建 SQLite 文件失败: created=%v err=%v", created, err)
 	}
 	info, err := os.Stat(path)

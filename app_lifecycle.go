@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -393,23 +394,18 @@ func (app *App) closeInternal() error {
 		app.lifecycle.state = ApplicationStateClosing
 		app.lifecycle.lock.Unlock()
 		app.serviceMutationMu.Unlock()
-		closeErrors := make([]error, 0, 1)
-		if err := app.closeOwnedApplications(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.shutdownProviders(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.closeServiceResources(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.closeUnmountedInjectedDatabase(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		app.lifecycle.closeErr = errors.Join(closeErrors...)
-		app.lifecycle.lock.Lock()
-		app.lifecycle.state = ApplicationStateClosed
-		app.lifecycle.lock.Unlock()
+		// 先登记最后的状态发布，再按依赖释放顺序逆序登记，确保提供者异常不会跳过应用资源。
+		var result error
+		defer func() {
+			app.lifecycle.closeErr = result
+			app.lifecycle.lock.Lock()
+			app.lifecycle.state = ApplicationStateClosed
+			app.lifecycle.lock.Unlock()
+		}()
+		defer cleanup.Run(&result, "关闭未挂载的数据库", app.closeUnmountedInjectedDatabase)
+		defer cleanup.Run(&result, "关闭应用服务资源", func() error { return app.closeServiceResources() })
+		defer app.shutdownProviders(&result)
+		app.closeOwnedApplications(&result)
 	})
 	return app.lifecycle.closeErr
 }

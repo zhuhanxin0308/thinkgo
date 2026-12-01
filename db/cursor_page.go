@@ -97,7 +97,7 @@ func (q *Query) SeekPageWithCodec(pageSize int, pkField string, codec CursorCode
 
 	hasMore := len(rows) > pageSize
 	if hasMore {
-		visible := rows[:pageSize]
+		visible := visiblePageRows(rows, pageSize)
 		value, _ := cursorField.read(visible[len(visible)-1])
 		nextCursor, err := cloneDatabaseValue(value)
 		if err != nil {
@@ -118,6 +118,13 @@ func (q *Query) SeekPageWithCodec(pageSize int, pkField string, codec CursorCode
 		PageSize: pageSize,
 		HasMore:  false,
 	}, nil
+}
+
+// visiblePageRows 只复制交付的行引用，既释放探测行，又不修改自定义驱动借出的结果数组。
+func visiblePageRows(rows []map[string]any, count int) []map[string]any {
+	visible := make([]map[string]any, count)
+	copy(visible, rows[:count])
+	return visible
 }
 
 type cursorResultField struct {

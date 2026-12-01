@@ -446,7 +446,7 @@ func (db *DB) CloseContext(ctx context.Context) error {
 	if connection == nil || connection.managerOwned.Load() {
 		return nil
 	}
-	return connection.CloseContext(ctx)
+	return connection.closeContext(ctx, true)
 }
 
 // markClosed 只封闭当前 DB 包装器，物理连接由 Manager 或最后的独立所有者关闭。
@@ -753,7 +753,10 @@ func (db *DB) acquireConnection() (Connection, func(), error) {
 	}
 	connection := db.connection.connection
 	managed := db.connection
-	managed.addLease()
+	if !managed.addLease() {
+		db.mu.RUnlock()
+		return nil, nil, ErrDatabaseClosed
+	}
 	db.mu.RUnlock()
 
 	var releaseOnce sync.Once
@@ -787,6 +790,11 @@ func (db *DB) attachManagedConnection(handle *managedConnection) error {
 	if db.closed {
 		return ErrDatabaseClosed
 	}
+	// 与新租约准入和包装器关闭互斥，先归并已经借出的租约再发布新的所有者。
+	if !handle.inheritLeases(db.connection, true) {
+		return ErrDatabaseClosed
+	}
+	handle.managerOwned.Store(true)
 	db.connection = handle
 	return nil
 }

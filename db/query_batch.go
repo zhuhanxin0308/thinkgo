@@ -441,7 +441,7 @@ func (q *Query) ChunkByIdWithCodec(count int, pkField string, codec CursorCodec,
 		hasMore := hasLookAhead && len(rows) > count
 		visibleRows := rows
 		if hasMore {
-			visibleRows = rows[:count]
+			visibleRows = visiblePageRows(rows, count)
 		}
 		next, err := cursorPageLastCursor(visibleRows, cursorField, lastID, codec)
 		if err != nil {
@@ -507,7 +507,7 @@ func (q *Query) Chunk(count int, callback func(rows []map[string]interface{}) bo
 		hasMore := hasLookAhead && len(rows) > count
 		visibleRows := rows
 		if hasMore {
-			visibleRows = rows[:count]
+			visibleRows = visiblePageRows(rows, count)
 		}
 		if !callback(visibleRows) {
 			break

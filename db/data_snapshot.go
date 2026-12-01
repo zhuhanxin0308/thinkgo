@@ -22,6 +22,15 @@ type databaseValueVisit struct {
 	length  int
 }
 
+// 同一起点的切片可以暴露不同的元素，只有长度也相同才是同一个可见视图。
+func databaseReferenceVisit(value reflect.Value) databaseValueVisit {
+	visit := databaseValueVisit{typ: value.Type(), pointer: value.Pointer()}
+	if value.Kind() == reflect.Slice {
+		visit.length = value.Len()
+	}
+	return visit
+}
+
 type databaseValueSnapshot struct {
 	active    map[databaseValueVisit]bool
 	completed map[databaseValueVisit]reflect.Value
@@ -92,10 +101,7 @@ func (state *databaseValueSnapshot) copy(value reflect.Value, depth int) (copied
 		if value.IsNil() {
 			return reflect.Zero(value.Type()), nil
 		}
-		visit := databaseValueVisit{typ: value.Type(), pointer: value.Pointer()}
-		if value.Kind() == reflect.Slice {
-			visit.length = value.Len()
-		}
+		visit := databaseReferenceVisit(value)
 		if state.active[visit] {
 			return reflect.Value{}, fmt.Errorf("%w: 参数包含循环引用 (%s)", ErrInvalidQuery, value.Type())
 		}

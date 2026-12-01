@@ -76,8 +76,8 @@ func TestPrepareSqliteFileHandlesExistingAndInvalidTargets(t *testing.T) {
 		t.Fatalf("创建已有 SQLite 文件失败: %v", err)
 	}
 	created, err := prepareSqliteFile(regular)
-	if err != nil || created {
-		t.Fatalf("已有 SQLite 文件不应重复创建: created=%t err=%v", created, err)
+	if err != nil || created != nil {
+		t.Fatalf("已有 SQLite 文件不应重复创建: created=%v err=%v", created, err)
 	}
 	directory := filepath.Join(t.TempDir(), "directory.db")
 	if err := os.Mkdir(directory, 0o700); err != nil {

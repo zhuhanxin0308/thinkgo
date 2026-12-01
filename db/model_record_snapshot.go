@@ -8,10 +8,7 @@ import (
 	"time"
 )
 
-type recordSnapshotVisit struct {
-	typ     reflect.Type
-	pointer uintptr
-}
+type recordSnapshotVisit = databaseValueVisit
 
 // snapshotModelFields 只快照业务字段，避免复制模型锁、事务和请求上下文。
 func snapshotModelFields(value reflect.Value) (map[string]any, error) {
@@ -50,7 +47,7 @@ func snapshotRecordValue(value reflect.Value, visiting map[recordSnapshotVisit]b
 		if value.IsNil() {
 			return nil, nil
 		}
-		visit := recordSnapshotVisit{value.Type(), value.Pointer()}
+		visit := databaseReferenceVisit(value)
 		if visiting[visit] {
 			return nil, fmt.Errorf("字段包含循环引用")
 		}

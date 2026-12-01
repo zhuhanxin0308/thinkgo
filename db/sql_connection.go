@@ -441,8 +441,16 @@ func (c *SQLConnection) queryRowsContext(ctx context.Context, query string, args
 
 // queryRowContext 执行单行查询，并与批量行查询共享同一语句缓存。
 func (c *SQLConnection) queryRowContext(ctx context.Context, query string, args ...interface{}) (*sql.Row, error) {
-	// QueryRow 的实际执行发生在后续 Scan，不能在此处持有缓存锁，因此使用 database/sql 原生路径。
-	return c.DB.QueryRowContext(ctx, query, args...), nil
+	if c.statementCapacity <= 0 {
+		return c.DB.QueryRowContext(ctx, query, args...), nil
+	}
+	entry, err := c.acquireStatement(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer c.releaseStatement(entry)
+	// QueryRowContext 已启动查询，database/sql 会为后续 Scan 保持行结果与底层语句的依赖。
+	return entry.statement.QueryRowContext(ctx, args...), nil
 }
 
 // execContext 执行写操作，并复用连接级语句。
@@ -754,9 +762,7 @@ func cloneScannedValueWithDatabaseType(value interface{}, location *time.Locatio
 		}
 		return timestamp.In(location)
 	}
-	if binary, ok := value.([]byte); ok {
-		return append([]byte(nil), binary...)
-	}
+	// Rows.Scan 到 *interface{} 时，database/sql 已交付独立的字节切片，并保留空 BLOB。
 	return value
 }
 

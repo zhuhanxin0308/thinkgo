@@ -1,7 +1,6 @@
 package framework
 
 import (
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -34,6 +33,20 @@ func (app *App) initDatabaseConnections(dbConfigData map[string]interface{}, def
 	specs := app.databaseConnectionSpecs(dbConfigData, defaultConn)
 
 	results := initializeDatabaseConnections(specs)
+	// 全部拨号结果已归本批持有。仅在 Add 成功后移出，装配中途退出时仍能归还后续候选。
+	defer func() {
+		var remaining []*db.DB
+		for _, spec := range specs {
+			if candidate := results[spec.name].database; candidate != nil {
+				remaining = append(remaining, candidate)
+			}
+		}
+		if len(remaining) != 0 {
+			if err := app.dbManager.DiscardUnregistered(remaining...); err != nil {
+				app.recordStartupError(fmt.Errorf("清理未注册的数据库连接失败: %w", err))
+			}
+		}
+	}()
 	for _, spec := range specs {
 		result := results[spec.name]
 		if result.err != nil {
@@ -72,17 +85,15 @@ func (app *App) initDatabaseConnections(dbConfigData map[string]interface{}, def
 			continue
 		}
 
-		database.SetLocation(app.Location())
-		database.SetLogger(app.log)
-		app.loadDatabaseSchemaCache(spec, database)
+		app.configureDatabaseCandidate(spec, database)
 		if err := app.dbManager.Add(spec.name, database); err != nil {
 			if spec.name == defaultConn {
 				app.setDatabaseReadinessError(err)
 			}
-			closeErr := database.Close()
-			app.recordStartupError(errors.Join(fmt.Errorf("database connection %q registration failed: %w", spec.name, err), closeErr))
+			app.recordStartupError(fmt.Errorf("database connection %q registration failed: %w", spec.name, err))
 			continue
 		}
+		delete(results, spec.name)
 		if spec.name == defaultConn {
 			app.db = database
 			app.setDatabaseReadinessError(nil)
@@ -183,14 +194,26 @@ func (app *App) registerDatabaseConnectionFactory(spec databaseConnectionSpec, d
 			}
 			return nil, connectErr
 		}
-		database.SetLocation(app.Location())
-		database.SetLogger(app.log)
-		app.loadDatabaseSchemaCache(spec, database)
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				// 清理错误由管理器汇入最终关闭结果，原异常保留在其调用协程中。
+				_ = app.dbManager.DiscardUnregistered(database)
+			}
+		}()
+		app.configureDatabaseCandidate(spec, database)
 		if spec.name == defaultConn {
 			app.setDatabaseReadinessError(nil)
 		}
+		handedOff = true
 		return database, nil
 	})
+}
+
+func (app *App) configureDatabaseCandidate(spec databaseConnectionSpec, database *db.DB) {
+	database.SetLocation(app.Location())
+	database.SetLogger(app.log)
+	app.loadDatabaseSchemaCache(spec, database)
 }
 
 // initializeDatabaseConnections 使用固定数量 worker，避免多个远程数据库的 Ping 让启动时间线性增长。

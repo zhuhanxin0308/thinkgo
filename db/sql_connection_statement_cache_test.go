@@ -23,6 +23,7 @@ type statementCacheDriverState struct {
 	prepareQuery   string
 	prepareStarted chan struct{}
 	prepareRelease chan struct{}
+	prepareHook    func() error
 }
 
 type statementCacheDriver struct {
@@ -50,6 +51,11 @@ func (c *statementCacheDriverConnection) PrepareContext(ctx context.Context, que
 		case <-c.state.prepareRelease:
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+	}
+	if c.state.prepareHook != nil {
+		if err := c.state.prepareHook(); err != nil {
+			return nil, err
 		}
 	}
 	return c.Prepare(query)
