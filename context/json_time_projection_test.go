@@ -23,6 +23,41 @@ type privateOrderedField struct {
 	check func() error
 }
 
+type signedJSONField struct{ self *signedJSONField }
+
+func (r *signedJSONField) MarshalJSON() ([]byte, error) {
+	if r != r.self {
+		return nil, errors.New("签名接收者与绑定的字段不符")
+	}
+	return []byte(`"已签名"`), nil
+}
+
+type signedTextField struct{ self *signedTextField }
+
+func (r *signedTextField) MarshalText() ([]byte, error) {
+	if r != r.self {
+		return nil, errors.New("签名接收者与绑定的字段不符")
+	}
+	return []byte("已盖章"), nil
+}
+
+// JSON 和文本的指针方法也可能绑定到一个按值存储的字段。
+func TestJSONTimeRetainsBoundJSONAndTextFields(t *testing.T) {
+	type order struct {
+		*privateTimes
+		Signature signedJSONField
+		Stamp     signedTextField
+	}
+	makeOrder := func(at time.Time) *order {
+		in := &order{privateTimes: &privateTimes{at}}
+		in.Signature.self = &in.Signature
+		in.Stamp.self = &in.Stamp
+		return in
+	}
+	at := time.Date(2026, 7, 25, 0, 30, 0, 0, time.FixedZone("当地", 8*60*60))
+	assertJSONTimeResponses(t, makeOrder(at), makeOrder(at.UTC()))
+}
+
 func (v privateOrderedField) MarshalJSON() ([]byte, error) {
 	return []byte("true"), v.check()
 }

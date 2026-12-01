@@ -32,7 +32,7 @@ func jsonTimeSchemaFor(t reflect.Type) *jsonTimeSchema {
 	if cached, ok := jsonTimeSchemas.Load(t); ok {
 		return cached.(*jsonTimeSchema)
 	}
-	s := jsonTimeMembers(t)
+	s, shadowedFormats := jsonTimeMembers(t)
 	slots := make([]reflect.StructField, len(s.members))
 	for i := range s.members {
 		m := &s.members[i]
@@ -64,13 +64,28 @@ func jsonTimeSchemaFor(t reflect.Type) *jsonTimeSchema {
 		}
 		slots[i] = reflect.StructField{Name: "Field" + strconv.Itoa(i), Type: slot, Anonymous: true}
 	}
+	if len(shadowedFormats) > 0 {
+		// 标准库在选择胜出字段前检查 format 声明。深一层的 nil 路径只参与声明校验，
+		// 不贡献成员，也不调用落选字段的编码器；是否支持该格式仍取决于当前编码选项。
+		checks := make([]reflect.StructField, len(shadowedFormats))
+		for i, f := range shadowedFormats {
+			field := reflect.StructField{Name: "Value", Type: f.Type, Tag: f.Tag}
+			if f.IsExported() {
+				field.Name = f.Name
+			}
+			checks[i] = reflect.StructField{
+				Name: "Field" + strconv.Itoa(i), Type: reflect.StructOf([]reflect.StructField{field}), Anonymous: true,
+			}
+		}
+		slots = append(slots, reflect.StructField{Name: "Unselected", Type: reflect.PointerTo(reflect.StructOf(checks)), Anonymous: true})
+	}
 	s.typ = reflect.StructOf(slots)
 	stored, _ := jsonTimeSchemas.LoadOrStore(t, s)
 	return stored.(*jsonTimeSchema)
 }
 
 // 先按真实声明类型广度优先确定胜出字段，再按源码路径排列；不会重建整棵匿名嵌入类型。
-func jsonTimeMembers(root reflect.Type) *jsonTimeSchema {
+func jsonTimeMembers(root reflect.Type) (*jsonTimeSchema, []reflect.StructField) {
 	type level struct {
 		typ      reflect.Type
 		index    []int
@@ -87,6 +102,11 @@ func jsonTimeMembers(root reflect.Type) *jsonTimeSchema {
 		name     string
 		fallback bool
 	}
+	type formatDeclaration struct {
+		key    key
+		member jsonTimeMember
+	}
+	var formats []formatDeclaration
 	s := new(jsonTimeSchema)
 	queue := []level{{typ: root, children: true}}
 	seen := map[reflect.Type]bool{root: true}
@@ -128,6 +148,9 @@ func jsonTimeMembers(root reflect.Type) *jsonTimeSchema {
 					s.err = err
 				}
 			}
+			if strings.Contains(f.Tag.Get("json"), ",format:") {
+				formats = append(formats, formatDeclaration{k, m})
+			}
 			previous, exists := winners[k]
 			switch {
 			case !exists:
@@ -148,7 +171,14 @@ func jsonTimeMembers(root reflect.Type) *jsonTimeSchema {
 		}
 	}
 	slices.SortFunc(s.members, func(a, b jsonTimeMember) int { return slices.Compare(a.index, b.index) })
-	return s
+	var shadowed []reflect.StructField
+	for _, f := range formats {
+		winner := winners[f.key]
+		if winner.tied || !slices.Equal(winner.member.index, f.member.index) {
+			shadowed = append(shadowed, f.member.field)
+		}
+	}
+	return s, shadowed
 }
 
 // 单字段标记让实际标准库解释其标签（包括新实现的引号），不调用业务编码器。
@@ -158,7 +188,7 @@ func jsonTimeMemberName(f reflect.StructField) (string, bool, error) {
 		return f.Name, false, nil
 	}
 	name := strings.Repeat("X", len(tag)+1)
-	t := reflect.StructOf([]reflect.StructField{{Name: name, Tag: f.Tag, Type: reflect.TypeFor[int]()}})
+	t := reflect.StructOf([]reflect.StructField{{Name: name, Tag: jsonTimeProbeTag(f.Tag), Type: reflect.TypeFor[int]()}})
 	v := reflect.New(t).Elem()
 	v.Field(0).SetInt(1)
 	wire, err := json.Marshal(v.Interface())

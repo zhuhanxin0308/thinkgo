@@ -9,16 +9,35 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"reflect"
+	"strconv"
+	"strings"
 )
 
 const jsonTimeZeroBeforeEmpty = true
 
 func jsonTimeCanStream(t reflect.Type) bool {
-	switch t.Kind() {
-	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array:
-		return reflect.PointerTo(t).Implements(reflect.TypeFor[jsonv2.MarshalerTo]())
+	return reflect.PointerTo(t).Implements(reflect.TypeFor[jsonv2.MarshalerTo]())
+}
+
+func jsonTimeStreamsValue(v reflect.Value) bool {
+	return jsonTimeEncoderType(v).Implements(reflect.TypeFor[jsonv2.MarshalerTo]())
+}
+
+func jsonTimeKeepsStream(v reflect.Value) bool {
+	return v.Kind() != reflect.Interface && jsonTimeStreamsValue(v) && !jsonTimeHasIsZero(v.Type()) &&
+		!containsJSONTime(v, make(map[jsonTimeVisit]struct{}), false)
+}
+
+// 新版要求 format 位于末尾。探测的标记类型只使用名称和省略选项，真实字段保留完整标签。
+func jsonTimeProbeTag(tag reflect.StructTag) reflect.StructTag {
+	prefix, _, found := strings.Cut(tag.Get("json"), ",format:")
+	if !found {
+		return tag
 	}
-	return false
+	if prefix == "-" {
+		prefix = "-,"
+	}
+	return reflect.StructTag("json:" + strconv.Quote(prefix))
 }
 
 func jsonTimeRawFallback(f reflect.StructField, t reflect.Type) bool {
@@ -48,7 +67,8 @@ func skipsNamedPrivateJSONTimeField(f reflect.StructField) bool {
 
 // 流式委托保留当前编码栈，所以业务编码器看到的路径与原结构完全相同。
 func (v jsonTimeProjection) MarshalJSONTo(e *jsontext.Encoder) error {
-	return v.root().MarshalJSONTo(e)
+	legacyOmit, _ := jsonv2.GetOption(e.Options(), json.OmitEmptyWithLegacySemantics)
+	return v.root(legacyOmit).MarshalJSONTo(e)
 }
 
 func (v jsonTimeFieldView) MarshalJSONTo(e *jsontext.Encoder) error {
@@ -57,12 +77,8 @@ func (v jsonTimeFieldView) MarshalJSONTo(e *jsontext.Encoder) error {
 	for source.IsValid() && source.Kind() == reflect.Interface {
 		source = source.Elem()
 	}
-	if source.IsValid() && source.CanInterface() {
-		typ := source.Type()
-		if source.CanAddr() && typ.Kind() != reflect.Pointer {
-			typ = reflect.PointerTo(typ)
-		}
-		if typ.Implements(reflect.TypeFor[jsonv2.MarshalerTo]()) && requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), v.private, false) {
+	if source.IsValid() && source.CanInterface() && jsonTimeStreamsValue(source) {
+		if requiresJSONTimeProjection(source, make(map[jsonTimeVisit]bool), v.private, false, nil) {
 			// 业务成功写入时完全拥有表示；仅在原地未写 token 并显式回退时投影字段。
 			depth := e.StackDepth()
 			_, before := e.StackIndex(depth)

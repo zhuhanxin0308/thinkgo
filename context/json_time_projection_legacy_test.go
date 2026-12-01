@@ -9,6 +9,17 @@ import (
 )
 
 type privateBilling struct{ Internal string }
+
+// 旧版编码器忽略 format，但仍读取其后独立的省略选项。
+func TestJSONTimeLegacyFormatKeepsFollowingOmission(t *testing.T) {
+	type order struct {
+		*privateTimes
+		Lines []any `json:"lines,format:emitempty,omitempty"`
+	}
+	at := time.Date(2026, 7, 25, 0, 30, 0, 0, time.FixedZone("当地", 8*60*60))
+	assertJSONTimeResponses(t, order{&privateTimes{at}, nil}, order{&privateTimes{at.UTC()}, nil})
+}
+
 type privateShipping struct{}
 
 func (*privateBilling) MarshalJSON() ([]byte, error)  { return []byte("true"), nil }
