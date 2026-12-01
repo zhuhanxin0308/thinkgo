@@ -41,19 +41,22 @@ type binding struct {
 	generation uint64
 }
 
-// missingBindingError 保留所在边界的诊断文本，只公开服务未绑定的错误分类。
-type missingBindingError string
+// missingBindingError 保留解析入口的诊断文本和应用状态错误。
+type missingBindingError struct {
+	message string
+	cause   error
+}
 
 func bindingNotFound(name string) error {
-	return missingBindingError("binding not found: " + name)
+	return missingBindingError{"binding not found: " + name, ErrServiceNotBound}
 }
 
-func (message missingBindingError) Error() string {
-	return string(message)
+func (err missingBindingError) Error() string {
+	return err.message
 }
 
-func (missingBindingError) Unwrap() error {
-	return ErrServiceNotBound
+func (err missingBindingError) Unwrap() error {
+	return err.cause
 }
 
 // buildState 保存一次单例构建的完成信号和最终结果。
@@ -362,7 +365,7 @@ func (c *Container) callFactory(plan *factoryPlan, scope *resolution, params []i
 			err = fmt.Errorf("工厂执行 panic: %v", recovered)
 			if cause, ok := recovered.(error); ok && factoryPanicIsMissingBinding(cause) {
 				// 仅传播缺少依赖这一分类；工厂内的其他错误不能触发外层解析器重试。
-				err = missingBindingError(err.Error())
+				err = missingBindingError{err.Error(), ErrServiceNotBound}
 			}
 		}
 	}()
@@ -476,6 +479,7 @@ func (c *Container) buildSingleton(abstract string, registered binding, scope *r
 			active.instance = instance
 			state.instances[abstract] = instance
 		}
+		instance = active.instance
 		if current, ok := state.building[abstract]; ok && current == active {
 			delete(state.building, abstract)
 		}

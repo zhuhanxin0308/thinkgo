@@ -69,7 +69,7 @@ func openFileSessionInRoot(rootPath, relativePath string) (*File, error) {
 	if _, err = verifyFileSessionDirectory(directory, target); err != nil {
 		return nil, err
 	}
-	return &File{path: target}, nil
+	return newFileDriver(target), nil
 }
 
 // verifyFileSessionDirectory 确认保存的路径与当前打开的目录相同，且解析后仍是原路径。

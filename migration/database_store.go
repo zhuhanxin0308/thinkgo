@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,7 +115,7 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 	}
 	query := "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, name ASC"
 	if store.dialect == "sqlite" {
-		query = "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, rowid ASC"
+		query = "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, rowid ASC"
 	}
 	rows, err := store.activeExecutor().QueryContext(ctx, query)
 	if err != nil {
@@ -132,20 +132,11 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		}
 		history = append(history, History{Name: name, Checksum: checksum, Batch: batch, AppliedAt: appliedAt})
 	}
-	sort.SliceStable(history, func(left, right int) bool {
-		if history[left].Batch != history[right].Batch {
-			return history[left].Batch < history[right].Batch
-		}
-		if leftTime, leftOK := parseHistoryAppliedAt(history[left].AppliedAt); leftOK {
-			if rightTime, rightOK := parseHistoryAppliedAt(history[right].AppliedAt); rightOK && !leftTime.Equal(rightTime) {
-				return leftTime.Before(rightTime)
-			}
-		}
-		if store.dialect == "sqlite" {
-			return false
-		}
-		return compareMigrationNames(history[left].Name, history[right].Name) < 0
-	})
+	if store.dialect != "sqlite" {
+		// 无物理插入次序的方言继续使用迁移定义的名称次序作为次键。
+		slices.SortFunc(history, func(a, b History) int { return compareMigrationNames(a.Name, b.Name) })
+	}
+	orderAppliedHistory(history)
 	return history, nil
 }
 

@@ -341,12 +341,8 @@ func studlyRouteIdentifier(value string) string {
 }
 
 func (h *Http) resolveController(req *context.Request, name string, params ...interface{}) (interface{}, error) {
-	instance, err := req.Make(name, params...)
-	if !errors.Is(err, context.ErrRequestServiceScopeUnavailable) {
-		return instance, err
-	}
-	// dispatch 的包内测试与自定义内核可能直接构造 Request；保持该低层入口兼容，标准 HTTP 路径始终使用请求作用域。
-	return h.app.MakeContext(req.Context(), name, params...)
+	// 自定义内核可直接构造请求；已绑定或已关闭的作用域不能因解析错误回退到应用根容器。
+	return req.MakeWithFallback(name, h.app, params...)
 }
 
 func standardRouteHandler(handler route.HandlerFunc) (netHandler http.Handler, ok bool) {
@@ -575,7 +571,13 @@ func (h *Http) resolveControllerActionService(req *context.Request, parameterTyp
 		}
 		seen[candidate] = true
 		service, err := h.resolveController(req, candidate)
-		if err != nil || service == nil {
+		if err != nil {
+			if framework.IsServiceBindingMissing(err) {
+				continue
+			}
+			return reflect.Value{}, fmt.Errorf("解析动作依赖 %s 失败: %w", parameterType, err)
+		}
+		if service == nil {
 			continue
 		}
 		value := reflect.ValueOf(service)

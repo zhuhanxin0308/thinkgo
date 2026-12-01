@@ -20,6 +20,42 @@ type coordinatedMigrationStore struct {
 	state *coordinatedMigrationState
 }
 
+type recoveryReadFailureStore struct {
+	Store
+	JournalStore
+	reads int
+	cause error
+}
+
+func (s *recoveryReadFailureStore) Applied(ctx context.Context) ([]History, error) {
+	s.reads++
+	if s.reads == 2 {
+		return nil, s.cause
+	}
+	return s.Store.Applied(ctx)
+}
+
+func TestRecoveryReportsPostCommitHistoryReadFailure(t *testing.T) {
+	const name = "202608150001_create_users"
+	state := &coordinatedMigrationState{journal: []JournalEntry{{
+		Name: name, Checksum: firstChecksum, Batch: 1, Operation: JournalOperationApply, State: JournalFailed, FencingToken: 1,
+	}}}
+	base := &coordinatedMigrationStore{state: state}
+	cause := errors.New("读取校验历史失败")
+	registry := NewRegistry()
+	if err := registry.Register(mustMigration(t, name, firstChecksum)); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(registry, &recoveryReadFailureStore{Store: base, JournalStore: base, cause: cause})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = runner.ResolveDirty(t.Context(), name, RecoveryMarkApplied)
+	if !errors.Is(err, cause) || !errors.Is(err, ErrRecoveryCommitted) || len(state.history) != 1 || state.journal[0].State != JournalApplied {
+		t.Fatalf("后置读取失败必须保留已提交结论和错误原因：%v，%+v", err, state.journal)
+	}
+}
+
 func (store *coordinatedMigrationStore) WithMigrationLock(ctx context.Context, callback func(Store) error) error {
 	if err := ctx.Err(); err != nil {
 		return err

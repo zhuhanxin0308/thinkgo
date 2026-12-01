@@ -92,6 +92,13 @@ func (app *App) ResolveService(name ServiceName) (interface{}, error) {
 	return app.resolveService(name, nil)
 }
 
+// IsServiceBindingMissing 判断本次查找是否直接缺少目标绑定，供别名回退使用。
+// 工厂即使返回其依赖缺失的错误，也已选定目标绑定，调用方应传播构建错误。
+func IsServiceBindingMissing(err error) bool {
+	_, missing := err.(missingBindingError)
+	return missing || err == ErrServiceNotBound
+}
+
 // resolveService 统一应用解析入口；作用域容器仍保留自身的生命周期和依赖链错误。
 func (app *App) resolveService(name ServiceName, ctx context.Context, params ...interface{}) (interface{}, error) {
 	if app == nil {
@@ -111,10 +118,11 @@ func (app *App) resolveService(name ServiceName, ctx context.Context, params ...
 
 	key := string(name)
 	if !app.Has(key) {
+		cause := ErrServiceNotBound
 		if state == ApplicationStateConstructed || state == ApplicationStateInitializing || state == ApplicationStateFailed {
-			return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotReady, name, state)
+			cause = ErrServiceNotReady
 		}
-		return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotBound, name, state)
+		return nil, missingBindingError{fmt.Sprintf("%s: 服务 %q 当前状态为 %s", cause, name, state), cause}
 	}
 
 	var instance interface{}

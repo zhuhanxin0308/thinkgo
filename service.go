@@ -5,15 +5,22 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 )
 
 // ErrApplicationServiceRegistrationInProgress 表示同类型服务仍在注册或替换。
 var ErrApplicationServiceRegistrationInProgress = errors.New("应用服务正在注册")
 
+var errApplicationServiceOwned = fmt.Errorf("%w: 服务实例已经由其他应用注册", ErrInvalidProvider)
+
 // Service 是应用服务基类，对应 ThinkPHP 的 think\Service。
 // 业务服务嵌入该类型后即可在无参数 Register、Boot 中取得当前 App。
+// 服务参与注册后不得复制；同一实例只能在前一应用的生命周期结束后移交给其他应用。
 type Service struct {
+	mu          sync.RWMutex
 	application *App
+	published   *App
+	claims      int
 }
 
 // App 返回当前服务所属应用。
@@ -21,17 +28,38 @@ func (service *Service) App() *App {
 	if service == nil {
 		return nil
 	}
-	return service.application
-}
-
-func (service *Service) bindApplication(application *App) {
-	if service != nil {
-		service.application = application
+	service.mu.RLock()
+	defer service.mu.RUnlock()
+	if service.claims != 0 {
+		return service.application
 	}
+	return service.published
 }
 
-type serviceApplicationBinder interface {
-	bindApplication(*App)
+func (service *Service) serviceBase() *Service { return service }
+
+// 引用计数支持同一应用的不同服务嵌入同一基类；最后一个关闭回调返回后才允许移交。
+func (service *Service) claimApplication(app *App) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.claims != 0 && service.application != app {
+		return errApplicationServiceOwned
+	}
+	service.application = app
+	service.claims++
+	return nil
+}
+
+func (provider *applicationServiceProvider) releaseApplication() {
+	if service := provider.base; service != nil {
+		service.mu.Lock()
+		service.claims--
+		if service.claims == 0 {
+			service.application = nil
+		}
+		service.mu.Unlock()
+		provider.base = nil
+	}
 }
 
 type serviceRegister interface {
@@ -68,6 +96,7 @@ type serviceShutdownWithoutError interface {
 
 type applicationServiceProvider struct {
 	service interface{}
+	base    *Service
 }
 
 // Register 注册 ThinkPHP 风格应用服务。force 允许在 Boot 前替换同类型实例。
@@ -112,8 +141,8 @@ func (app *App) Register(service interface{}, force ...bool) error {
 	return app.registerApplicationServiceProvider(&applicationServiceProvider{service: service}, previous)
 }
 
-// GetService 返回首个同类型应用服务，对应 ThinkPHP App::getService。
-// 参数可以是服务实例，也可以是 Go 完整类型名。
+// GetService 按实例类型或 *导入路径.类型名查找应用服务。
+// 兼容 *包名.类型名；指定名称无法区分多个已注册类型时返回 nil。
 func (app *App) GetService(service interface{}) interface{} {
 	if app == nil || service == nil {
 		return nil
@@ -131,11 +160,31 @@ func findApplicationService(services []*applicationServiceProvider, target inter
 	targetType := reflect.TypeOf(target)
 	name, byName := target.(string)
 	name = strings.TrimSpace(name)
+	var fullMatch, shortMatch *applicationServiceProvider
+	fullCount, shortCount := 0, 0
 	for _, current := range services {
 		serviceType := reflect.TypeOf(current.service)
-		if serviceType == targetType || byName && serviceType.String() == name {
+		if serviceType == targetType {
 			return current
 		}
+		if !byName {
+			continue
+		}
+		element := serviceType.Elem()
+		if element.Name() != "" && name == "*"+element.PkgPath()+"."+element.Name() {
+			fullMatch = current
+			fullCount++
+		}
+		if serviceType.String() == name {
+			shortMatch = current
+			shortCount++
+		}
+	}
+	if fullCount == 1 {
+		return fullMatch
+	}
+	if fullCount == 0 && shortCount == 1 {
+		return shortMatch
 	}
 	return nil
 }
@@ -172,8 +221,13 @@ func (provider *applicationServiceProvider) Register(app *App) error {
 	if provider == nil || provider.service == nil {
 		return fmt.Errorf("%w: 应用服务不能为空", ErrInvalidProvider)
 	}
-	if binder, ok := provider.service.(serviceApplicationBinder); ok {
-		binder.bindApplication(app)
+	if binder, ok := provider.service.(interface{ serviceBase() *Service }); ok {
+		if base := binder.serviceBase(); base != nil {
+			if err := base.claimApplication(app); err != nil {
+				return err
+			}
+			provider.base = base
+		}
 	}
 	if register, ok := provider.service.(serviceRegister); ok {
 		return register.Register()
@@ -203,6 +257,7 @@ func (provider *applicationServiceProvider) Boot(*App) error {
 }
 
 func (provider *applicationServiceProvider) Shutdown(*App) error {
+	defer provider.releaseApplication()
 	if shutdown, ok := provider.service.(serviceShutdown); ok {
 		return shutdown.Shutdown()
 	}

@@ -72,9 +72,20 @@ func appendPredicateNode(nodes []PredicateNode, connector string, node Predicate
 }
 
 func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (string, []interface{}, error) {
-	cloned, err := cloneDatabaseValues(node.Values)
-	if err != nil {
-		return "", nil, err
+	return renderPredicateNode(node, builder, true, dialects...)
+}
+
+// 只重绘 SQL 时，叶子可以只读已验证的快照，布尔组无需收集子树的绑定。
+func renderPredicateNode(node PredicateNode, builder Builder, bind bool, dialects ...string) (string, []interface{}, error) {
+	values := node.Values
+	var bindings []interface{}
+	if bind {
+		cloned, err := cloneDatabaseValues(values)
+		if err != nil {
+			return "", nil, err
+		}
+		values = cloned
+		bindings = cloned
 	}
 	var quote func(string) string
 	if builder != nil {
@@ -91,12 +102,14 @@ func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (
 		clauses := make([]string, 0, len(node.Children))
 		var values []interface{}
 		for _, child := range node.Children {
-			clause, args, err := predicateNodeSQL(child, builder, dialects...)
+			clause, args, err := renderPredicateNode(child, builder, bind, dialects...)
 			if err != nil {
 				return "", nil, err
 			}
 			clauses = append(clauses, clause)
-			values = append(values, args...)
+			if bind {
+				values = append(values, args...)
+			}
 		}
 		if len(clauses) == 0 {
 			return "", nil, fmt.Errorf("%w: 条件组不能为空", ErrInvalidQuery)
@@ -116,30 +129,30 @@ func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (
 		if err := validateRawClause(node.SQL, len(node.Values), "where", dialect); err != nil {
 			return "", nil, err
 		}
-		return node.SQL, cloned, nil
+		return node.SQL, bindings, nil
 	case PredicateExpression:
 		expression := node.SQL
 		if quote != nil {
 			expression = quoteConditionIdentifiers(expression, quote)
 		}
-		return field + " " + node.Operator + " " + expression, cloned, nil
+		return field + " " + node.Operator + " " + expression, bindings, nil
 	case PredicateLikeLiteral:
-		return literalLikeSQL(node, field, builder)
+		return literalLikeSQL(node, field, builder, bind)
 	case PredicateComparison:
 		switch node.Operator {
 		case "IS NULL", "IS NOT NULL":
 			return field + " " + node.Operator, nil, nil
 		case "BETWEEN":
-			return field + " BETWEEN ? AND ?", cloned, nil
+			return field + " BETWEEN ? AND ?", bindings, nil
 		case "IN", "NOT IN":
 			marks := make([]string, len(node.Values))
 			for index := range marks {
 				marks[index] = "?"
 			}
-			return field + " " + node.Operator + " (" + strings.Join(marks, ", ") + ")", cloned, nil
+			return field + " " + node.Operator + " (" + strings.Join(marks, ", ") + ")", bindings, nil
 		default:
 			// 原生驱动也使用此函数生成条件缓存，只有 SQL 构造器或显式 SQL 编译应用 NULL 规则。
-			if len(cloned) == 1 && cloned[0] == nil && (builder != nil || len(dialects) > 0) {
+			if len(values) == 1 && values[0] == nil && (builder != nil || len(dialects) > 0) {
 				switch node.Operator {
 				case "=", "IS":
 					return field + " IS NULL", nil, nil
@@ -149,7 +162,7 @@ func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (
 					return "", nil, fmt.Errorf("%w: 操作符 %q 不接受 NULL 值", ErrInvalidQuery, node.Operator)
 				}
 			}
-			return field + " " + node.Operator + " ?", cloned, nil
+			return field + " " + node.Operator + " ?", bindings, nil
 		}
 	default:
 		return "", nil, fmt.Errorf("%w: 未知条件节点", ErrInvalidQuery)

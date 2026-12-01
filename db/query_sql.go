@@ -450,7 +450,8 @@ func (q *Query) appendCondition(connector string, node PredicateNode, builder Bu
 	q.nodes = appendPredicateNode(q.nodes, connector, node)
 	if connector == "OR" && len(q.where) > 0 {
 		last := len(q.where) - 1
-		combined, _, err := predicateNodeSQL(q.nodes[last], builder)
+		// 使用当前方言重绘旧分组；绑定已按顺序存入 q.args。
+		combined, _, err := renderPredicateNode(q.nodes[last], builder, false)
 		if err != nil {
 			return q.setError(err)
 		}

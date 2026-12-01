@@ -8,6 +8,7 @@ import (
 	"net"
 	urlpath "path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -205,7 +206,7 @@ func (r *Request) Type() string {
 	return ""
 }
 
-// MimeType 合并资源类型定义；支持名称和值，或 map[string]string 两种调用方式。
+// MimeType 合并资源类型定义。映射按原始键的字典序逐项应用，去除首尾空白后同名的后项覆盖前项。
 func (r *Request) MimeType(arguments ...interface{}) *Request {
 	state := r.thinkPHPState()
 	if state == nil {
@@ -226,6 +227,9 @@ func (r *Request) MimeType(arguments ...interface{}) *Request {
 				}
 			}
 		}
+		slices.SortFunc(updates, func(left, right requestMIMEType) int {
+			return strings.Compare(left.name, right.name)
+		})
 	} else if len(arguments) == 2 {
 		name, nameOK := arguments[0].(string)
 		value, valueOK := arguments[1].(string)

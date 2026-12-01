@@ -699,12 +699,13 @@ func normalizeConfigInputValue(value interface{}, depth int, path string) (inter
 }
 
 func (normalizer *configInputNormalizer) normalize(value interface{}, depth int, path string) (interface{}, error) {
-	normalizer.remaining--
-	if normalizer.remaining < 0 {
-		return nil, fmt.Errorf("%w at %s: 配置快照节点数超过上限", ErrConfigUnsupportedValue, path)
+	if err := snapshot.CheckBudget(&normalizer.remaining, 1); err != nil {
+		return nil, fmt.Errorf("%w at %s: %w", ErrConfigUnsupportedValue, path, err)
 	}
+	// 动态容器在本层记账，其他值（含 nil）交给反射复制入口记账。
 	switch typed := value.(type) {
 	case map[string]interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
@@ -741,6 +742,7 @@ func (normalizer *configInputNormalizer) normalize(value interface{}, depth int,
 		}
 		return result, nil
 	case []interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -34,6 +35,8 @@ var (
 	ErrMigrationDirty = errors.New("migration state is dirty")
 	// ErrMigrationNotDirty 表示恢复目标已经处于明确的最终状态。
 	ErrMigrationNotDirty = errors.New("migration state is not dirty")
+	// ErrRecoveryCommitted 表示指定迁移已经恢复，调用方仍需处理错误链中的后置校验或解锁失败。
+	ErrRecoveryCommitted = errors.New("migration recovery committed")
 )
 
 var (
@@ -171,4 +174,30 @@ func parseHistoryAppliedAt(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// orderAppliedHistory 按批次升序整理历史。同批时间全部可用才比较时刻，
+// 缺失或相同的时间依靠稳定排序保留调用方提供的应用顺序。
+func orderAppliedHistory(history []History) {
+	times := make(map[string]time.Time, len(history))
+	incomplete := make(map[int64]bool)
+	for _, entry := range history {
+		at, ok := parseHistoryAppliedAt(entry.AppliedAt)
+		if !ok {
+			incomplete[entry.Batch] = true
+		}
+		times[entry.AppliedAt] = at
+	}
+	slices.SortStableFunc(history, func(a, b History) int {
+		switch {
+		case a.Batch < b.Batch:
+			return -1
+		case a.Batch > b.Batch:
+			return 1
+		case incomplete[a.Batch]:
+			return 0
+		default:
+			return times[a.AppliedAt].Compare(times[b.AppliedAt])
+		}
+	})
 }

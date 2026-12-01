@@ -42,11 +42,11 @@ func TestLiteralLikeSQLDialects(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := literalLikeSQL(PredicateNode{Values: []any{"x"}}, "name", &literalLikeUnknownBuilder{}); !errors.Is(err, ErrUnsupportedFeature) {
+	if _, _, err := literalLikeSQL(PredicateNode{Values: []any{"x"}}, "name", &literalLikeUnknownBuilder{}, true); !errors.Is(err, ErrUnsupportedFeature) {
 		t.Fatalf("unknown dialect accepted: %v", err)
 	}
 	for _, values := range [][]any{nil, {"x", "y"}, {1}} {
-		if _, _, err := literalLikeSQL(PredicateNode{Values: values}, "name", &builder.Mysql{}); !errors.Is(err, ErrInvalidQuery) {
+		if _, _, err := literalLikeSQL(PredicateNode{Values: values}, "name", &builder.Mysql{}, true); !errors.Is(err, ErrInvalidQuery) {
 			t.Fatalf("malformed node accepted: %v", err)
 		}
 	}
@@ -106,7 +106,7 @@ func FuzzLiteralLikeEscapeRoundTrip(f *testing.F) {
 			return
 		}
 		for _, b := range []Builder{&builder.Pgsql{}, &builder.Sqlsrv{}} {
-			_, args, err := literalLikeSQL(PredicateNode{Values: []any{s}}, "name", b)
+			_, args, err := literalLikeSQL(PredicateNode{Values: []any{s}}, "name", b, true)
 			if err != nil {
 				t.Fatal(err)
 			}

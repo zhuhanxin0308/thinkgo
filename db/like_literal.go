@@ -33,7 +33,7 @@ func (mq *ModelQuery) WhereLikeLiteral(field, literal string) *ModelQuery {
 // literalLikeSQL chooses the escape grammar together with the actual SQL
 // dialect. Returning a pattern alone would let callers omit the ESCAPE clause
 // or reuse a SQL Server bracket escape on a backend that rejects it.
-func literalLikeSQL(node PredicateNode, field string, builder Builder) (string, []interface{}, error) {
+func literalLikeSQL(node PredicateNode, field string, builder Builder, bind bool) (string, []interface{}, error) {
 	// Native drivers build an unquoted compatibility snapshot here, but consume
 	// the original literal node via PortableNodes rather than this SQL text.
 	dialect := ""
@@ -52,6 +52,10 @@ func literalLikeSQL(node PredicateNode, field string, builder Builder) (string, 
 	if !ok {
 		return "", nil, fmt.Errorf("%w: literal LIKE requires a string", ErrInvalidQuery)
 	}
+	clause := field + " LIKE ? ESCAPE '!'"
+	if !bind {
+		return clause, nil, nil
+	}
 	var pattern strings.Builder
 	pattern.Grow(len(literal))
 	for index := 0; index < len(literal); index++ {
@@ -61,5 +65,5 @@ func literalLikeSQL(node PredicateNode, field string, builder Builder) (string, 
 		}
 		pattern.WriteByte(character)
 	}
-	return field + " LIKE ? ESCAPE '!'", []interface{}{pattern.String()}, nil
+	return clause, []interface{}{pattern.String()}, nil
 }

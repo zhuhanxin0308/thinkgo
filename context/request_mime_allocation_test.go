@@ -3,6 +3,7 @@ package context
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -44,6 +45,42 @@ func TestRequestMIMEOverrideIsolationAndOrder(t *testing.T) {
 	third := newRequestForTest(t, secondRaw)
 	if third.Type() != "json" {
 		t.Fatalf("后续请求必须继续使用原始默认表，实际为 %q", third.Type())
+	}
+}
+
+// TestRequestMIMEBatchOrder 验证两种映射均按原始键的字典序应用，仍允许顺序注册显式覆盖。
+func TestRequestMIMEBatchOrder(t *testing.T) {
+	const report = "application/vnd.example.report"
+	const table = "application/vnd.example.table"
+	const oldReport = "application/vnd.example.old"
+	names := []string{"table", "report ", "report"}
+	definitions := map[string]string{"report": oldReport, "report ": report, "table": table}
+	for range 2 {
+		stringsOnly := make(map[string]string)
+		mixed := map[string]any{"bad": 1}
+		for _, name := range names {
+			value := definitions[name]
+			stringsOnly[name], mixed[name] = value, value
+		}
+		for _, input := range []any{stringsOnly, mixed} {
+			raw := httptest.NewRequest(http.MethodGet, "/", nil)
+			request := newRequestForTest(t, raw).MimeType(input)
+			for _, tc := range []struct{ accept, want string }{
+				{table + ", " + report, "report"}, {oldReport, ""}, {report, "report"}, {table, "table"},
+				{report + ", application/json", "json"},
+			} {
+				raw.Header.Set("Accept", tc.accept)
+				if got := request.Type(); got != tc.want {
+					t.Errorf("%T 顺序 %v，Accept=%q: 得到 %q，期望 %q", input, names, tc.accept, got, tc.want)
+				}
+			}
+			request.MimeType("report", oldReport)
+			raw.Header.Set("Accept", oldReport+", "+table)
+			if got := request.Type(); got != "report" {
+				t.Errorf("单项覆盖应保留批量注册的位置，得到 %q", got)
+			}
+		}
+		slices.Reverse(names)
 	}
 }
 

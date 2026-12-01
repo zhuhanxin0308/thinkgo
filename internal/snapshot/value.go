@@ -22,11 +22,25 @@ const MaxNodes = 65536
 // ErrUnsupportedValue 表示源值无法安全复制。
 var ErrUnsupportedValue = errors.New("数据无法安全复制")
 
+// ErrNodeLimit 表示剩余节点预算无法容纳本次复制，仍可按 ErrUnsupportedValue 分类。
+var ErrNodeLimit = fmt.Errorf("%w: 快照节点数超过上限", ErrUnsupportedValue)
+
 // CheckBudget 只判断直接成员的最小节点需求，不预扣预算；nil 表示调用方未设预算。
 func CheckBudget(remaining *int, required int) error {
 	if remaining != nil && *remaining < required {
-		return fmt.Errorf("%w: 快照节点数超过上限", ErrUnsupportedValue)
+		return ErrNodeLimit
 	}
+	return nil
+}
+
+func consumeNode(remaining *int) error {
+	if remaining == nil {
+		return nil
+	}
+	if err := CheckBudget(remaining, 1); err != nil {
+		return err
+	}
+	*remaining--
 	return nil
 }
 
@@ -81,7 +95,7 @@ func CopyAt(input interface{}, depth int, spans *Spans) (interface{}, error) {
 // CopyAtWithBudget 从指定深度和剩余节点预算复制分支。
 func CopyAtWithBudget(input interface{}, depth int, spans *Spans, remaining *int) (interface{}, error) {
 	if input == nil {
-		return nil, nil
+		return nil, consumeNode(remaining)
 	}
 	value := reflect.ValueOf(input)
 	copier := valueCopier{spans: spans, remaining: remaining}
@@ -94,11 +108,8 @@ func CopyAtWithBudget(input interface{}, depth int, spans *Spans, remaining *int
 }
 
 func (copier *valueCopier) copyValue(value reflect.Value, depth int, deepest *int) (reflect.Value, error) {
-	if copier.remaining != nil {
-		*copier.remaining--
-		if err := CheckBudget(copier.remaining, 0); err != nil {
-			return reflect.Value{}, err
-		}
+	if err := consumeNode(copier.remaining); err != nil {
+		return reflect.Value{}, err
 	}
 	if depth > MaxDepth {
 		return reflect.Value{}, fmt.Errorf("%w: 值嵌套过深", ErrUnsupportedValue)
@@ -190,8 +201,9 @@ func (copier *valueCopier) copyReference(value reflect.Value, depth int, deepest
 		entries := value.MapRange()
 		for entries.Next() {
 			key := entries.Key()
-			if !valueImmutable(key, depth+1, &branchDepth) {
-				return reflect.Value{}, fmt.Errorf("%w: %s 的键包含可变引用", ErrUnsupportedValue, typ)
+			// 每项的基础节点由值承担，复合键展开的后代仍与值共用预算。
+			if err := copier.checkImmutable(key, depth+1, &branchDepth); err != nil {
+				return reflect.Value{}, fmt.Errorf("%s 的键: %w", typ, err)
 			}
 			item, err := copier.copyValue(entries.Value(), depth+1, &branchDepth)
 			if err != nil {
@@ -235,8 +247,8 @@ func (copier *valueCopier) copyStruct(value reflect.Value, depth int, deepest *i
 	for index := range value.NumField() {
 		field := value.Field(index)
 		if !typ.Field(index).IsExported() {
-			if !valueImmutable(field, depth+1, deepest) {
-				return reflect.Value{}, fmt.Errorf("%w: %s.%s 为私有可变字段", ErrUnsupportedValue, typ, typ.Field(index).Name)
+			if err := copier.checkImmutableChild(field, depth+1, deepest); err != nil {
+				return reflect.Value{}, fmt.Errorf("%s.%s: %w", typ, typ.Field(index).Name, err)
 			}
 			hasPrivateFields = true
 			continue
@@ -261,9 +273,16 @@ func (copier *valueCopier) copyStruct(value reflect.Value, depth int, deepest *i
 	return withPrivate, nil
 }
 
-func valueImmutable(value reflect.Value, depth int, deepest *int) bool {
+func (copier *valueCopier) checkImmutableChild(value reflect.Value, depth int, deepest *int) error {
+	if err := consumeNode(copier.remaining); err != nil {
+		return err
+	}
+	return copier.checkImmutable(value, depth, deepest)
+}
+
+func (copier *valueCopier) checkImmutable(value reflect.Value, depth int, deepest *int) error {
 	if depth > MaxDepth {
-		return false
+		return fmt.Errorf("%w: 值嵌套过深", ErrUnsupportedValue)
 	}
 	*deepest = max(*deepest, depth)
 	switch value.Kind() {
@@ -271,32 +290,36 @@ func valueImmutable(value reflect.Value, depth int, deepest *int) bool {
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
-		return true
+		return nil
 	case reflect.Interface:
-		return value.IsNil() || valueImmutable(value.Elem(), depth+1, deepest)
+		if !value.IsNil() {
+			return copier.checkImmutableChild(value.Elem(), depth+1, deepest)
+		}
 	case reflect.Struct:
 		if value.Type() == reflect.TypeFor[time.Time]() {
-			return true
+			return nil
 		}
 		if structHasIdentity(value.Type()) {
-			return false
+			return fmt.Errorf("%w: %s 含有锁或资源状态", ErrUnsupportedValue, value.Type())
 		}
 		for index := range value.NumField() {
-			if !valueImmutable(value.Field(index), depth+1, deepest) {
-				return false
+			if err := copier.checkImmutableChild(value.Field(index), depth+1, deepest); err != nil {
+				return err
 			}
 		}
-		return true
 	case reflect.Array:
+		if err := CheckBudget(copier.remaining, value.Len()); err != nil {
+			return err
+		}
 		for index := range value.Len() {
-			if !valueImmutable(value.Index(index), depth+1, deepest) {
-				return false
+			if err := copier.checkImmutableChild(value.Index(index), depth+1, deepest); err != nil {
+				return err
 			}
 		}
-		return true
 	default:
-		return false
+		return fmt.Errorf("%w: %s 含有可变引用", ErrUnsupportedValue, value.Type())
 	}
+	return nil
 }
 
 func structHasIdentity(typ reflect.Type) bool {

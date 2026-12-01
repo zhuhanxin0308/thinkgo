@@ -45,6 +45,9 @@ func (app *App) registerApplicationServiceProvider(candidate, previous *applicat
 	lifecycle.registering++
 	lifecycle.lock.Unlock()
 	defer func() {
+		if !published {
+			candidate.releaseApplication()
+		}
 		lifecycle.lock.Lock()
 		if previous == nil && !published {
 			lifecycle.removeRegistrationLocked(existing)
@@ -60,7 +63,7 @@ func (app *App) registerApplicationServiceProvider(candidate, previous *applicat
 
 	if err := safeProviderRegister(candidate, app); err != nil {
 		wrapped := fmt.Errorf("应用服务 %T 注册失败: %w", candidate.service, err)
-		if previous == nil {
+		if previous == nil && err != errApplicationServiceOwned {
 			app.recordStartupError(wrapped)
 		}
 		return wrapped
@@ -125,6 +128,11 @@ func (app *App) publishApplicationService(candidate, previous *applicationServic
 	app.applicationServiceMu.Lock()
 	defer app.applicationServiceMu.Unlock()
 
+	if base := candidate.base; base != nil {
+		base.mu.Lock()
+		base.published = app
+		base.mu.Unlock()
+	}
 	identity, _ := identifyProvider(candidate)
 	lifecycle.identities[identity] = struct{}{}
 	existing.provider = candidate

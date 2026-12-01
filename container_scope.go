@@ -316,6 +316,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 			}
 			state.instances[abstract] = scopedInstance{value: instance, generation: registered.generation}
 		}
+		instance = active.instance
 		delete(state.building, key)
 		close(active.done)
 	}()

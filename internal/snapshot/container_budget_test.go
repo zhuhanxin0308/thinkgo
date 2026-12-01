@@ -30,3 +30,24 @@ func TestContainerBudgetBeforeCopy(t *testing.T) {
 		t.Fatal("副本内部应保留共享，且独立于原切片")
 	}
 }
+
+func TestBudgetChargesImmutableDescendants(t *testing.T) {
+	type leaf struct{ code int }
+	value := [2]leaf{{1}, {2}}
+	// 同一分支含数组、两个结构和两个整数；每项标量映射键沿用容器成员的基础成本。
+	for _, input := range []any{
+		struct{ Data [2]leaf }{value}, struct{ data [2]leaf }{value},
+		map[int][2]leaf{0: value}, map[[2]leaf]int{value: 0},
+	} {
+		const nodes = 6
+		budget := nodes - 1
+		if _, err := CopyAtWithBudget(input, 0, nil, &budget); !errors.Is(err, ErrNodeLimit) {
+			t.Errorf("%T 应因超预算拒绝: %v", input, err)
+		}
+		budget = nodes
+		got, err := CopyAtWithBudget(input, 0, nil, &budget)
+		if err != nil || budget != 0 || !reflect.DeepEqual(got, input) {
+			t.Errorf("%T 恰好达到预算应保持值与类型: 剩余=%d 错误=%v", input, budget, err)
+		}
+	}
+}

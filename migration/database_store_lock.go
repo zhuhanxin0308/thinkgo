@@ -115,9 +115,9 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 
 	safeSQLiteCommit := false
 	callbackReturned := false
-	// 只观察跨越本次 Runner 回调的 SQLite 写锁，装饰存储可在回调前后使用其它锁。
+	// 只观察跨越本次 Runner 回调的写锁，装饰存储可在回调前后使用其它锁。
 	observation, _ := ctx.Value(migrationResultKey{}).(*migrationResultObservation)
-	observe := observation != nil && !observation.returned.Load()
+	observe := !readOnly && observation != nil && !observation.returned.Load()
 	defer func() {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), migrationCleanupTimeout)
 		defer cancelCleanup()
@@ -127,8 +127,13 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 			commit = callbackReturned && safeSQLiteCommit
 		}
 		releaseErr := locker.Release(cleanupCtx, commit)
-		if sqlite, ok := locker.(*sqliteMigrationLocker); ok && observe && observation.returned.Load() && !sqlite.committed {
-			observation.unconfirmed.Store(true)
+		if observe && observation.returned.Load() {
+			if sqlite, ok := locker.(*sqliteMigrationLocker); ok && !sqlite.committed {
+				observation.outcome.Store(unconfirmedCommit)
+			} else {
+				// 其他方言逐目标提交，SQLite 则以实际 COMMIT 结局为准；解锁故障不撤销提交。
+				observation.outcome.CompareAndSwap(noObservedCommit, observedCommit)
+			}
 		}
 		if releaseErr != nil {
 			session.Invalidate()

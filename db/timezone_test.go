@@ -1,9 +1,54 @@
 package db
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/db/builder"
 )
+
+func TestPostgresWallClockGapThroughQueryTerminals(t *testing.T) {
+	// SQLite 提供可重复的 TIMESTAMP 驱动列元数据，读取路径使用真实的 PostgreSQL 构建器。
+	_, raw := newModelScanSQLite(t)
+	if _, err := raw.Exec("CREATE TABLE appointments (id INTEGER PRIMARY KEY, scheduled TIMESTAMP); INSERT INTO appointments VALUES (1,'2026-03-08 02:30:00')"); err != nil {
+		t.Fatal(err)
+	}
+	database := NewDB(&SQLConnection{DB: raw, Builder: &builder.Pgsql{}})
+	location := mustTimezoneLocation(t, "America/New_York")
+	database.SetLocation(location)
+	q := database.Table("appointments")
+	rows, err := q.Select()
+	if !errors.Is(err, ErrInvalidDatabaseRow) || len(rows) != 0 {
+		t.Errorf("Select 静默改写了空档时间：%v，%v", rows, err)
+	}
+	calls := 0
+	err = q.Each(func(map[string]any) bool { calls++; return true })
+	if !errors.Is(err, ErrInvalidDatabaseRow) || calls != 0 {
+		t.Errorf("Each 交付了非法时间：%d，%v", calls, err)
+	}
+	for _, fields := range [][]string{{"scheduled"}, {"scheduled", "id"}, {"id", "scheduled"}} {
+		values, err := q.Column(fields[0], fields[1:]...)
+		if !errors.Is(err, ErrInvalidDatabaseRow) || values != nil {
+			t.Errorf("Column %v 静默改写了空档时间：%v，%v", fields, values, err)
+		}
+	}
+	database.SetLocation(time.UTC)
+	value, err := q.Value("scheduled")
+	if err != nil || value.(time.Time).Format(time.DateTime) != "2026-03-08 02:30:00" {
+		t.Fatalf("UTC 对照未能保留源时间：%v，%v", value, err)
+	}
+	database.SetLocation(location)
+	for _, wall := range []string{"2026-03-08 01:30:00", "2026-03-08 03:30:00", "2026-11-01 01:30:00"} {
+		if _, err := raw.Exec("UPDATE appointments SET scheduled = ?", wall); err != nil {
+			t.Fatal(err)
+		}
+		value, err := q.Value("scheduled")
+		if err != nil || value.(time.Time).Format(time.DateTime) != wall || value.(time.Time).Location() != location {
+			t.Fatalf("可表示的本地日历时间 %s 应保留：%v，%v", wall, value, err)
+		}
+	}
+}
 
 // TestDatabaseImplicitTimezoneDefaultsToUTC 验证所有数据库隐式时间边界都不依赖宿主机 Local。
 func TestDatabaseImplicitTimezoneDefaultsToUTC(t *testing.T) {
@@ -255,10 +300,13 @@ func TestCloneScannedTimeUsesConfiguredLocation(t *testing.T) {
 		t.Fatalf("加载测试时区失败: %v", err)
 	}
 
-	value := cloneScannedValue(
+	value, err := cloneScannedValueWithDatabaseType(
 		time.Date(2026, time.July, 24, 16, 30, 0, 0, time.UTC),
-		location,
+		location, false, "",
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	converted, ok := value.(time.Time)
 	if !ok {
 		t.Fatalf("查询时间值类型错误: %T", value)
@@ -275,7 +323,10 @@ func TestPostgresNaiveTemporalScanKeepsWallClock(t *testing.T) {
 
 	for _, databaseType := range []string{"DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE"} {
 		t.Run(databaseType, func(t *testing.T) {
-			converted := cloneScannedValueWithDatabaseType(naive, location, true, databaseType)
+			converted, err := cloneScannedValueWithDatabaseType(naive, location, true, databaseType)
+			if err != nil {
+				t.Fatal(err)
+			}
 			actual, ok := converted.(time.Time)
 			if !ok || actual.Location() != location || actual.Format(DefaultTimeFormat) != "2026-07-25 00:30:00" {
 				t.Fatalf("PostgreSQL 无时区值被错误转换: type=%s value=%#v", databaseType, converted)
@@ -283,7 +334,10 @@ func TestPostgresNaiveTemporalScanKeepsWallClock(t *testing.T) {
 		})
 	}
 
-	absolute := cloneScannedValueWithDatabaseType(naive, location, true, "TIMESTAMPTZ")
+	absolute, err := cloneScannedValueWithDatabaseType(naive, location, true, "TIMESTAMPTZ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	actual, ok := absolute.(time.Time)
 	if !ok || !actual.Equal(naive) || actual.Location() != location {
 		t.Fatalf("PostgreSQL 有时区值不应按墙上时间处理: %#v", absolute)

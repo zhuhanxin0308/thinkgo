@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 )
 
 const defaultStatementCacheCapacity = 128
@@ -616,11 +618,10 @@ func walkSQLRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallClock b
 		}
 		entry := make(map[string]interface{}, len(columns))
 		for index, column := range columns {
-			databaseType := ""
-			if index < len(columnTypes) && columnTypes[index] != nil {
-				databaseType = columnTypes[index].DatabaseTypeName()
+			entry[column], err = cloneScannedColumnValue(values[index], columnTypes, index, location, naiveTimeAsWallClock)
+			if err != nil {
+				return fmt.Errorf("读取列 %q 失败: %w", column, err)
 			}
-			entry[column] = cloneScannedValueWithDatabaseType(values[index], location, naiveTimeAsWallClock, databaseType)
 		}
 		if !callback(entry) {
 			break
@@ -686,8 +687,14 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 			if err := rows.Scan(scanArgs...); err != nil {
 				return nil, err
 			}
-			fieldValue := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
-			keyValue := cloneScannedColumnValue(values[keyIndex], columnTypes, keyIndex, location, naiveTimeAsWallClock)
+			fieldValue, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
+			if err != nil {
+				return nil, fmt.Errorf("读取列 %q 失败: %w", field, err)
+			}
+			keyValue, err := cloneScannedColumnValue(values[keyIndex], columnTypes, keyIndex, location, naiveTimeAsWallClock)
+			if err != nil {
+				return nil, fmt.Errorf("读取列 %q 失败: %w", key, err)
+			}
 			if keyValue == nil {
 				return nil, fmt.Errorf("%w: 第 %d 行缺少 key 或目标字段", ErrInvalidDatabaseRow, rowIndex)
 			}
@@ -715,7 +722,11 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 		if err := rows.Scan(scanArgs...); err != nil {
 			return nil, err
 		}
-		resultList = append(resultList, cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock))
+		value, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
+		if err != nil {
+			return nil, fmt.Errorf("读取列 %q 失败: %w", field, err)
+		}
+		resultList = append(resultList, value)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -724,7 +735,7 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 }
 
 // cloneScannedColumnValue 复用统一的时间和二进制转换规则，并只读取当前列的元数据。
-func cloneScannedColumnValue(value interface{}, columnTypes []*sql.ColumnType, index int, location *time.Location, naiveTimeAsWallClock bool) interface{} {
+func cloneScannedColumnValue(value interface{}, columnTypes []*sql.ColumnType, index int, location *time.Location, naiveTimeAsWallClock bool) (interface{}, error) {
 	databaseType := ""
 	if index < len(columnTypes) && columnTypes[index] != nil {
 		databaseType = columnTypes[index].DatabaseTypeName()
@@ -772,26 +783,19 @@ func findSQLResultColumnIndex(columns []string, field string, oracleDialect bool
 	return -1, false
 }
 
-func cloneScannedValue(value interface{}, location *time.Location) interface{} {
-	return cloneScannedValueWithDatabaseType(value, location, false, "")
-}
-
 // cloneScannedValueWithDatabaseType 按数据库列类型转换时间结果，保留无时区字段的墙上时间。
-func cloneScannedValueWithDatabaseType(value interface{}, location *time.Location, naiveTimeAsWallClock bool, databaseType string) interface{} {
+func cloneScannedValueWithDatabaseType(value interface{}, location *time.Location, naiveTimeAsWallClock bool, databaseType string) (interface{}, error) {
 	if location == nil {
 		location = time.UTC
 	}
 	if timestamp, ok := value.(time.Time); ok {
 		if naiveTimeAsWallClock && isPostgresWallClockType(databaseType) {
-			return time.Date(
-				timestamp.Year(), timestamp.Month(), timestamp.Day(),
-				timestamp.Hour(), timestamp.Minute(), timestamp.Second(), timestamp.Nanosecond(), location,
-			)
+			return contract.WallClockTime(timestamp, location)
 		}
-		return timestamp.In(location)
+		return timestamp.In(location), nil
 	}
 	// Rows.Scan 到 *interface{} 时，database/sql 已交付独立的字节切片，并保留空 BLOB。
-	return value
+	return value, nil
 }
 
 func isPostgresWallClockType(databaseType string) bool {
