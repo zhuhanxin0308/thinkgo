@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/envkey"
 )
 
 // CommandContext 构造带安全工具链环境的 go 子进程命令。
@@ -60,10 +62,10 @@ func prepareEnv(baseEnv []string, goVersion func() string) []string {
 			result = append(result, entry)
 			continue
 		}
-		if strings.EqualFold(key, "GOWORK") {
+		if envkey.Matches(key, "GOWORK") {
 			continue
 		}
-		if replaceToolchain && strings.EqualFold(key, "GOTOOLCHAIN") {
+		if replaceToolchain && envkey.Matches(key, "GOTOOLCHAIN") {
 			continue
 		}
 		result = append(result, entry)
@@ -78,10 +80,10 @@ func prepareEnv(baseEnv []string, goVersion func() string) []string {
 func lookupEnv(env []string, name string) (string, bool) {
 	found := false
 	value := ""
-	// 同名环境变量按系统惯例以后出现者为准，跨平台统一不区分大小写匹配键名。
+	// 子进程环境中同名键以后出现者为准，是否区分大小写由平台决定。
 	for _, entry := range env {
 		key, current, hasValue := strings.Cut(entry, "=")
-		if hasValue && strings.EqualFold(key, name) {
+		if hasValue && envkey.Matches(key, name) {
 			value = current
 			found = true
 		}

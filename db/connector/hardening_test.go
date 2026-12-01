@@ -105,13 +105,11 @@ func TestMysqlRejectsDangerousDriverFlags(t *testing.T) {
 
 // TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults 验证 SQLite 参数不会通过字符串拼接串改。
 func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
-	dsn, _, err := buildSqliteDSN(db.Config{
+	config := db.Config{
 		Database: "runtime/app data.db",
 		Params:   map[string]string{"cache": "shared&mode=memory"},
-	})
-	if err != nil {
-		t.Fatalf("构造 SQLite DSN 失败: %v", err)
 	}
+	dsn := buildSqliteDSN(config, config.Database)
 	parsed, err := url.Parse("file:" + dsn)
 	if err != nil {
 		t.Fatalf("解析 SQLite DSN 失败: %v", err)
@@ -123,7 +121,7 @@ func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
 	if query.Get("cache") != "shared&mode=memory" {
 		t.Fatalf("SQLite 参数值未正确转义: %q", query.Get("cache"))
 	}
-	if _, _, err := buildSqliteDSN(db.Config{Database: "file:test.db?mode=memory"}); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
+	if _, err := (&Sqlite{}).Connect(db.Config{Database: "file:test.db?mode=memory"}); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
 		t.Fatalf("原始 URI 路径应被拒绝，实际为 %v", err)
 	}
 }
@@ -131,7 +129,7 @@ func TestSqliteDSNEncodesParametersAndEnablesSafetyDefaults(t *testing.T) {
 // TestPrepareSqliteFileCreatesPrivateRegularFile 验证 SQLite 不跟随符号链接且使用私有权限。
 func TestPrepareSqliteFileCreatesPrivateRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
-	created, err := prepareSqliteFile(path)
+	_, created, err := prepareSqliteFile(path)
 	if err != nil || created == nil {
 		t.Fatalf("创建 SQLite 文件失败: created=%v err=%v", created, err)
 	}
@@ -149,9 +147,42 @@ func TestPrepareSqliteFileCreatesPrivateRegularFile(t *testing.T) {
 	}
 	link := filepath.Join(filepath.Dir(path), "link.db")
 	if err := os.Symlink(target, link); err == nil {
-		if _, err := prepareSqliteFile(link); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
+		if _, _, err := prepareSqliteFile(link); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
 			t.Fatalf("SQLite 符号链接应被拒绝，实际为 %v", err)
 		}
+	}
+}
+
+// Unix 只要求可写且可遍历父目录即可创建已知文件，SQLite 配置不应要求列出目录。
+func TestSQLiteCreatesKnownRelativeFileWithoutDirectoryListing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不使用 Unix 目录权限位")
+	}
+	t.Chdir(t.TempDir())
+	const directory = "private"
+	if err := os.Mkdir(directory, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(directory, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := os.ReadDir(directory); err == nil {
+		t.Skip("当前用户能够绕过目录读取权限")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "orders.db")
+	resolved, created, err := prepareSqliteFile(path)
+	if err != nil || created == nil || created.Mode().Perm() != 0o600 {
+		t.Fatalf("相对路径应在不可列举的父目录中创建私有文件：%v，%v", created, err)
+	}
+	if err := removeCreatedSqliteFile(resolved, created); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("按身份清理新文件后仍能访问它：%v", err)
 	}
 }
 

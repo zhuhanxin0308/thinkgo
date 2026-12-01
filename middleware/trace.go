@@ -15,6 +15,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/debug"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
 	frameworkVersion "github.com/zhuhanxin0308/thinkgo/v3/version"
 )
 
@@ -180,9 +181,11 @@ func (t *Trace) Handle(req *context.Request, next func(*context.Request) *contex
 	info["req_uri"] = req.Url()
 	info["req_ip"] = req.Ip()
 
-	output := buildDebugBar(info)
+	var output string
 	if traceType == "console" {
 		output = buildConsoleTrace(info)
+	} else {
+		output = buildDebugBar(info)
 	}
 	resp.Header("Content-Type", resp.GetHeader("Content-Type")).
 		Content(content[:position] + output + content[position:])
@@ -240,14 +243,12 @@ func shouldSkipTraceOutput(req *context.Request, resp *context.Response) bool {
 	if req.IsAjax() || strings.Contains(strings.ToLower(req.ContentType()), "json") {
 		return true
 	}
-	return !isHTMLResponse(resp)
+	return !isHTMLResponse(resp) || httpheader.RequiresOriginalRepresentation(resp.Headers())
 }
 
 func buildConsoleTrace(info map[string]interface{}) string {
-	encoded, err := json.Marshal(info)
-	if err != nil {
-		encoded = []byte(`{"error":"trace encode failed"}`)
-	}
+	encoded := marshalConsoleTraceFields(info)
+	encoded = quoteConsoleUnsafeIntegers(encoded)
 	// JSON 编码默认转义 HTML 字符，数据块不能提前闭合；执行逻辑只由同源外部脚本提供。
 	return "\n<script type=\"application/json\" id=\"tg-trace-data\">" + string(encoded) +
 		"</script>\n<script src=\"" + traceScriptPath + "\"></script>\n"
@@ -258,7 +259,7 @@ func isHTMLResponse(resp *context.Response) bool {
 	if resp == nil {
 		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(resp.Headers().Get("Content-Type"))
+	mediaType, _, err := mime.ParseMediaType(resp.GetHeader("Content-Type"))
 	return err == nil && strings.EqualFold(mediaType, "text/html")
 }
 

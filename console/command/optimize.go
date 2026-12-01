@@ -17,6 +17,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
 	frameworkContext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 	frameworkRoute "github.com/zhuhanxin0308/thinkgo/v3/route"
 )
 
@@ -64,7 +65,7 @@ func (command *OptimizeConfig) Configure() {
 }
 
 // Execute 将最终配置快照写入 runtime/config.json。
-func (command *OptimizeConfig) Execute(input *console.Input, output *console.Output) error {
+func (command *OptimizeConfig) Execute(input *console.Input, output *console.Output) (returnErr error) {
 	if command == nil || command.App == nil {
 		return framework.ErrNilApplication
 	}
@@ -83,6 +84,18 @@ func (command *OptimizeConfig) Execute(input *console.Input, output *console.Out
 		}
 	}
 	runtimeBase := command.App.ProjectRuntimePath()
+	// 先暂存所有可读取的缓存，避免子应用配置超限时部分发布，也避免将所有应用的正文常驻内存。
+	staging, err := os.MkdirTemp("", "thinkgo-config-cache-*")
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, os.RemoveAll(staging)) }()
+	stagingRoot, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	// 所有暂存读写都绑定到本次专属目录，关闭目录句柄后才移除临时树。
+	defer func() { returnErr = errors.Join(returnErr, stagingRoot.Close()) }()
 	for _, currentDirectory := range directories {
 		snapshot, err := optimizedConfigSnapshot(command.App, currentDirectory)
 		if err != nil {
@@ -93,6 +106,18 @@ func (command *OptimizeConfig) Execute(input *console.Input, output *console.Out
 			return fmt.Errorf("序列化配置缓存失败: %w", err)
 		}
 		content = append(content, '\n')
+		if _, err := configjson.ReadFile(content); err != nil {
+			return fmt.Errorf("校验应用 %q 配置缓存失败: %w", currentDirectory, err)
+		}
+		if err := stagingRoot.WriteFile(currentDirectory+".json", content, 0o600); err != nil {
+			return fmt.Errorf("暂存应用 %q 配置缓存失败: %w", currentDirectory, err)
+		}
+	}
+	for _, currentDirectory := range directories {
+		content, err := stagingRoot.ReadFile(currentDirectory + ".json")
+		if err != nil {
+			return fmt.Errorf("读取应用 %q 暂存配置失败: %w", currentDirectory, err)
+		}
 		target := filepath.Join(runtimeBase, currentDirectory, "config.json")
 		if err := writeRuntimeFileAtomicallyWithMode(command.App, runtimeBase, target, content, 0o600); err != nil {
 			return fmt.Errorf("写入应用 %q 配置缓存失败: %w", currentDirectory, err)

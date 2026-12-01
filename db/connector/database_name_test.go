@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,7 +28,7 @@ func TestPostgresDriverPreservesDatabaseName(t *testing.T) {
 func TestSQLiteFailureCleanupSkipsReplacedFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "orders.db")
-	created, err := prepareSqliteFile(path)
+	_, created, err := prepareSqliteFile(path)
 	if err != nil || created == nil {
 		t.Fatalf("预创建失败：%v", err)
 	}
@@ -126,5 +127,56 @@ func TestSQLitePreparedPathMatchesDriverFile(t *testing.T) {
 	defer reopened.Close()
 	if count, err := reopened.Table("orders").Count(); err != nil || count != 0 {
 		t.Fatalf("预创建路径与驱动持久化文件不同：%d, %v", count, err)
+	}
+}
+
+// 连接池在工作目录变化后打开第二条物理连接，仍须查询初始化时选择的普通文件。
+func TestSQLitePoolKeepsRelativeFileAfterDirectoryChange(t *testing.T) {
+	for _, name := range []string{"ordinary", "tenant?blue"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if strings.Contains(name, "?") {
+				if runtime.GOOS == "windows" {
+					t.Skip("Windows 文件名不支持问号")
+				}
+				dir = filepath.Join(dir, name)
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Chdir(dir)
+			// 普通路径的 SQLite URI 参数原本不会交给 SQLite 原生 URI 解析器。
+			config := db.Config{Database: "orders.db", MaxOpenConns: 2, MaxIdleConns: 1, Params: map[string]string{"mode": "memory"}}
+			connection, err := (&Sqlite{}).Connect(config)
+			if err != nil {
+				if strings.Contains(err.Error(), "requires cgo") || strings.Contains(err.Error(), "CGO_ENABLED=0") {
+					t.Skipf("SQLite 文件集成需要 CGO：%v", err)
+				}
+				t.Fatal(err)
+			}
+			database := db.NewDB(connection)
+			t.Cleanup(func() { _ = database.Close() })
+			settings, err := database.Query("PRAGMA foreign_keys")
+			if err != nil || len(settings) != 1 || settings[0]["foreign_keys"] != int64(1) {
+				t.Fatalf("文件路径中的问号干扰了驱动参数：%v，%v", settings, err)
+			}
+			if _, err := database.Execute("CREATE TABLE orders(id INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			reserved, err := connection.(*db.SQLConnection).DB.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reserved.Close()
+			second := t.TempDir()
+			t.Chdir(second)
+			count, err := database.Table("orders").Count()
+			if err != nil || count != 0 {
+				t.Fatalf("新池连接未复用原工作目录的数据库：%d，%v", count, err)
+			}
+			if _, err := os.Lstat(filepath.Join(second, "orders.db")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("切换目录后意外生成另一份文件：%v", err)
+			}
+		})
 	}
 }

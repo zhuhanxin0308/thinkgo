@@ -2,11 +2,81 @@ package exception
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
 )
+
+type renderCallback func(http.ResponseWriter) error
+
+func (renderCallback) Report(any) {}
+
+func (render renderCallback) Render(w http.ResponseWriter, _ *http.Request, _ any) error {
+	return render(w)
+}
+
+func TestRenderResponseCommitsFinalHeadersAfterHints(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		hints []int
+	}{
+		{"直接提交", nil},
+		{"提前提示", []int{http.StatusEarlyHints}},
+		{"多个临时状态", []int{http.StatusProcessing, http.StatusEarlyHints}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := RenderResponse(renderCallback(func(w http.ResponseWriter) error {
+				w.Header().Set("Link", "</pending.css>")
+				for _, hint := range test.hints {
+					w.WriteHeader(hint)
+				}
+				w.Header().Del("Link")
+				w.Header().Set("X-Order", "final")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				w.Header().Set("X-Order", "late")
+				_, err := io.WriteString(w, "invalid order")
+				return err
+			}), nil, "订单错误")
+			if err != nil || response.GetStatus() != http.StatusUnprocessableEntity || string(response.GetBody()) != "invalid order" ||
+				response.GetHeader("Link") != "" || response.GetHeader("X-Order") != "final" {
+				t.Fatalf("最终响应错误：状态=%d，头=%v，正文=%q，错误=%v", response.GetStatus(), response.Headers(), response.GetBody(), err)
+			}
+		})
+	}
+}
+
+func TestRenderResponseImplicitFinalAndProtocolSwitch(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		render renderCallback
+		want   int
+	}{
+		{"仅有临时状态", func(w http.ResponseWriter) error {
+			w.WriteHeader(http.StatusEarlyHints)
+			return nil
+		}, http.StatusOK},
+		{"刷新提交默认状态", func(w http.ResponseWriter) error {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.(http.Flusher).Flush()
+			w.WriteHeader(http.StatusConflict)
+			return nil
+		}, http.StatusOK},
+		{"内存响应不支持协议升级", func(w http.ResponseWriter) error {
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			w.WriteHeader(http.StatusConflict)
+			return nil
+		}, http.StatusInternalServerError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := RenderResponse(test.render, nil, "订单错误")
+			if err != nil || response.GetStatus() != test.want {
+				t.Fatalf("状态=%d，期望=%d，错误=%v", response.GetStatus(), test.want, err)
+			}
+		})
+	}
+}
 
 type failingResponseHandler struct {
 	reports int

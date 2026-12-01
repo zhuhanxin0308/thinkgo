@@ -75,7 +75,7 @@ func TestPrepareSqliteFileHandlesExistingAndInvalidTargets(t *testing.T) {
 	if err := os.WriteFile(regular, []byte("db"), 0o600); err != nil {
 		t.Fatalf("创建已有 SQLite 文件失败: %v", err)
 	}
-	created, err := prepareSqliteFile(regular)
+	_, created, err := prepareSqliteFile(regular)
 	if err != nil || created != nil {
 		t.Fatalf("已有 SQLite 文件不应重复创建: created=%v err=%v", created, err)
 	}
@@ -83,11 +83,11 @@ func TestPrepareSqliteFileHandlesExistingAndInvalidTargets(t *testing.T) {
 	if err := os.Mkdir(directory, 0o700); err != nil {
 		t.Fatalf("创建 SQLite 目录失败: %v", err)
 	}
-	if _, err := prepareSqliteFile(directory); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
+	if _, _, err := prepareSqliteFile(directory); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
 		t.Fatalf("SQLite 目录路径应被拒绝: %v", err)
 	}
 	missingParent := filepath.Join(t.TempDir(), "missing", "app.db")
-	if _, err := prepareSqliteFile(missingParent); err == nil {
+	if _, _, err := prepareSqliteFile(missingParent); err == nil {
 		t.Fatal("SQLite 父目录不存在时应返回创建错误")
 	}
 }
