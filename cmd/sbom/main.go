@@ -276,13 +276,14 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 	components := make([]component, 0, len(modules))
 	componentReferences := make(map[string]string, len(modules))
 	selectedVersions := make(map[string]string, len(modules))
-	mainModulePath := ""
+	var mainModule moduleInfo
 	for _, module := range modules {
 		if module.Main {
-			if mainModulePath != "" {
+			if mainModule.Path != "" {
 				return bom{}, errors.New("模块清单包含多个主模块")
 			}
-			mainModulePath = strings.TrimSpace(module.Path)
+			mainModule = module
+			mainModule.Path = strings.TrimSpace(module.Path)
 			continue
 		}
 		current, err := moduleComponent(module)
@@ -293,7 +294,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 		componentReferences[strings.TrimSpace(module.Path)] = current.BomRef
 		selectedVersions[strings.TrimSpace(module.Path)] = strings.TrimSpace(module.Version)
 	}
-	if mainModulePath == "" {
+	if mainModule.Path == "" {
 		return bom{}, errors.New("模块清单缺少主模块")
 	}
 	sort.Slice(components, func(left, right int) bool {
@@ -316,7 +317,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 			continue
 		}
 		parentReference := ""
-		if parentPath == mainModulePath && parentVersion == "" {
+		if parentPath == mainModule.Path && parentVersion == "" {
 			parentReference = rootReference
 		} else if selectedVersions[parentPath] == parentVersion {
 			parentReference = componentReferences[parentPath]
@@ -350,7 +351,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 			Name:     moduleName,
 			Version:  version,
 			PURL:     rootReference,
-			Licenses: []licenseChoice{{License: license{ID: "Apache-2.0"}}},
+			Licenses: rootModuleLicenses(mainModule),
 		}, Timestamp: time.Now().UTC().Format(time.RFC3339)},
 		Components:   components,
 		Dependencies: dependencies,
