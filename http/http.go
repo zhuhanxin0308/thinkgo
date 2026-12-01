@@ -504,7 +504,8 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	if state.req == nil {
 		defer state.task.Release()
 	}
-	boundedEnd := h.requestEndRequiresSupervisor(state)
+	endPlan := h.requestEndPlan()
+	boundedEnd := h.requestEndRequiresSupervisor(state, endPlan)
 	endContext := stdcontext.Background()
 	cancelEnd := func() {}
 	if boundedEnd {
@@ -542,7 +543,7 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}()
 	// 异常渲染、响应提交和访问日志都可能调用扩展；先登记收尾，再执行这些步骤。
 	defer func() {
-		requestErr = errors.Join(requestErr, h.endServedRequest(endContext, state, boundedEnd))
+		requestErr = errors.Join(requestErr, h.endServedRequest(endContext, state, boundedEnd, endPlan))
 	}()
 	if recovered != nil && recovered != http.ErrAbortHandler {
 		requestErr = fmt.Errorf("HTTP 请求 panic: %v", recovered)
@@ -617,7 +618,7 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}
 }
 
-func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestServeState, boundedEnd bool) error {
+func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestServeState, boundedEnd bool, plan event.TerminalPlan) error {
 	terminatorResponse := state.response
 	// 文件、流和提交钩子都可能在 Send 内改变最终状态，结束阶段统一使用真实传输结果。
 	if terminatorResponse != nil && state.statusWriter.Written() {
@@ -631,10 +632,11 @@ func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestSer
 		return nil
 	}
 	if boundedEnd {
-		if err := h.endWithContext(endContext, terminatorResponse); err != nil {
+		// ServeHTTP 在进入本函数前已选择实际应用，保持该宿主捕获的计划与资源归属一致。
+		if err := h.endRequestContext(endContext, terminatorResponse, h.takeRequestEndState(terminatorResponse), plan); err != nil {
 			return errors.Join(err, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err))
 		}
-	} else if err := h.endRequestInline(terminatorResponse); err != nil {
+	} else if err := h.endRequestInline(terminatorResponse, plan); err != nil {
 		return errors.Join(err, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", err))
 	}
 	return nil

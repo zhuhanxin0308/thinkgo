@@ -743,17 +743,6 @@ func (host *nativeApplicationHost) run(request *fwcontext.Request) (*fwcontext.R
 	return response, true
 }
 
-func (host *nativeApplicationHost) endWithContext(
-	ctx stdcontext.Context,
-	response *fwcontext.Response,
-) (bool, error) {
-	handler := host.takeEndHandler(response)
-	if handler == nil {
-		return false, nil
-	}
-	return true, handler.endWithContext(ctx, response)
-}
-
 func (host *nativeApplicationHost) endAndReport(response *fwcontext.Response) bool {
 	handler := host.takeEndHandler(response)
 	if handler == nil {

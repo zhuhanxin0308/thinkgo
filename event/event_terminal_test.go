@@ -34,7 +34,7 @@ func (listener *terminalContextListener) HandleContext(ctx context.Context, curr
 
 // 终止监听器即使连续异常退出，也要在原协程按序收尾，监督入口须在最后一项完成后发布结果。
 func TestTerminalDispatchContinuesAfterGoexit(t *testing.T) {
-	for _, mode := range []string{"serial", "supervised"} {
+	for _, mode := range []string{"serial", "supervised", "plan"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -70,7 +70,14 @@ func TestTerminalDispatchContinuesAfterGoexit(t *testing.T) {
 				go func() {
 					defer close(finished)
 					end := NewHttpEndEvent(http.StatusOK)
-					if mode == "serial" {
+					if mode == "plan" {
+						plan, err := dispatcher.PlanTerminal(EventHttpEnd)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						result = plan.DispatchSerialContext(cleanup.WithTerminalResult(ctx, &result), end)
+					} else if mode == "serial" {
 						result = dispatcher.DispatchTerminalSerialContext(ctx, end)
 					} else {
 						result = dispatcher.DispatchTerminalContext(ctx, end)
@@ -97,7 +104,7 @@ func TestTerminalDispatchContinuesAfterGoexit(t *testing.T) {
 				if returned != (mode == "supervised") {
 					t.Errorf("原调用协程的退出语义改变：returned=%t", returned)
 				}
-				if mode == "supervised" && (!errors.Is(result, cleanup.ErrAborted) || !errors.Is(result, ErrEventCallbackPanic) ||
+				if mode != "serial" && (!errors.Is(result, cleanup.ErrAborted) || !errors.Is(result, ErrEventCallbackPanic) ||
 					!errors.Is(result, firstErr) || !errors.Is(result, lastErr)) {
 					t.Errorf("监督结果缺少监听器的失败原因：%v", result)
 				}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,39 +10,68 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type publicationCandidate struct {
-	ID      int
-	ready   chan<- struct{}
-	release <-chan struct{}
+	ID   int
+	wait func()
 }
 
 func (candidate publicationCandidate) MarshalJSON() ([]byte, error) {
-	candidate.ready <- struct{}{}
-	<-candidate.release
+	candidate.wait()
 	return json.Marshal(map[string]int{"id": candidate.ID})
+}
+
+func runPublicationCandidates(ctx context.Context, writers int, publish func(int, func()) error) ([]error, error) {
+	const barrierTimeout = 15 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, barrierTimeout)
+	defer cancel()
+	ready, release := make(chan struct{}, writers), make(chan struct{})
+	completed := make(chan error, writers)
+	results := make([]error, writers)
+	var workers sync.WaitGroup
+	for index := range results {
+		workers.Go(func() {
+			results[index] = publish(index, func() {
+				ready <- struct{}{}
+				<-release
+			})
+			completed <- results[index]
+		})
+	}
+	defer func() {
+		close(release)
+		workers.Wait()
+	}()
+	for range writers {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		select {
+		case <-ready:
+		case err := <-completed:
+			if err == nil {
+				err = errors.New("发布候选在到达同步点前已结束")
+			}
+			return results, err
+		case <-ctx.Done():
+			return results, ctx.Err()
+		}
+	}
+	return results, nil
 }
 
 // TestWriteJSONConcurrentPublication 验证真实公开写入路径只发布一份完整候选。
 func TestWriteJSONConcurrentPublication(t *testing.T) {
 	const writers = 16
 	output := filepath.Join(t.TempDir(), "bom.json")
-	ready, release := make(chan struct{}, writers), make(chan struct{})
-	results := make([]error, writers)
-	var wait sync.WaitGroup
-	for index := range results {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			results[index] = writeJSON(output, publicationCandidate{ID: index, ready: ready, release: release})
-		}()
+	results, barrierErr := runPublicationCandidates(t.Context(), writers, func(index int, wait func()) error {
+		return writeJSON(output, publicationCandidate{ID: index, wait: wait})
+	})
+	if barrierErr != nil {
+		t.Fatal(barrierErr)
 	}
-	for range writers {
-		<-ready
-	}
-	close(release)
-	wait.Wait()
 	winner := -1
 	for index, err := range results {
 		if err == nil {
@@ -92,25 +122,20 @@ func TestWriteJSONPreservesDanglingSymlink(t *testing.T) {
 // TestCompletedSBOMCandidatesPublishExclusively 在两份候选均写完后同时发布，恰好一方成功。
 func TestCompletedSBOMCandidatesPublishExclusively(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "bom.json")
-	ready, release := make(chan struct{}, 2), make(chan struct{})
-	results := make(chan error, 2)
-	for index := range 2 {
-		go func() {
-			results <- writeJSONWithPublisher(output, map[string]int{"id": index}, func(source, target string) error {
-				content, err := os.ReadFile(source)
-				if err != nil || !json.Valid(content) {
-					t.Errorf("同步点之前候选尚未写完: %v", err)
-				}
-				ready <- struct{}{}
-				<-release
-				return os.Link(source, target)
-			})
-		}()
+	results, barrierErr := runPublicationCandidates(t.Context(), 2, func(index int, wait func()) error {
+		return writeJSONWithPublisher(output, map[string]int{"id": index}, func(source, target string) error {
+			content, err := os.ReadFile(source)
+			if err != nil || !json.Valid(content) {
+				t.Errorf("同步点之前候选尚未写完: %v", err)
+			}
+			wait()
+			return os.Link(source, target)
+		})
+	})
+	if barrierErr != nil {
+		t.Fatal(barrierErr)
 	}
-	<-ready
-	<-ready
-	close(release)
-	first, second := <-results, <-results
+	first, second := results[0], results[1]
 	if first != nil && second != nil || first == nil && second == nil {
 		t.Fatalf("排他发布必须恰好一方成功: %v %v", first, second)
 	}
@@ -118,6 +143,51 @@ func TestCompletedSBOMCandidatesPublishExclusively(t *testing.T) {
 		t.Fatalf("失败方必须报告输出存在: %v %v", first, second)
 	}
 	assertNoSBOMTemporaryFiles(t, output)
+}
+
+// 提前失败的发布者不会到达屏障；已就绪的候选仍须退出并清理临时文件。
+func TestPublicationCandidatesReportEarlyFilesystemFailure(t *testing.T) {
+	for _, someReady := range []bool{false, true} {
+		dir := t.TempDir()
+		blocked := filepath.Join(dir, "普通文件")
+		if err := os.WriteFile(blocked, []byte("已有产物"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output := filepath.Join(dir, "ok.json")
+		ready := make(chan struct{})
+		results, barrierErr := runPublicationCandidates(t.Context(), 2, func(index int, wait func()) error {
+			if someReady && index == 0 {
+				return writeJSON(output, publicationCandidate{ID: index, wait: func() {
+					close(ready)
+					wait()
+				}})
+			}
+			if someReady {
+				<-ready
+			}
+			return writeJSON(filepath.Join(blocked, "bom.json"), index)
+		})
+		var pathErr *os.PathError
+		if !errors.As(barrierErr, &pathErr) || pathErr.Path != blocked || !errors.As(results[1], &pathErr) {
+			t.Fatalf("屏障应报告候选的原始文件系统错误：%v，结果 %v", barrierErr, results)
+		}
+		if someReady && results[0] != nil {
+			t.Fatalf("已到达屏障的候选未完成：%v", results[0])
+		}
+		assertNoSBOMTemporaryFiles(t, output)
+	}
+}
+
+func TestPublicationCandidatesHonorCanceledBarrier(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := runPublicationCandidates(ctx, 1, func(_ int, wait func()) error {
+		wait()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消后仍等待发布：%v", err)
+	}
 }
 
 func assertNoSBOMTemporaryFiles(t *testing.T, output string) {

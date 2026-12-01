@@ -49,7 +49,7 @@ func TestJSONTimeEmbeddedValues(t *testing.T) {
 		{"指向外层结构", &auditRecord{local, at}, &auditRecord{utc, at.UTC()}},
 		{"集合值", []auditEnvelope{local}, []auditEnvelope{utc}},
 		{"映射值", map[string]auditEnvelope{"a": local}, map[string]auditEnvelope{"a": utc}},
-		{"显式命名嵌入", tagged{local.auditTimestamps}, tagged{utc.auditTimestamps}},
+		{"显式命名嵌入", tagged(local), tagged(utc)},
 		{"同名字段遮蔽", shadowed{local.auditTimestamps, "override"}, shadowed{local.auditTimestamps, "override"}},
 		{"忽略整个嵌入", omitted{local.auditTimestamps, at}, omitted{local.auditTimestamps, at.UTC()}},
 		{"公开匿名指针", withExportedPointer{&ExportedAuditTimes{at}}, withExportedPointer{&ExportedAuditTimes{at.UTC()}}},

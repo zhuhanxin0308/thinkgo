@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -201,9 +203,7 @@ func listModulesAt(directory string) ([]moduleInfo, error) {
 }
 
 func executeGoList(commandContext context.Context, directory string) ([]byte, error) {
-	command := gotool.CommandContext(commandContext, "list", "-m", "-json", "all")
-	command.Dir = directory
-	return command.CombinedOutput()
+	return goMetadataOutput(commandContext, directory, "list", "-m", "-json", "all")
 }
 
 func listModuleGraphAt(directory string) ([]moduleGraphEdge, error) {
@@ -244,9 +244,19 @@ func listModuleGraphAt(directory string) ([]moduleGraphEdge, error) {
 }
 
 func executeGoModGraph(commandContext context.Context, directory string) ([]byte, error) {
-	command := gotool.CommandContext(commandContext, "mod", "graph")
+	return goMetadataOutput(commandContext, directory, "mod", "graph")
+}
+
+// 成功时只交付机器可读的 stdout；失败时保留退出原因和 Go 写到 stderr 的诊断。
+func goMetadataOutput(commandContext context.Context, directory string, args ...string) ([]byte, error) {
+	command := gotool.CommandContext(commandContext, args...)
 	command.Dir = directory
-	return command.CombinedOutput()
+	output, err := command.Output()
+	var failure *exec.ExitError
+	if errors.As(err, &failure) {
+		return failure.Stderr, err
+	}
+	return output, err
 }
 
 func buildBOM(moduleName, version string, modules []moduleInfo, graph []moduleGraphEdge) (bom, error) {
@@ -292,7 +302,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 		}
 		return components[left].PURL < components[right].PURL
 	})
-	rootReference := "pkg:golang/" + moduleName + "@" + version
+	rootReference := goPackageURL(moduleName, version)
 	dependencySets := make(map[string]map[string]struct{}, len(components)+1)
 	dependencySets[rootReference] = make(map[string]struct{})
 	for _, current := range components {
@@ -376,6 +386,23 @@ func newBOMSerialNumber() (string, error) {
 		identifier[0:4], identifier[4:6], identifier[6:8], identifier[8:10], identifier[10:16]), nil
 }
 
+// 按 ECMA-427 分别编码每段命名空间、名称和版本。冒号可直接保留，空格使用 %20。
+func goPackageURL(path, version string) string {
+	encode := func(value string) string {
+		escaped := url.QueryEscape(value)
+		return strings.ReplaceAll(strings.ReplaceAll(escaped, "+", "%20"), "%3A", ":")
+	}
+	parts := strings.Split(path, "/")
+	for index, part := range parts {
+		parts[index] = encode(part)
+	}
+	purl := "pkg:golang/" + strings.Join(parts, "/")
+	if version != "" {
+		purl += "@" + encode(version)
+	}
+	return purl
+}
+
 func moduleComponent(module moduleInfo) (component, error) {
 	originalPath := strings.TrimSpace(module.Path)
 	if originalPath == "" {
@@ -416,10 +443,7 @@ func moduleComponent(module moduleInfo) (component, error) {
 		group = path[:slash]
 		name = path[slash+1:]
 	}
-	purl := "pkg:golang/" + path
-	if version != "" {
-		purl += "@" + version
-	}
+	purl := goPackageURL(path, version)
 	if sum := strings.TrimSpace(source.Sum); sum != "" {
 		properties = append(properties, property{Name: "go.module.sum", Value: sum})
 	}

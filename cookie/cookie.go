@@ -404,10 +404,7 @@ func (c *Cookie) Get(name string) (string, bool, error) {
 		return "", false, ErrCookieRequestUnavailable
 	}
 	var matched *http.Cookie
-	for _, item := range request.Cookies() {
-		if item.Name != finalName {
-			continue
-		}
+	for _, item := range request.CookiesNamed(finalName) {
 		if matched != nil {
 			return "", false, fmt.Errorf("%w: %s", ErrDuplicateCookie, finalName)
 		}
