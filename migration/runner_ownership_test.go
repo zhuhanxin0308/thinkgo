@@ -9,6 +9,45 @@ import (
 
 type borrowedHistoryStore struct{ migrationStoreProbe }
 
+func TestRollbackUsesOneOrderingRulePerBatch(t *testing.T) {
+	const earlier = "2026-01-01T10:00:00Z"
+	const later = "2026-01-01T12:00:00Z"
+	names := []string{"202608150001_first", "202608150002_second", "202608150003_third", "202608150004_fourth"}
+	for _, tc := range []struct {
+		name   string
+		middle string
+		want   []string
+	}{
+		{"缺失", "", []string{names[3], names[2], names[1], names[0]}},
+		{"无效", "unknown", []string{names[3], names[2], names[1], names[0]}},
+		{"完整且相等", later, []string{names[3], names[1], names[0], names[2]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := NewRegistry()
+			store := new(migrationStoreProbe)
+			times := []string{later, tc.middle, earlier, ""}
+			for i, name := range names {
+				if err := registry.Register(mustMigration(t, name, firstChecksum)); err != nil {
+					t.Fatal(err)
+				}
+				batch := int64(1)
+				if i == len(names)-1 {
+					batch++
+				}
+				store.applied = append(store.applied, History{Name: name, Checksum: firstChecksum, Batch: batch, AppliedAt: times[i]})
+			}
+			runner, err := NewRunner(registry, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := runner.Rollback(t.Context(), 2)
+			if err != nil || !slices.Equal(result.Names, tc.want) {
+				t.Fatalf("回滚顺序 %v，期望 %v，错误 %v", result.Names, tc.want, err)
+			}
+		})
+	}
+}
+
 func (store *borrowedHistoryStore) Applied(context.Context) ([]History, error) {
 	return store.applied, nil
 }

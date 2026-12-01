@@ -1,10 +1,12 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -202,4 +204,24 @@ func parseHistoryAppliedAt(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// 同批时间全部可用才比较时刻。时间不完整或相等时，稳定排序保留存储给出的应用次序。
+func orderAppliedHistory(history []History) map[int64]bool {
+	times := make(map[string]time.Time, len(history))
+	incomplete := make(map[int64]bool)
+	for _, entry := range history {
+		at, ok := parseHistoryAppliedAt(entry.AppliedAt)
+		if !ok {
+			incomplete[entry.Batch] = true
+		}
+		times[entry.AppliedAt] = at
+	}
+	slices.SortStableFunc(history, func(a, b History) int {
+		if a.Batch != b.Batch || incomplete[a.Batch] {
+			return cmp.Compare(a.Batch, b.Batch)
+		}
+		return times[a.AppliedAt].Compare(times[b.AppliedAt])
+	})
+	return incomplete
 }

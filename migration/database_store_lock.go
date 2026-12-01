@@ -37,14 +37,17 @@ func (store *DatabaseStore) WithMigrationReadLock(ctx context.Context, callback 
 
 // withMigrationSession 集中管理锁生命周期，便于验证主错误、解锁错误与会话失效语义。
 func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) (resultErr error) {
-	return store.withAcquiredMigrationSession(ctx, session, false, func() (bool, error) {
-		bound := &DatabaseStore{
-			database:     store.database,
-			dialect:      store.dialect,
-			executor:     session,
-			session:      session,
-			sqliteLocked: store.dialect == "sqlite",
-		}
+	if store == nil {
+		return fmt.Errorf("%w: 迁移存储为空", ErrInvalidMigration)
+	}
+	bound := &DatabaseStore{
+		database:     store.database,
+		dialect:      store.dialect,
+		executor:     session,
+		session:      session,
+		sqliteLocked: store.dialect == "sqlite",
+	}
+	return bound.withAcquiredMigrationSession(ctx, session, false, func() (bool, error) {
 		if err := bound.Ensure(ctx); err != nil {
 			return false, err
 		}
@@ -127,8 +130,14 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 			commit = callbackReturned && safeSQLiteCommit
 		}
 		releaseErr := locker.Release(cleanupCtx, commit)
-		if sqlite, ok := locker.(*sqliteMigrationLocker); ok && observe && observation.returned.Load() && !sqlite.committed {
-			observation.unconfirmed.Store(true)
+		if sqlite, ok := locker.(*sqliteMigrationLocker); ok {
+			if store.sqliteLocked && sqlite.committed {
+				// SQLite 释放锁时才知道写入是否持久化，回执只属于这次实际绑定的写会话。
+				store.sqliteCommitted.Store(true)
+			}
+			if observe && observation.returned.Load() && !sqlite.committed {
+				observation.unconfirmed.Store(true)
+			}
 		}
 		if releaseErr != nil {
 			session.Invalidate()
