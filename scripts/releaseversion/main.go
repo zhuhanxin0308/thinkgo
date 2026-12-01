@@ -44,7 +44,7 @@ func readNumber(source io.Reader) (string, error) {
 		return "", fmt.Errorf("expected exactly one Number constant, found %d", count)
 	}
 	if !literal {
-		return "", fmt.Errorf("Number constant must have an explicit string literal")
+		return "", fmt.Errorf("constant Number must have an explicit string literal")
 	}
 	return value, nil
 }

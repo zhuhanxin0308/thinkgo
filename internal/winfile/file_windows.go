@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,9 +20,55 @@ const shareMode = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.F
 
 var ErrUnsafeFile = errors.New("文件身份不是安全的普通文件")
 
+// nativePath 为超过 Win32 长度限制的普通路径选择扩展命名空间；短路径及显式设备路径保留原语义。
+func nativePath(path string) (string, error) {
+	if path == "" || len(path) < windows.MAX_PATH && filepath.IsAbs(path) || windowsNamespace(filepath.FromSlash(path)) {
+		return path, nil
+	}
+	// 相对路径的限制包含当前目录。切换到扩展语法前，须先让 Win32 处理盘符、斜线和点分量。
+	absolute, err := windows.FullPath(path)
+	if err != nil {
+		return "", err
+	}
+	if !exceedsWindowsPathLimit(absolute) {
+		if exceedsWindowsPathLimit(path) {
+			return absolute, nil
+		}
+		return path, nil
+	}
+	if windowsNamespace(absolute) {
+		return absolute, nil
+	}
+	if strings.HasPrefix(absolute, `\\`) {
+		return `\\?\UNC\` + absolute[2:], nil
+	}
+	return `\\?\` + absolute, nil
+}
+
+func windowsNamespace(path string) bool {
+	return strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`)
+}
+
+func exceedsWindowsPathLimit(path string) bool {
+	if len(path) < windows.MAX_PATH {
+		return false
+	}
+	// MAX_PATH 以含终止符的 UTF-16 单元数计算，短中文路径仍交给普通 Win32 解析。
+	units, err := windows.UTF16FromString(path)
+	return err == nil && len(units) > windows.MAX_PATH
+}
+
+func nativePathPointer(path string) (*uint16, error) {
+	name, err := nativePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return windows.UTF16PtrFromString(name)
+}
+
 // Open 统一受管文件的共享模式和原生错误路径。
 func Open(path string, access, disposition uint32) (*os.File, error) {
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := nativePathPointer(path)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -96,7 +143,11 @@ func replaceWithOpenReaders(source, target string) (result error) {
 	if err != nil {
 		return err
 	}
-	name, err := windows.UTF16FromString(absolute)
+	destination, err := nativePath(absolute)
+	if err != nil {
+		return err
+	}
+	name, err := windows.UTF16FromString(destination)
 	if err != nil {
 		return err
 	}
@@ -134,7 +185,11 @@ func replaceWithOpenReaders(source, target string) (result error) {
 	runtime.KeepAlive(handle)
 	// 仅不支持此信息类或语义的旧文件系统回退；权限和共享错误保留原始原因。
 	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
-		return windows.Rename(source, target)
+		original, pathErr := nativePath(source)
+		if pathErr != nil {
+			return pathErr
+		}
+		return windows.Rename(original, destination)
 	}
 	return err
 }

@@ -309,6 +309,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -p 1 -mod=readonly -shuffle=on -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 输出原生 CreateFileW 与标准库在同一长路径上的对照，区分实际传统限制与已启用长路径的宿主。
+          go test -v -mod=readonly -run '^TestFileCacheWindowsLongPath$' -count=1 -timeout=2m ./cache/driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows race and process contention
         shell: pwsh

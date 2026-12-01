@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -334,7 +335,7 @@ func addScopeWaitEdgesLocked(state *containerScopeState, scope *resolution, toNo
 	}
 	targets := make(map[string]struct{})
 	var sourceNodes []string
-	for _, frame := range scope.stack {
+	for frame := scope.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() && frame.lifecycle == Scoped && frame.node != "" {
 			if _, seen := targets[frame.node]; !seen {
 				targets[frame.node] = struct{}{}
@@ -345,6 +346,7 @@ func addScopeWaitEdgesLocked(state *containerScopeState, scope *resolution, toNo
 	if len(sourceNodes) == 0 {
 		return nil, nil
 	}
+	slices.Reverse(sourceNodes)
 	if hitNode, found := findReachableWaitTarget(state.waiting, toNode, targets, make(map[string]bool)); found {
 		return nil, scope.circularWaitError(hitNode, toName, true)
 	}
