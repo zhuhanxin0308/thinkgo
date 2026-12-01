@@ -35,6 +35,11 @@ type TableSchema struct {
 	Columns []SchemaColumn `json:"columns"`
 }
 
+type cachedTableSchema struct {
+	schema  TableSchema
+	version uint64
+}
+
 type schemaCacheEnvelope struct {
 	Version  int           `json:"version"`
 	Identity string        `json:"identity"`
@@ -90,13 +95,18 @@ func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string
 		cached, found := connection.schemaCache[table]
 		connection.schemaMu.RUnlock()
 		if found {
-			return cloneTableSchema(cached), nil
+			return cloneTableSchema(cached.schema), nil
 		}
 	}
 	query, args, err := schemaCatalogQuery(connection.Builder.DialectName(), table)
 	if err != nil {
 		return TableSchema{}, err
 	}
+	// 在访问目录前登记读取顺序，数据库 I/O 在锁外执行，允许不同表及同表并发刷新。
+	connection.schemaMu.Lock()
+	connection.schemaIssued++
+	version := connection.schemaIssued
+	connection.schemaMu.Unlock()
 	rows, err := connection.QueryContext(ctx, query, args...)
 	if err != nil {
 		return TableSchema{}, err
@@ -121,11 +131,16 @@ func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string
 	if err := validateTableSchema(result); err != nil {
 		return TableSchema{}, err
 	}
-	connection.schemaMu.Lock()
-	if connection.schemaCache == nil {
-		connection.schemaCache = make(map[string]TableSchema)
+	if err := ctx.Err(); err != nil {
+		return TableSchema{}, err
 	}
-	connection.schemaCache[table] = cloneTableSchema(result)
+	connection.schemaMu.Lock()
+	if version > connection.schemaInstalled && version > connection.schemaCache[table].version {
+		if connection.schemaCache == nil {
+			connection.schemaCache = make(map[string]cachedTableSchema)
+		}
+		connection.schemaCache[table] = cachedTableSchema{schema: cloneTableSchema(result), version: version}
+	}
 	connection.schemaMu.Unlock()
 	return result, nil
 }
@@ -201,7 +216,7 @@ func (database *DB) LoadSchemaCache(content []byte, identity string) error {
 	if cache.Version != schemaCacheVersion || cache.Identity != identity || identity == "" || cache.Dialect != database.DialectName() || cache.Tables == nil {
 		return fmt.Errorf("数据库结构缓存身份、方言或版本不匹配")
 	}
-	tables := make(map[string]TableSchema, len(cache.Tables))
+	tables := make(map[string]cachedTableSchema, len(cache.Tables))
 	for _, table := range cache.Tables {
 		if _, exists := tables[table.Table]; exists {
 			return fmt.Errorf("数据库结构缓存包含重复表")
@@ -209,7 +224,7 @@ func (database *DB) LoadSchemaCache(content []byte, identity string) error {
 		if err := validateTableSchema(table); err != nil {
 			return err
 		}
-		tables[table.Table] = cloneTableSchema(table)
+		tables[table.Table] = cachedTableSchema{schema: cloneTableSchema(table)}
 	}
 	return database.WithConnection(func(connection Connection) error {
 		sqlConnection, ok := connection.(*SQLConnection)
@@ -217,6 +232,8 @@ func (database *DB) LoadSchemaCache(content []byte, identity string) error {
 			return fmt.Errorf("%w: 当前连接不支持结构缓存", ErrInvalidQuery)
 		}
 		sqlConnection.schemaMu.Lock()
+		// 整份安装也删除未列出的表，安装之前发出的读取不得把它们重新发布。
+		sqlConnection.schemaInstalled = sqlConnection.schemaIssued
 		sqlConnection.schemaCache = tables
 		sqlConnection.schemaMu.Unlock()
 		return nil

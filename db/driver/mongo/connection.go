@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/operationctx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -20,7 +21,7 @@ import (
 const (
 	defaultMongoOpTimeout    = 10 * time.Second
 	maxMongoLikeLength       = 4096
-	maxMongoMaterializedRows = 100000
+	maxMongoMaterializedRows = contract.MaxMaterializedRows
 )
 
 // MongoConnection 将统一查询接口映射为有界上下文的 MongoDB 操作。

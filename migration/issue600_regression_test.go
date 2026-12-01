@@ -542,6 +542,10 @@ func (c *readOnlySQLiteConn) ExecContext(_ context.Context, query string, _ []dr
 	c.driver.statements = append(c.driver.statements, query)
 	c.driver.mu.Unlock()
 	upper := strings.ToUpper(strings.TrimSpace(query))
+	// busy_timeout 属于当前连接的等待设置；只读 SQLite 文件允许切换和恢复该值。
+	if upper == "PRAGMA BUSY_TIMEOUT = 0" || upper == "PRAGMA BUSY_TIMEOUT = 5000" {
+		return driver.RowsAffected(0), nil
+	}
 	if strings.Contains(upper, "IMMEDIATE") || strings.Contains(upper, "EXCLUSIVE") ||
 		strings.HasPrefix(upper, "PRAGMA ") || strings.HasPrefix(upper, "CREATE ") ||
 		strings.HasPrefix(upper, "INSERT ") || strings.HasPrefix(upper, "UPDATE ") ||
@@ -556,6 +560,8 @@ func (c *readOnlySQLiteConn) QueryContext(_ context.Context, query string, args 
 	c.driver.statements = append(c.driver.statements, query)
 	c.driver.mu.Unlock()
 	switch {
+	case strings.EqualFold(strings.TrimSpace(query), "PRAGMA busy_timeout"):
+		return &readOnlySQLiteRows{columns: []string{"timeout"}, rows: [][]driver.Value{{int64(5000)}}}, nil
 	case strings.Contains(query, "SELECT 1 FROM sqlite_master"):
 		return &readOnlySQLiteRows{columns: []string{"1"}, rows: [][]driver.Value{{int64(1)}}}, nil
 	case strings.Contains(query, "sqlite_master") && len(args) == 1 && args[0].Value == migrationHistoryTable:

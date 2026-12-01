@@ -44,9 +44,16 @@ func (result *managedExecutorResult) Single(context.Context) (*neo4j.Record, err
 	return result.record, nil
 }
 
-func (result *managedExecutorResult) Collect(context.Context) ([]*neo4j.Record, error) {
-	return result.records, nil
+func (result *managedExecutorResult) NextRecord(_ context.Context, out **neo4j.Record) bool {
+	if len(result.records) == 0 {
+		return false
+	}
+	*out = result.records[0]
+	result.records = result.records[1:]
+	return true
 }
+
+func (*managedExecutorResult) Err() error { return nil }
 
 func (result *managedExecutorResult) Consume(context.Context) (neo4j.ResultSummary, error) {
 	return result.summary, nil
@@ -95,6 +102,7 @@ type managedExecutorSession struct {
 	transactionRunCalls int
 	autoCommitRunCalls  int
 	closeCalls          int
+	closeErr            error
 	lastCypher          string
 	lastParams          map[string]interface{}
 }
@@ -116,7 +124,7 @@ func (session *managedExecutorSession) Run(context.Context, string, map[string]i
 
 func (session *managedExecutorSession) Close(context.Context) error {
 	session.closeCalls++
-	return nil
+	return session.closeErr
 }
 
 type managedExecutorDriver struct {

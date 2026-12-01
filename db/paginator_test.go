@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -92,12 +93,36 @@ func TestPaginatorUsesExactIntegerArithmetic(t *testing.T) {
 	mock := &paginateMockConnection{count: 1<<53 + 1}
 	database := NewDB(mock)
 	paginator, err := database.Table("users").Paginate(1, 2)
+	const expected int64 = 4_503_599_627_370_497
+	if expected > int64(^uint(0)>>1) {
+		if !errors.Is(err, ErrInvalidPagination) || paginator != nil {
+			t.Fatalf("超出平台页码范围应明确拒绝：%#v / %v", paginator, err)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("大总数分页失败: %v", err)
 	}
-	const expected = 4_503_599_627_370_497
-	if paginator.LastPage != expected {
+	if int64(paginator.LastPage) != expected {
 		t.Fatalf("总页数发生精度丢失，期望 %d，实际为 %d", expected, paginator.LastPage)
+	}
+}
+
+func TestPaginatorLastPageFitsPlatform(t *testing.T) {
+	maxInt := int64(^uint(0) >> 1)
+	conn := &paginationReadCounter{}
+	query := NewDB(conn).Table("orders")
+	conn.count = maxInt
+	page, err := query.Paginate(1, 1)
+	if err != nil || int64(page.LastPage) != maxInt || conn.selectCalls != 1 {
+		t.Fatalf("最大的可表示页数应成功：%v / %v", page, err)
+	}
+	if maxInt < math.MaxInt64 {
+		conn.count = maxInt + 1
+		page, err = query.Paginate(1, 1)
+		if !errors.Is(err, ErrInvalidPagination) || page != nil || conn.selectCalls != 1 {
+			t.Fatalf("超过平台页数上限不应再执行列表查询：%v / %v", page, err)
+		}
 	}
 }
 

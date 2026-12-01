@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,65 @@ func newSQLiteMigrationDatabaseAt(t *testing.T, path string) *db.DB {
 		}
 	})
 	return database
+}
+
+// 回滚日志下的排他维护会阻塞首次读快照。原生 busy handler 必须让位给可取消等待。
+func TestSQLiteInspectStatusRespectsDeadlineAndRestoresBusyTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "readonly.sqlite")
+	owner, reader := newSQLiteMigrationDatabaseAt(t, path), newSQLiteMigrationDatabaseAt(t, path)
+	store, err := NewDatabaseStore(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(NewRegistry(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const busyTimeout = 1200 * time.Millisecond
+	if _, err := reader.Execute(fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds())); err != nil {
+		t.Fatal(err)
+	}
+	err = owner.WithPinnedSQLConnection(t.Context(), func(session db.PinnedSQLConnection) error {
+		if _, err := session.ExecuteContext(t.Context(), "BEGIN EXCLUSIVE"); err != nil {
+			return err
+		}
+		defer func() {
+			if _, releaseErr := session.ExecuteContext(t.Context(), "ROLLBACK"); releaseErr != nil {
+				t.Error(releaseErr)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, _, err := runner.InspectStatus(ctx)
+		if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed >= busyTimeout/2 {
+			t.Errorf("预检未按调用方截止时间退出：用时 %v，错误 %v", elapsed, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reusedTimeout = int64(1234)
+	if _, err := reader.Execute(fmt.Sprintf("PRAGMA busy_timeout = %d", reusedTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.Execute("PRAGMA query_only = ON"); err != nil {
+		t.Fatal(err)
+	}
+	if _, initialized, err := runner.InspectStatus(t.Context()); err != nil || !initialized {
+		t.Fatalf("解除竞争后应读到已存在的元表：%t，%v", initialized, err)
+	}
+	rows, err := reader.Query("PRAGMA busy_timeout")
+	if err != nil || len(rows) != 1 || rows[0]["timeout"] != reusedTimeout {
+		t.Fatalf("只读预检改变了复用连接的 busy_timeout：%v，%v", rows, err)
+	}
+	if _, err := reader.Execute("CREATE TABLE forbidden_write(id INTEGER)"); err == nil {
+		t.Fatal("只读预检改变了复用连接的写入限制")
+	}
 }
 
 // TestDatabaseStoreAppliesAndRevertsSQLiteMigration 验证真实事务会同时提交或回滚业务 DDL 与迁移历史。

@@ -138,7 +138,7 @@ func (rows *statementCacheDriverRows) Next(destination []driver.Value) error {
 
 var statementCacheDriverSequence atomic.Uint64
 
-func newStatementCacheConnection(t *testing.T) (*SQLConnection, *statementCacheDriverState) {
+func newStatementCacheConnection(t testing.TB) (*SQLConnection, *statementCacheDriverState) {
 	t.Helper()
 	state := &statementCacheDriverState{}
 	driverName := fmt.Sprintf("thinkgo_statement_cache_%d", statementCacheDriverSequence.Add(1))
@@ -174,6 +174,34 @@ func TestPostgreSQLWildcardDoesNotReusePreparedResultShape(t *testing.T) {
 	}
 	if got := state.prepares.Load(); got != 3 {
 		t.Errorf("显式字段查询应继续复用语句，累计准备 %d 次", got)
+	}
+}
+
+func TestPostgreSQLAdvancedProjectionStatementReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		build    func(*Query) *Query
+		prepares int64
+	}{
+		{"空白星号", func(q *Query) *Query { return q.Field(" * ") }, 2},
+		{"默认关联", func(q *Query) *Query { return q.LeftJoin("labels", "labels.id = items.id") }, 2},
+		{"去重星号", func(q *Query) *Query { return q.Distinct() }, 2},
+		{"关联固定列", func(q *Query) *Query { return q.LeftJoin("labels", "labels.id = items.id").Field("items.id") }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connection, state := newStatementCacheConnection(t)
+			connection.Builder = &builder.Pgsql{}
+			query := tc.build(NewDB(connection).Table("items"))
+			if _, err := query.Select(); err != nil {
+				t.Fatal(err)
+			}
+			if err := query.Each(func(map[string]interface{}) bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+			if got := state.prepares.Load(); got != tc.prepares {
+				t.Fatalf("物化与流式查询准备了 %d 次，期望 %d 次", got, tc.prepares)
+			}
+		})
 	}
 }
 

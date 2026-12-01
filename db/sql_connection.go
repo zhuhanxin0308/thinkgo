@@ -30,7 +30,9 @@ type SQLConnection struct {
 	statementShutdown sync.Once
 	statementCloseErr error
 	schemaMu          sync.RWMutex
-	schemaCache       map[string]TableSchema
+	schemaCache       map[string]cachedTableSchema
+	schemaIssued      uint64
+	schemaInstalled   uint64
 }
 
 // NewSQLConnection 创建由框架管理的 SQL 连接，并启用有界语句缓存。
@@ -159,7 +161,11 @@ func (c *SQLConnection) selectRowsContext(ctx context.Context, request SelectReq
 		return nil, err
 	}
 	query := c.Builder.Rebind(c.Builder.Select(request.Table(), fields, where, request.Order(), request.Limit(), request.Offset()))
-	if fields == "*" && strings.EqualFold(sqlBuilderDialect(c.Builder), "postgres") {
+	return c.queryProjectionRows(ctx, query, wildcardFields(fields), args...)
+}
+
+func (c *SQLConnection) queryProjectionRows(ctx context.Context, query string, wildcard bool, args ...interface{}) (*sql.Rows, error) {
+	if wildcard && strings.EqualFold(sqlBuilderDialect(c.Builder), "postgres") {
 		// PostgreSQL 命名预编译语句会固定结果类型，DDL 后需要重新解析星号。
 		return c.DB.QueryContext(ctx, query, args...)
 	}
@@ -358,37 +364,54 @@ func (c *SQLConnection) Query(rawSQL string, args ...interface{}) ([]map[string]
 }
 
 func (c *SQLConnection) QueryContext(ctx context.Context, rawSQL string, args ...interface{}) ([]map[string]interface{}, error) {
+	return c.queryContext(ctx, rawSQL, false, args...)
+}
+
+func (c *SQLConnection) queryContext(ctx context.Context, rawSQL string, wildcard bool, args ...interface{}) ([]map[string]interface{}, error) {
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
+		return nil, err
+	}
+	return c.scanRawProjection(ctx, rawSQL, wildcard, args...)
+}
+
+func (c *SQLConnection) queryValidated(ctx context.Context, rawSQL string, args ...interface{}) ([]map[string]interface{}, error) {
 	if err := c.validateContext(ctx); err != nil {
 		return nil, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
-		return nil, err
-	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return nil, err
-	}
-	rows, err := c.queryRowsContext(ctx, c.Builder.Rebind(rawSQL), args...)
+	return c.scanRawProjection(ctx, rawSQL, false, args...)
+}
+
+func (c *SQLConnection) scanRawProjection(ctx context.Context, rawSQL string, wildcard bool, args ...interface{}) ([]map[string]interface{}, error) {
+	rows, err := c.queryProjectionRows(ctx, c.Builder.Rebind(rawSQL), wildcard, args...)
 	if err != nil {
 		return nil, err
 	}
 	return scanSQLRows(rows, c.Builder, c.Location())
 }
 
-// QueryEachContext 按行消费原生 SQL 结果，复用上下文、参数预算和语句缓存。
-func (c *SQLConnection) QueryEachContext(ctx context.Context, rawSQL string, callback func(map[string]interface{}) bool, args ...interface{}) error {
-	if callback == nil {
-		return fmt.Errorf("%w: 流式查询回调不能为空", ErrInvalidQuery)
-	}
+func (c *SQLConnection) validateRawContext(ctx context.Context, rawSQL string, argCount int) error {
 	if err := c.validateContext(ctx); err != nil {
 		return err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
+	if err := validateRawStatement(rawSQL, argCount, sqlBuilderDialect(c.Builder)); err != nil {
 		return err
 	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
+	return validateBindParameterBudget(c.Builder, argCount)
+}
+
+// QueryEachContext 按行消费原生 SQL 结果，复用上下文、参数预算和语句缓存。
+func (c *SQLConnection) QueryEachContext(ctx context.Context, rawSQL string, callback func(map[string]interface{}) bool, args ...interface{}) error {
+	return c.queryEachContext(ctx, rawSQL, false, callback, args...)
+}
+
+func (c *SQLConnection) queryEachContext(ctx context.Context, rawSQL string, wildcard bool, callback func(map[string]interface{}) bool, args ...interface{}) error {
+	if callback == nil {
+		return fmt.Errorf("%w: 流式查询回调不能为空", ErrInvalidQuery)
+	}
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
 		return err
 	}
-	rows, err := c.queryRowsContext(ctx, c.Builder.Rebind(rawSQL), args...)
+	rows, err := c.queryProjectionRows(ctx, c.Builder.Rebind(rawSQL), wildcard, args...)
 	if err != nil {
 		return err
 	}
@@ -400,15 +423,20 @@ func (c *SQLConnection) Execute(rawSQL string, args ...interface{}) (int64, erro
 }
 
 func (c *SQLConnection) ExecuteContext(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
+		return 0, err
+	}
+	return c.execRaw(ctx, rawSQL, args...)
+}
+
+func (c *SQLConnection) executeValidated(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
 	if err := c.validateContext(ctx); err != nil {
 		return 0, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
-		return 0, err
-	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return 0, err
-	}
+	return c.execRaw(ctx, rawSQL, args...)
+}
+
+func (c *SQLConnection) execRaw(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
 	result, err := c.execContext(ctx, c.Builder.Rebind(rawSQL), args...)
 	if err != nil {
 		return 0, err
