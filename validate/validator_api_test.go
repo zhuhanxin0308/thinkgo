@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,41 @@ func TestWithMessagesKeepsAnIndependentInvocationSnapshot(t *testing.T) {
 	}
 	if result, err := validator.Validate(nil); err != nil || result.FirstError() != "默认提示" {
 		t.Fatalf("共享默认消息被修改: %q, %v", result.FirstError(), err)
+	}
+}
+
+// 复用字段清单构造下一组选项时，已发布选项及其他验证请求仍应保留各自的存在性规则。
+func TestNonNullPresenceOptionOwnsFieldNames(t *testing.T) {
+	validator := NewValidator().SetRules(map[string]string{"metadata": "required", "description": "required"})
+	data := map[string]any{"metadata": map[string]any{}, "description": ""}
+	fields := []string{"metadata", "", "metadata"}
+	original := WithNonNullPresenceFields(fields...)
+	fields[0], fields[2] = "description", "description"
+	updated := WithNonNullPresenceFields(fields...)
+	for _, tc := range []struct {
+		name    string
+		options []Option
+		missing []string
+	}{
+		{"旧清单", []Option{original}, []string{"description"}},
+		{"新清单", []Option{updated}, []string{"metadata"}},
+		{"本次叠加", []Option{original, updated}, nil},
+		{"下次复用旧选项", []Option{original}, []string{"description"}},
+		{"空清单", []Option{WithNonNullPresenceFields()}, []string{"description", "metadata"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := validator.Validate(data, append(tc.options, CollectAllErrors())...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var missing []string
+			for _, violation := range result.Violations() {
+				missing = append(missing, violation.Field)
+			}
+			if !slices.Equal(missing, tc.missing) {
+				t.Errorf("违反必填规则的字段为 %v，期望 %v", missing, tc.missing)
+			}
+		})
 	}
 }
 
