@@ -8,6 +8,59 @@ import (
 
 type relationMockConnection struct{ connectionIdentityState }
 
+type repeatedParentConnection struct{ relationMockConnection }
+
+func (c *repeatedParentConnection) Select(ctx context.Context, request SelectRequest) ([]map[string]any, error) {
+	if request.Table() == "users" {
+		parent := map[string]any{"id": int64(1)}
+		return []map[string]any{parent, parent}, nil
+	}
+	return c.relationMockConnection.Select(ctx, request)
+}
+
+func TestPreloadSeparatesRepeatedParentRows(t *testing.T) {
+	for _, name := range []string{"id", "profile"} {
+		t.Run(name, func(t *testing.T) {
+			database := NewDB(&repeatedParentConnection{})
+			users := NewModel(database, "users")
+			if err := users.DefineHasOne(name, NewModel(database, "profiles"), "user_id", "id"); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := users.With(name).SelectMaps()
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("重复父行应按原始键取得两份关联：%v，%v", rows, err)
+			}
+			for _, row := range rows {
+				if profile, ok := row[name].(map[string]any); !ok || profile["bio"] != "张三简介" {
+					t.Fatalf("未挂载父行自己的简介：%v", row)
+				}
+			}
+			rows[0][name].(map[string]any)["bio"] = "仅第一项可见"
+			delete(rows[0], name)
+			if profile, ok := rows[1][name].(map[string]any); !ok || profile["bio"] != "张三简介" {
+				t.Fatalf("修改第一项影响了第二项的关联：%v", rows[1])
+			}
+		})
+	}
+}
+
+func TestPreloadReportsFirstRequestedFailure(t *testing.T) {
+	backendErr := errors.New("简介读取失败")
+	users := NewModel(NewDB(&relationMockConnection{}), "users")
+	profiles := NewModel(NewDB(&failingQueryConnection{selectErr: backendErr}), "profiles")
+	if err := users.DefineHasOne("profile", profiles, "user_id", "id"); err != nil {
+		t.Fatal(err)
+	}
+	for _, later := range []string{"undefined", "profile"} {
+		if _, err := users.With("profile", later).SelectMaps(); !errors.Is(err, backendErr) {
+			t.Errorf("后续关联 %q 掩盖了先请求关联的驱动错误：%v", later, err)
+		}
+	}
+	if _, err := users.With("undefined", "profile").SelectMaps(); !errors.Is(err, ErrInvalidRelation) {
+		t.Fatalf("先请求的未定义关联应保留自身错误：%v", err)
+	}
+}
+
 type relationContextConnection struct {
 	modelBusinessConnection
 	contexts []context.Context

@@ -30,10 +30,11 @@ func TestApplicationServiceLookupForFunctionLocalTypes(t *testing.T) {
 	if app.GetService(first) != first || app.GetService(second) != second {
 		t.Fatal("函数内的不同命名类型仍应按实例类型区分")
 	}
-	for _, name := range []string{"*framework.Local", "*github.com/zhuhanxin0308/thinkgo/v3.Local"} {
-		if got := app.GetService(name); got != nil {
-			t.Fatalf("字符串名称 %q 无法区分函数作用域，却选中了 %T", name, got)
-		}
+	if got := app.GetService("*framework.Local"); got != first {
+		t.Fatalf("兼容短名未选中首个注册的函数局部类型: %T", got)
+	}
+	if got := app.GetService("*github.com/zhuhanxin0308/thinkgo/v3.Local"); got != nil {
+		t.Fatalf("完整路径无法区分函数局部类型，却选中了 %T", got)
 	}
 }
 
@@ -53,11 +54,48 @@ func TestApplicationServiceLookupByImportPath(t *testing.T) {
 		if err := app.Register(order[1]); err != nil {
 			t.Fatal(err)
 		}
-		for key, want := range map[any]any{root: local, child: other, local: local, other: other, short: nil} {
+		for key, want := range map[any]any{root: local, child: other, local: local, other: other, short: order[0]} {
 			if got := app.GetService(key); got != want {
 				t.Errorf("查询 %v 得到 %T，期望 %T", key, got, want)
 			}
 		}
+	}
+}
+
+type copyableApplicationService struct {
+	Service
+	registeredWith *App
+	closedWith     *App
+}
+
+func (service *copyableApplicationService) Register() { service.registeredWith = service.App() }
+func (service *copyableApplicationService) Shutdown() { service.closedWith = service.App() }
+
+func TestApplicationServiceRegisteredValueCopyHasIndependentLifecycle(t *testing.T) {
+	first, second := &App{}, &App{}
+	original := &copyableApplicationService{}
+	if err := first.Register(original); err != nil {
+		t.Fatal(err)
+	}
+	copyOfService := *original
+	if copyOfService.App() != first {
+		t.Fatal("副本应保留复制时的应用")
+	}
+	if err := second.Register(&copyOfService); err != nil {
+		t.Fatalf("另一应用不能注册独立业务副本: %v", err)
+	}
+	if original.App() != first || original.registeredWith != first ||
+		copyOfService.App() != second || copyOfService.registeredWith != second {
+		t.Fatal("副本注册改变了原服务的归属或回调")
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if original.closedWith != nil || copyOfService.closedWith != second {
+		t.Fatal("副本的关闭影响原服务生命周期")
+	}
+	if err := first.Close(); err != nil || original.closedWith != first {
+		t.Fatalf("原服务没有从其所属应用关闭: %v", err)
 	}
 }
 
@@ -129,6 +167,32 @@ func TestApplicationServiceOwnershipReleasedAfterFailure(t *testing.T) {
 }
 
 type additionalOwnedService struct{ *ownedApplicationService }
+
+type pointerBaseApplicationService struct{ *Service }
+
+func (*pointerBaseApplicationService) Register() {}
+
+func TestApplicationServiceCopiedPointerBaseSharesOwnership(t *testing.T) {
+	first, second := &App{}, &App{}
+	original := &pointerBaseApplicationService{Service: &Service{}}
+	if err := first.Register(original); err != nil {
+		t.Fatal(err)
+	}
+	copyOfService := *original
+	if err := second.Register(&copyOfService); !errors.Is(err, ErrInvalidProvider) ||
+		copyOfService.App() != first || second.GetService(&copyOfService) != nil {
+		t.Fatalf("复制嵌入指针的业务对象不应移交仍在使用的基类: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Register(&copyOfService); err != nil || original.App() != second {
+		t.Fatalf("原生命周期结束后共享基类应可移交: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestApplicationServiceSharedBaseReleasedAfterLastShutdown(t *testing.T) {
 	first, second := &App{}, &App{}

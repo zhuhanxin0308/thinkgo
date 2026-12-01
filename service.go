@@ -13,13 +13,16 @@ var ErrApplicationServiceRegistrationInProgress = errors.New("应用服务正在
 
 var errApplicationServiceOwned = fmt.Errorf("%w: 服务实例已经由其他应用注册", ErrInvalidProvider)
 
+// 归属字段由此锁保护，锁不随业务服务值复制。业务回调始终在锁外执行。
+var serviceOwnershipMu sync.RWMutex
+
 // Service 是应用服务基类，对应 ThinkPHP 的 think\Service。
 // 业务服务嵌入该类型后即可在无参数 Register、Boot 中取得当前 App。
-// 服务参与注册后不得复制；同一实例只能在前一应用的生命周期结束后移交给其他应用。
+// 同一基类实例在前一应用的生命周期结束后才可移交，按值复制的独立基类可分别注册。
 type Service struct {
-	mu          sync.RWMutex
 	application *App
 	published   *App
+	claimant    *Service
 	claims      int
 }
 
@@ -28,8 +31,8 @@ func (service *Service) App() *App {
 	if service == nil {
 		return nil
 	}
-	service.mu.RLock()
-	defer service.mu.RUnlock()
+	serviceOwnershipMu.RLock()
+	defer serviceOwnershipMu.RUnlock()
 	if service.claims != 0 {
 		return service.application
 	}
@@ -40,8 +43,13 @@ func (service *Service) serviceBase() *Service { return service }
 
 // 引用计数支持同一应用的不同服务嵌入同一基类；最后一个关闭回调返回后才允许移交。
 func (service *Service) claimApplication(app *App) error {
-	service.mu.Lock()
-	defer service.mu.Unlock()
+	serviceOwnershipMu.Lock()
+	defer serviceOwnershipMu.Unlock()
+	if service.claimant != service {
+		// 值副本继承原先可见的应用，但不能继承另一基类地址的注册次数。
+		service.claimant = service
+		service.claims = 0
+	}
 	if service.claims != 0 && service.application != app {
 		return errApplicationServiceOwned
 	}
@@ -52,12 +60,13 @@ func (service *Service) claimApplication(app *App) error {
 
 func (provider *applicationServiceProvider) releaseApplication() {
 	if service := provider.base; service != nil {
-		service.mu.Lock()
+		serviceOwnershipMu.Lock()
 		service.claims--
 		if service.claims == 0 {
 			service.application = nil
+			service.claimant = nil
 		}
-		service.mu.Unlock()
+		serviceOwnershipMu.Unlock()
 		provider.base = nil
 	}
 }
@@ -142,7 +151,7 @@ func (app *App) Register(service interface{}, force ...bool) error {
 }
 
 // GetService 按实例类型或 *导入路径.类型名查找应用服务。
-// 兼容 *包名.类型名；指定名称无法区分多个已注册类型时返回 nil。
+// 兼容短名 *包名.类型名按注册顺序返回首项；完整路径无法区分函数局部类型时返回 nil。
 func (app *App) GetService(service interface{}) interface{} {
 	if app == nil || service == nil {
 		return nil
@@ -160,11 +169,11 @@ func findApplicationService(services []*applicationServiceProvider, target inter
 	targetType := reflect.TypeOf(target)
 	name, byName := target.(string)
 	name = strings.TrimSpace(name)
-	var fullMatch, shortMatch *applicationServiceProvider
-	fullCount, shortCount := 0, 0
+	var fullMatch *applicationServiceProvider
+	var fullCount int
 	for _, current := range services {
 		serviceType := reflect.TypeOf(current.service)
-		if serviceType == targetType {
+		if serviceType == targetType || byName && serviceType.String() == name {
 			return current
 		}
 		if !byName {
@@ -175,16 +184,9 @@ func findApplicationService(services []*applicationServiceProvider, target inter
 			fullMatch = current
 			fullCount++
 		}
-		if serviceType.String() == name {
-			shortMatch = current
-			shortCount++
-		}
 	}
 	if fullCount == 1 {
 		return fullMatch
-	}
-	if fullCount == 0 && shortCount == 1 {
-		return shortMatch
 	}
 	return nil
 }

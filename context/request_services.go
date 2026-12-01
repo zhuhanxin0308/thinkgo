@@ -83,24 +83,14 @@ func withServiceScope(
 
 // Make 从当前请求作用域解析服务。
 func (r *Request) Make(abstract string, params ...interface{}) (interface{}, error) {
-	return r.MakeWithFallback(abstract, nil, params...)
-}
-
-// MakeWithFallback 对空请求或尚未绑定作用域的开放请求使用调用方持有的备用解析器。
-// 请求只管理自身作用域的生命周期，已绑定解析器返回的错误直接交给调用方。
-func (r *Request) MakeWithFallback(abstract string, fallback ContextualServiceResolver, params ...interface{}) (interface{}, error) {
-	var resolver ServiceResolver
-	missing := true
-	if r != nil {
-		if r.cleanupStarted.Load() {
-			return nil, ErrRequestServiceScopeUnavailable
-		}
-		resolver, missing = r.beginServiceResolution()
+	if r == nil {
+		return nil, ErrRequestServiceScopeUnavailable
 	}
+	if r.cleanupStarted.Load() {
+		return nil, ErrRequestServiceScopeUnavailable
+	}
+	resolver := r.beginServiceResolution()
 	if resolver == nil {
-		if missing && !isNilServiceScopeDependency(fallback) {
-			return fallback.MakeContext(r.Context(), abstract, params...)
-		}
 		return nil, ErrRequestServiceScopeUnavailable
 	}
 	defer r.endServiceResolution()
@@ -118,17 +108,14 @@ func (r *Request) MakeWithFallback(abstract string, fallback ContextualServiceRe
 }
 
 // 解析器快照与准入计数在同一临界区取得。回调可以重绑定，原作用域仍由请求持有至统一清理。
-func (r *Request) beginServiceResolution() (ServiceResolver, bool) {
+func (r *Request) beginServiceResolution() ServiceResolver {
 	r.serviceMu.Lock()
 	defer r.serviceMu.Unlock()
-	if r.cleanupStarted.Load() || r.serviceClosed {
-		return nil, false
-	}
-	if r.serviceResolver == nil {
-		return nil, true
+	if r.cleanupStarted.Load() || r.serviceClosed || r.serviceResolver == nil {
+		return nil
 	}
 	r.serviceResolving++
-	return r.serviceResolver, false
+	return r.serviceResolver
 }
 
 func (r *Request) endServiceResolution() {

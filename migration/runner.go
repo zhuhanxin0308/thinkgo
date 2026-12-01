@@ -170,44 +170,34 @@ func (runner *Runner) Rollback(ctx context.Context, batches int) (Result, error)
 
 type migrationResultKey struct{}
 
-const (
-	noObservedCommit uint32 = iota
-	observedCommit
-	unconfirmedCommit
-)
-
 type migrationResultObservation struct {
-	returned atomic.Bool
-	outcome  atomic.Uint32
+	returned    atomic.Bool
+	unconfirmed atomic.Bool
 }
 
 func (runner *Runner) withMigrationResult(ctx context.Context, operation func(Store) (Result, error)) (Result, error) {
 	var result Result
-	observation, err := runner.withObservedMigrationLock(ctx, func(store Store) error {
+	observation := new(migrationResultObservation)
+	// 仅沿加锁调用观察 SQLite 收尾阶段，迁移代码仍使用调用方上下文。
+	lockCtx := context.WithValue(ctx, migrationResultKey{}, observation)
+	err := runner.withMigrationLock(lockCtx, func(store Store) error {
 		var err error
 		result, err = operation(store)
+		observation.returned.Store(true)
 		return err
 	})
-	if observation.outcome.Load() == unconfirmedCommit {
+	if observation.unconfirmed.Load() {
 		return Result{}, err
 	}
 	return result, err
 }
 
-func (runner *Runner) withObservedMigrationLock(ctx context.Context, operation func(Store) error) (*migrationResultObservation, error) {
-	observation := new(migrationResultObservation)
-	// 只沿加锁调用观察收尾阶段，迁移代码仍使用调用方上下文，嵌套操作独立报告结果。
-	lockCtx := context.WithValue(ctx, migrationResultKey{}, observation)
-	err := runner.withMigrationLock(lockCtx, func(store Store) error {
-		err := operation(store)
-		observation.returned.Store(true)
-		return err
-	})
-	return observation, err
-}
+type rollbackBatchesKey struct{}
 
 func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches int) (Result, error) {
-	history, definitions, _, err := runner.validatedHistory(ctx, store)
+	// 内置方言在读取所选批次时核验顺序证据；普通状态读取及自定义 Store 不需要此限制。
+	historyCtx := context.WithValue(ctx, rollbackBatchesKey{}, batches)
+	history, definitions, _, err := runner.validatedHistory(historyCtx, store)
 	if err != nil {
 		return Result{}, err
 	}
@@ -286,7 +276,8 @@ func (runner *Runner) InspectStatus(ctx context.Context) ([]Status, bool, error)
 }
 
 // ResolveDirty 在数据库级迁移锁内，把人工核验后的 schema 明确标记为已应用或已回滚。
-// 目标成功提交而全局校验或解锁仍失败时，错误链同时包含 ErrRecoveryCommitted 和失败原因。
+// 后置校验或解锁失败时保留原错误，确认目标已提交时另带 ErrRecoveryCommitted。
+// 目标存储的事务结局不可见时另带 ErrMigrationOutcomeUnknown，调用方应核验持久状态。
 func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution RecoveryResolution) error {
 	if runner == nil || ctx == nil || !migrationNamePattern.MatchString(name) {
 		return fmt.Errorf("%w: 恢复参数非法", ErrInvalidMigration)
@@ -294,9 +285,10 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 	if resolution != RecoveryMarkApplied && resolution != RecoveryMarkReverted {
 		return fmt.Errorf("%w: 未知恢复结论 %q", ErrInvalidMigration, resolution)
 	}
+	var target *DatabaseStore
 	var validationErr error
 	resolved := false
-	observation, lockErr := runner.withObservedMigrationLock(ctx, func(store Store) error {
+	lockErr := runner.withMigrationLock(ctx, func(store Store) error {
 		if err := runner.ensureInitialHistory(ctx, store); err != nil {
 			return fmt.Errorf("初始化迁移历史失败: %w", err)
 		}
@@ -324,20 +316,32 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 			return fmt.Errorf("恢复 dirty 迁移 %s 失败: %w", name, err)
 		}
 		resolved = true
+		// 任意 JournalStore 都可向多个数据库写入；只确认实际目标存储自己的提交。
+		target, _ = store.(*DatabaseStore)
 		// 在同一锁内检查剩余历史，把检查错误与目标事务的提交分开报告。
 		if err := store.Ensure(ctx); err != nil {
 			validationErr = fmt.Errorf("初始化迁移历史失败: %w", err)
 		} else {
 			_, _, _, validationErr = runner.readValidatedHistory(ctx, store)
 		}
-		return nil
+		// 第三方锁可以依回调错误回滚整笔业务事务；不能以 nil 隐去这次校验失败。
+		return validationErr
 	})
-	err := errors.Join(lockErr, validationErr)
-	outcome := observation.outcome.Load()
-	if err != nil && resolved && (outcome == observedCommit || lockErr == nil && outcome != unconfirmedCommit) {
-		return fmt.Errorf("%w: %s (%s): %w", ErrRecoveryCommitted, name, resolution, err)
+	err := lockErr
+	if validationErr != nil && !errors.Is(lockErr, validationErr) {
+		err = errors.Join(lockErr, validationErr)
 	}
-	return err
+	if err == nil || !resolved {
+		return err
+	}
+	switch target.recoveryOutcome() {
+	case recoveryDurable:
+		return fmt.Errorf("%w: %s (%s): %w", ErrRecoveryCommitted, name, resolution, err)
+	case recoveryRolledBack:
+		return err
+	default:
+		return errors.Join(ErrMigrationOutcomeUnknown, err)
+	}
 }
 
 func (runner *Runner) validateRecoveryTarget(

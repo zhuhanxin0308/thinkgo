@@ -129,9 +129,9 @@ func (app *App) publishApplicationService(candidate, previous *applicationServic
 	defer app.applicationServiceMu.Unlock()
 
 	if base := candidate.base; base != nil {
-		base.mu.Lock()
+		serviceOwnershipMu.Lock()
 		base.published = app
-		base.mu.Unlock()
+		serviceOwnershipMu.Unlock()
 	}
 	identity, _ := identifyProvider(candidate)
 	lifecycle.identities[identity] = struct{}{}

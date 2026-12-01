@@ -35,7 +35,7 @@ func (s *recoveryReadFailureStore) Applied(ctx context.Context) ([]History, erro
 	return s.Store.Applied(ctx)
 }
 
-func TestRecoveryReportsPostCommitHistoryReadFailure(t *testing.T) {
+func TestRecoveryReportsUnobservedHistoryReadFailure(t *testing.T) {
 	const name = "202608150001_create_users"
 	state := &coordinatedMigrationState{journal: []JournalEntry{{
 		Name: name, Checksum: firstChecksum, Batch: 1, Operation: JournalOperationApply, State: JournalFailed, FencingToken: 1,
@@ -51,8 +51,9 @@ func TestRecoveryReportsPostCommitHistoryReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = runner.ResolveDirty(t.Context(), name, RecoveryMarkApplied)
-	if !errors.Is(err, cause) || !errors.Is(err, ErrRecoveryCommitted) || len(state.history) != 1 || state.journal[0].State != JournalApplied {
-		t.Fatalf("后置读取失败必须保留已提交结论和错误原因：%v，%+v", err, state.journal)
+	if !errors.Is(err, cause) || errors.Is(err, ErrRecoveryCommitted) || !errors.Is(err, ErrMigrationOutcomeUnknown) ||
+		len(state.history) != 1 || state.journal[0].State != JournalApplied {
+		t.Fatalf("内存中的目标更新不能代替持久提交证明，后置错误必须保留：%v，%+v", err, state.journal)
 	}
 }
 

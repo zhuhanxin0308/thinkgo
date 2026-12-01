@@ -37,14 +37,14 @@ func (store *DatabaseStore) WithMigrationReadLock(ctx context.Context, callback 
 
 // withMigrationSession 集中管理锁生命周期，便于验证主错误、解锁错误与会话失效语义。
 func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) (resultErr error) {
-	return store.withAcquiredMigrationSession(ctx, session, false, func() (bool, error) {
-		bound := &DatabaseStore{
-			database:     store.database,
-			dialect:      store.dialect,
-			executor:     session,
-			session:      session,
-			sqliteLocked: store.dialect == "sqlite",
-		}
+	bound := &DatabaseStore{
+		database:     store.database,
+		dialect:      store.dialect,
+		executor:     session,
+		session:      session,
+		sqliteLocked: store.dialect == "sqlite",
+	}
+	return bound.withAcquiredMigrationSession(ctx, session, false, func() (bool, error) {
 		if err := bound.Ensure(ctx); err != nil {
 			return false, err
 		}
@@ -64,6 +64,24 @@ func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db
 		// 保存点成功回滚的业务错误仍需提交其已经持久化的 failed/applying journal。
 		return true, callbackErr
 	})
+}
+
+const (
+	recoveryUnconfirmed uint32 = iota
+	recoveryDurable
+	recoveryRolledBack
+)
+
+func (store *DatabaseStore) recoveryOutcome() uint32 {
+	if store == nil {
+		// 第三方目标可能借用调用方事务，即使没有实现 LockedStore。
+		return recoveryUnconfirmed
+	}
+	if store.sqliteLocked {
+		return store.sqliteOutcome.Load()
+	}
+	// 其他内置方言逐目标提交，后续协调锁的成败不改变结果。
+	return recoveryDurable
 }
 
 func (store *DatabaseStore) withMigrationReadSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) error {
@@ -127,12 +145,16 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 			commit = callbackReturned && safeSQLiteCommit
 		}
 		releaseErr := locker.Release(cleanupCtx, commit)
-		if observe && observation.returned.Load() {
-			if sqlite, ok := locker.(*sqliteMigrationLocker); ok && !sqlite.committed {
-				observation.outcome.Store(unconfirmedCommit)
+		if sqlite, ok := locker.(*sqliteMigrationLocker); ok {
+			if sqlite.committed {
+				store.sqliteOutcome.Store(recoveryDurable)
 			} else {
-				// 其他方言逐目标提交，SQLite 则以实际 COMMIT 结局为准；解锁故障不撤销提交。
-				observation.outcome.CompareAndSwap(noObservedCommit, observedCommit)
+				if !errors.Is(releaseErr, ErrMigrationOutcomeUnknown) {
+					store.sqliteOutcome.Store(recoveryRolledBack)
+				}
+				if observe && observation.returned.Load() {
+					observation.unconfirmed.Store(true)
+				}
 			}
 		}
 		if releaseErr != nil {

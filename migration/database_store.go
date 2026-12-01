@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
@@ -32,6 +33,7 @@ type DatabaseStore struct {
 	session       db.PinnedSQLConnection
 	fencingToken  int64
 	sqliteLocked  bool
+	sqliteOutcome atomic.Uint32
 	savepointMu   sync.Mutex
 	savepointErr  error
 	schemaMu      sync.Mutex
@@ -136,7 +138,21 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		// 无物理插入次序的方言继续使用迁移定义的名称次序作为次键。
 		slices.SortFunc(history, func(a, b History) int { return compareMigrationNames(a.Name, b.Name) })
 	}
-	orderAppliedHistory(history)
+	incomplete := orderAppliedHistory(history)
+	if batches, _ := ctx.Value(rollbackBatchesKey{}).(int); batches > 0 && store.dialect != "sqlite" && len(incomplete) != 0 {
+		// 名称仅能打破完整时间的平局，不能代替丢失的应用次序。单条记录本身无须排序。
+		for end := len(history); end > 0 && batches > 0; batches-- {
+			batch := history[end-1].Batch
+			start := end - 1
+			for start > 0 && history[start-1].Batch == batch {
+				start--
+			}
+			if end-start > 1 && incomplete[batch] {
+				return nil, fmt.Errorf("%w: 批次 %d 有不完整的应用时间，无法确认回滚顺序", ErrMigrationDrift, batch)
+			}
+			end = start
+		}
+	}
 	return history, nil
 }
 

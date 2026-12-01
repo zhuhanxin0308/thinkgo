@@ -178,7 +178,7 @@ func parseHistoryAppliedAt(raw string) (time.Time, bool) {
 
 // orderAppliedHistory 按批次升序整理历史。同批时间全部可用才比较时刻，
 // 缺失或相同的时间依靠稳定排序保留调用方提供的应用顺序。
-func orderAppliedHistory(history []History) {
+func orderAppliedHistory(history []History) map[int64]bool {
 	times := make(map[string]time.Time, len(history))
 	incomplete := make(map[int64]bool)
 	for _, entry := range history {
@@ -200,4 +200,5 @@ func orderAppliedHistory(history []History) {
 			return times[a.AppliedAt].Compare(times[b.AppliedAt])
 		}
 	})
+	return incomplete
 }

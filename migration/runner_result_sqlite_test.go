@@ -46,7 +46,7 @@ func TestSQLiteRecoverySeparatesConfirmedTargetFromRemainingDirty(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			runner, err := NewRunner(registry, decoratedSQLiteStore{store})
+			runner, err := NewRunner(registry, store)
 			if err != nil {
 				t.Fatal(err)
 			}
