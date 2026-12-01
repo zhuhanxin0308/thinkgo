@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -48,7 +49,7 @@ func TestWaitRequestTasksRespectsContextAndDoesNotCloseAdmission(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err = app.WaitRequestTasks(ctx); !errors.Is(err, context.Canceled) {
+	if err = app.WaitRequestTasks(ctx); !errors.Is(err, ErrRequestTasksPending) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("等待必须保留上下文错误: %v", err)
 	}
 	second, err := app.AcquireRequestTask(2, time.Second)
@@ -62,6 +63,57 @@ func TestWaitRequestTasksRespectsContextAndDoesNotCloseAdmission(t *testing.T) {
 	}
 	if _, err = app.AcquireRequestTask(0, time.Second); err == nil {
 		t.Fatal("非法容量必须被拒绝")
+	}
+}
+
+type requestGenerationContext struct {
+	context.Context
+	beforeDone func()
+}
+
+func (ctx requestGenerationContext) Done() <-chan struct{} {
+	ctx.beforeDone()
+	return ctx.Context.Done()
+}
+
+func TestWaitRequestTasksSettlesCapturedGeneration(t *testing.T) {
+	for _, scenario := range []string{"idle", "next-generation"} {
+		t.Run(scenario, func(t *testing.T) {
+			// 每轮都在 select 选择前让两个信号就绪，反复验证两种选择得到同一业务结果。
+			const trials = 64
+			for range trials {
+				app := &App{}
+				task, err := app.AcquireRequestTask(1, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				var next *RequestTask
+				wait := requestGenerationContext{ctx, sync.OnceFunc(func() {
+					// Done 在等待者取得本代信号后求值，先真实归还，再取消等待。
+					task.Release()
+					if scenario == "next-generation" {
+						next, err = app.AcquireOperationalRequestTask(time.Second)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					cancel()
+					if next != nil {
+						// 新等待者捕获下一代，仍须同时报告未完成任务和取消原因。
+						if err := app.WaitRequestTasks(ctx); !errors.Is(err, ErrRequestTasksPending) || !errors.Is(err, context.Canceled) {
+							t.Fatalf("下一代等待未保留在途状态：%v", err)
+						}
+					}
+				})}
+				waitErr := app.WaitRequestTasks(wait)
+				cancel()
+				next.Release()
+				if waitErr != nil {
+					t.Fatalf("已排空的旧等待代返回错误：%v", waitErr)
+				}
+			}
+		})
 	}
 }
 
