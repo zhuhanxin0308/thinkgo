@@ -90,6 +90,12 @@ func (command *OptimizeConfig) Execute(input *console.Input, output *console.Out
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, os.RemoveAll(staging)) }()
+	stagingRoot, err := os.OpenRoot(staging)
+	if err != nil {
+		return err
+	}
+	// 所有暂存读写都绑定到本次专属目录，关闭目录句柄后才移除临时树。
+	defer func() { returnErr = errors.Join(returnErr, stagingRoot.Close()) }()
 	for _, currentDirectory := range directories {
 		snapshot, err := optimizedConfigSnapshot(command.App, currentDirectory)
 		if err != nil {
@@ -103,12 +109,12 @@ func (command *OptimizeConfig) Execute(input *console.Input, output *console.Out
 		if _, err := configjson.ReadFile(content); err != nil {
 			return fmt.Errorf("校验应用 %q 配置缓存失败: %w", currentDirectory, err)
 		}
-		if err := os.WriteFile(filepath.Join(staging, currentDirectory+".json"), content, 0o600); err != nil {
+		if err := stagingRoot.WriteFile(currentDirectory+".json", content, 0o600); err != nil {
 			return fmt.Errorf("暂存应用 %q 配置缓存失败: %w", currentDirectory, err)
 		}
 	}
 	for _, currentDirectory := range directories {
-		content, err := os.ReadFile(filepath.Join(staging, currentDirectory+".json"))
+		content, err := stagingRoot.ReadFile(currentDirectory + ".json")
 		if err != nil {
 			return fmt.Errorf("读取应用 %q 暂存配置失败: %w", currentDirectory, err)
 		}
