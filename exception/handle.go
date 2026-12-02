@@ -161,15 +161,6 @@ func (h *Handle) Render(w http.ResponseWriter, r *http.Request, recovered interf
 	return writeTextResponse(w, http.StatusInternalServerError, internalServerErrorText)
 }
 
-func safeErrorsAs(err error, target interface{}) (matched bool) {
-	defer func() {
-		if recover() != nil {
-			matched = false
-		}
-	}()
-	return errors.As(err, target) && !isNilValue(reflect.ValueOf(target).Elem().Interface())
-}
-
 func validateKnownExceptionStatus(status int) error {
 	if validExceptionStatus(status) {
 		return nil
@@ -301,8 +292,8 @@ func (h *Handle) reportHTTPException(err *HttpException) {
 	}
 
 	ctx := map[string]interface{}{"status": err.StatusCode}
-	if err.Cause != nil {
-		ctx["cause"] = safeExceptionLogText(err.Cause)
+	if cause := err.Unwrap(); cause != nil {
+		ctx["cause"] = safeExceptionLogText(cause)
 	}
 	if err.StatusCode >= http.StatusInternalServerError {
 		ctx["stack"] = string(debug.Stack())

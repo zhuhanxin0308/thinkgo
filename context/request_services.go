@@ -13,6 +13,8 @@ import (
 var (
 	// ErrRequestServiceScopeUnavailable 表示请求未绑定可用的服务作用域。
 	ErrRequestServiceScopeUnavailable = errors.New("request service scope is unavailable")
+	// 请求清理后仍可识别作用域不可用，但宿主不能重试根容器。
+	errRequestServiceScopeCleaned = errors.Join(ErrRequestServiceScopeUnavailable, ErrRequestCleaned)
 )
 
 // ServiceResolver 定义请求作用域解析服务所需的最小契约。
@@ -88,15 +90,14 @@ func (r *Request) Make(abstract string, params ...interface{}) (interface{}, err
 		return nil, ErrRequestServiceScopeUnavailable
 	}
 	if r.cleanupStarted.Load() {
-		return nil, ErrRequestServiceScopeUnavailable
+		return nil, errRequestServiceScopeCleaned
 	}
-	resolver := r.beginServiceResolution()
-	if resolver == nil {
-		return nil, ErrRequestServiceScopeUnavailable
+	resolver, err := r.beginServiceResolution()
+	if err != nil {
+		return nil, err
 	}
 	defer r.endServiceResolution()
 	var resolved interface{}
-	var err error
 	if contextual, ok := resolver.(ContextualServiceResolver); ok {
 		resolved, err = contextual.MakeContext(r.Context(), abstract, params...)
 	} else {
@@ -113,14 +114,17 @@ func (r *Request) Make(abstract string, params ...interface{}) (interface{}, err
 }
 
 // 解析器快照与准入计数在同一临界区取得。回调可以重绑定，原作用域仍由请求持有至统一清理。
-func (r *Request) beginServiceResolution() ServiceResolver {
+func (r *Request) beginServiceResolution() (ServiceResolver, error) {
 	r.serviceMu.Lock()
 	defer r.serviceMu.Unlock()
-	if r.cleanupStarted.Load() || r.serviceClosed || r.serviceResolver == nil {
-		return nil
+	if r.cleanupStarted.Load() || r.serviceClosed {
+		return nil, errRequestServiceScopeCleaned
+	}
+	if r.serviceResolver == nil {
+		return nil, ErrRequestServiceScopeUnavailable
 	}
 	r.serviceResolving++
-	return r.serviceResolver
+	return r.serviceResolver, nil
 }
 
 func (r *Request) endServiceResolution() {

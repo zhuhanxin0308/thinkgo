@@ -92,8 +92,10 @@ func TestActionDependencyFactoryErrorAcrossHandlers(t *testing.T) {
 
 type actionDependencyResolver func(string) (any, error)
 
-func (resolver actionDependencyResolver) Make(name string, _ ...any) (any, error) { return resolver(name) }
-func (actionDependencyResolver) Close() error                                     { return nil }
+func (resolver actionDependencyResolver) Make(name string, _ ...any) (any, error) {
+	return resolver(name)
+}
+func (actionDependencyResolver) Close() error { return nil }
 
 func TestActionDependencyFallbackRequiresDirectMissingName(t *testing.T) {
 	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
