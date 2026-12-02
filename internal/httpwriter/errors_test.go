@@ -74,3 +74,16 @@ func TestCommitOutcomePreservesTransportProvenance(t *testing.T) {
 		t.Fatal("未运行钩子时应保留独立传输结果")
 	}
 }
+
+// 来源相同才可认定整棵错误树只含拒写；循环和其他独立原因都应有界失败。
+func TestWriteRefusalRequiresEveryCause(t *testing.T) {
+	refused := RefuseWrite(http.ErrContentLength)
+	if !IsOnlyWriteRefusal(fmt.Errorf("业务包装：%w", refused)) || !IsHandledCommit(refused, false) || !errors.Is(refused, http.ErrContentLength) {
+		t.Fatal("业务拒写丢失了自身身份或原始哨兵")
+	}
+	for _, other := range []error{http.ErrContentLength, CommitOutcome(http.ErrContentLength, nil), io.ErrUnexpectedEOF, &cyclicError{}} {
+		if IsOnlyWriteRefusal(errors.Join(refused, other)) {
+			t.Fatal("独立原因被归类为普通写入拒绝")
+		}
+	}
+}

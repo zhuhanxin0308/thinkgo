@@ -727,7 +727,7 @@ func safeCloseCompressionWriter(writer *CompressionResponseWriter) (err error) {
 	}()
 	err = writer.Close()
 	// 宿主按实体实际剩余长度收尾，公开 Close 仍向业务报告未能释放的额外缓冲。
-	if httpwriter.IsContentLengthRefusal(err) {
+	if httpwriter.IsOnlyWriteRefusal(err) {
 		return nil
 	}
 	return err

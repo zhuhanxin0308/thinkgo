@@ -86,7 +86,7 @@ func IsResponseTransmissionError(err error) bool {
 }
 
 func markResponseTransmissionError(err error) error {
-	if err == nil || httpwriter.IsContentLengthRefusal(err) {
+	if err == nil || httpwriter.IsOnlyWriteRefusal(err) {
 		return err
 	}
 	return &responseTransmissionError{err: err}
@@ -729,7 +729,7 @@ func (w *deferredStreamWriter) Write(body []byte) (int, error) {
 	if err == nil && written != len(body) {
 		err = io.ErrShortWrite
 	}
-	if !httpwriter.IsContentLengthRefusal(err) {
+	if !httpwriter.IsOnlyWriteRefusal(err) {
 		w.writeErr = errors.Join(w.writeErr, err)
 	}
 	return written, err

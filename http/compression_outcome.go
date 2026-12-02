@@ -42,7 +42,7 @@ type fixedLengthBodyWriter struct {
 
 func (w *fixedLengthBodyWriter) Write(body []byte) (int, error) {
 	if int64(len(body)) > w.remaining {
-		return 0, httpwriter.ErrContentLengthRefused
+		return 0, httpwriter.RefuseWrite(http.ErrContentLength)
 	}
 	n, err := w.Writer.Write(body)
 	w.remaining -= int64(n)
@@ -53,11 +53,11 @@ type bodylessWriter struct{ io.Writer }
 
 func (w bodylessWriter) Write(body []byte) (int, error) {
 	if len(body) > 0 {
-		return 0, httpwriter.CommitOutcome(http.ErrBodyNotAllowed, nil)
+		return 0, httpwriter.RefuseWrite(http.ErrBodyNotAllowed)
 	}
 	n, err := w.Writer.Write(body)
 	if err == http.ErrBodyNotAllowed {
-		err = httpwriter.CommitOutcome(err, nil)
+		err = httpwriter.RefuseWrite(err)
 	}
 	return n, err
 }
@@ -117,11 +117,11 @@ func (w *CompressionResponseWriter) forwardingError() error {
 	for owner.inner != nil {
 		owner = owner.inner
 		if owner.closed {
-			return errors.Join(io.ErrClosedPipe, owner.compressionErr)
+			return errors.Join(httpwriter.RefuseWrite(io.ErrClosedPipe), owner.compressionErr)
 		}
 	}
 	if tracker := owner.bodyPolicy; tracker != nil && tracker.representation != nil && tracker.representation != owner {
-		return ErrResponseBoundaryCrossed
+		return httpwriter.RefuseWrite(ErrResponseBoundaryCrossed)
 	}
 	return nil
 }
@@ -134,7 +134,7 @@ func (w *CompressionResponseWriter) checkWritable() error {
 		if err := w.checkLateDigest(); err != nil {
 			return errors.Join(io.ErrClosedPipe, err)
 		}
-		return errors.Join(io.ErrClosedPipe, w.compressionErr)
+		return errors.Join(httpwriter.RefuseWrite(io.ErrClosedPipe), w.compressionErr)
 	}
 	if err := w.forwardingError(); err != nil {
 		if lateErr := w.checkLateDigest(); lateErr != nil {
