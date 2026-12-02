@@ -90,7 +90,7 @@ func createAppCache(app *App, rawConfig map[string]interface{}) (*cache.Cache, e
 	manager := cache.NewCache(nil, drivers[defaultStore])
 	optionsByName := make(map[string]cache.StoreOptions, len(specs))
 	for _, spec := range specs {
-		optionsByName[spec.name] = cache.StoreOptions{Expire: spec.expire, TagPrefix: spec.tagPrefix}
+		optionsByName[spec.name] = cache.StoreOptions{Expire: spec.expire}
 	}
 	if err = manager.ConfigureStore("default", optionsByName[defaultStore]); err != nil {
 		return nil, errors.Join(fmt.Errorf("配置默认缓存 store %q 失败: %w", defaultStore, err), manager.Close())
