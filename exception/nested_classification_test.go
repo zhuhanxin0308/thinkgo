@@ -22,6 +22,13 @@ func (adapter concreteBusinessAdapter) As(target any) bool {
 	return errors.As(adapter.error, target)
 }
 
+type classifiedBusinessCause struct {
+	concreteBusinessAdapter
+	cause error
+}
+
+func (adapter classifiedBusinessCause) Unwrap() error { return adapter.cause }
+
 func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 	business := NewBusinessException(101, "业务冲突").WithStatus(http.StatusConflict)
 	internal := NewHttpException(http.StatusInternalServerError, "动作依赖不可用")
@@ -39,6 +46,7 @@ func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 		{"业务包装HTTP", NewBusinessException(102, "业务冲突").WithStatus(http.StatusConflict).WithCause(failure), http.StatusConflict, "BusinessException"},
 		{"并列分支按顺序分类", errors.Join(failure, business), http.StatusInternalServerError, "HttpException"},
 		{"第三方只转交具体异常", concreteBusinessAdapter{business}, http.StatusConflict, "BusinessException"},
+		{"第三方分类先于内部原因", classifiedBusinessCause{concreteBusinessAdapter{business}, internal}, http.StatusConflict, "BusinessException"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logger := &mockExceptionLogger{}

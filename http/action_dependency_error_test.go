@@ -141,3 +141,28 @@ func TestActionDependencyFallbackRequiresDirectMissingName(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanedRequestDoesNotConstructApplicationDependency(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
+	host := newTestHTTPHandler(t, app)
+	target := reflect.TypeFor[businessRepository]()
+	rootCalls := 0
+	if err := app.BindFactory(target.String(), func() businessRepository {
+		rootCalls++
+		return &memoryBusinessRepository{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := app.NewScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil), fwcontext.WithServiceScope(scope, scope))
+	if err := req.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = host.resolveControllerActionService(req, target)
+	if !errors.Is(err, fwcontext.ErrRequestServiceScopeUnavailable) || !errors.Is(err, fwcontext.ErrRequestCleaned) || rootCalls != 0 {
+		t.Fatalf("请求清理后错误地重建服务: err=%v rootCalls=%d", err, rootCalls)
+	}
+}
