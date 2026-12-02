@@ -192,6 +192,9 @@ func TestCommittedLengthTracksNegotiatedBytes(t *testing.T) {
 			writer := NewCompressionResponseWriter(tracker, req, 1, nil)
 			if err := tracker.BeforeCommit(func(h http.Header) error {
 				h.Set("Content-Length", "2")
+				if coding == "gzip" {
+					h["content-length"] = []string{"2"}
+				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -206,11 +209,34 @@ func TestCommittedLengthTracksNegotiatedBytes(t *testing.T) {
 			if err := errors.Join(writer.Close(), tracker.finalTransportError()); err != nil {
 				t.Fatal(err)
 			}
-			if coding == "gzip" && (rec.Result().Header.Get("Content-Length") != "" || rec.Result().Header.Get("Content-Encoding") != "gzip") {
+			if coding == "gzip" && (len(rec.Result().Header["content-length"]) != 0 || rec.Result().Header.Get("Content-Length") != "" || rec.Result().Header.Get("Content-Encoding") != "gzip") {
 				t.Fatalf("动态编码仍使用原实体的长度：%v", rec.Result().Header)
 			}
 		})
 	}
+}
+
+// 业务回调同时报告独立错误时，已写满实体也不能把这项错误降级为普通协议拒绝。
+func TestStreamJoinedLengthRefusalAndIO(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+	if _, err := mustHTTPRoute(t, app).Get("/mixed", func(*fwcontext.Request) *fwcontext.Response {
+		return fwcontext.NewResponse().Stream(func(w io.Writer) error {
+			w.(http.ResponseWriter).Header().Set("Content-Length", "2")
+			if _, err := io.WriteString(w, "OK"); err != nil {
+				return err
+			}
+			_, err := io.WriteString(w, "X")
+			return errors.Join(err, io.ErrUnexpectedEOF)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Fatalf("独立的回调传输错误未中止请求：%v", got)
+		}
+	}()
+	newTestHTTPHandler(t, app).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/mixed", nil))
 }
 
 func TestFixedLengthKeepsIndependentTransportError(t *testing.T) {
