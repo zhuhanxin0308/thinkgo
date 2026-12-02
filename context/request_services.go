@@ -3,6 +3,7 @@ package context
 import (
 	stdcontext "context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 
@@ -103,6 +104,10 @@ func (r *Request) Make(abstract string, params ...interface{}) (interface{}, err
 	}
 	if aware, ok := resolver.(cleanupAwareServiceResolver); !ok || aware.HasRequestScopedResources() {
 		r.cleanupNeedsSupervisor.Store(true)
+	}
+	// 区分解析器内部故障和本请求尚无作用域，宿主只能在后一种情况使用应用容器。
+	if err == ErrRequestServiceScopeUnavailable {
+		err = fmt.Errorf("解析请求服务 %q 失败: %w", abstract, err)
 	}
 	return resolved, err
 }

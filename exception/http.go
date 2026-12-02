@@ -8,6 +8,7 @@ type HttpException struct {
 	StatusCode      int                    // HTTP 状态码
 	Message         string                 // 错误消息
 	Data            map[string]interface{} // 附加数据
+	Cause           error                  // 内部原因，仅用于服务端诊断
 	dataSnapshotErr error
 }
 
@@ -35,4 +36,20 @@ func (e *HttpException) WithData(data map[string]interface{}) *HttpException {
 	}
 	e.Data, e.dataSnapshotErr = snapshotExceptionData(data, nil)
 	return e
+}
+
+// WithCause 挂接内部原因，HTTP 状态和响应正文仍由当前异常决定。
+func (e *HttpException) WithCause(cause error) *HttpException {
+	if e != nil {
+		e.Cause = cause
+	}
+	return e
+}
+
+// Unwrap 保留标准 errors.Is 和 errors.As 对底层故障的访问。
+func (e *HttpException) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }

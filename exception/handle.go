@@ -129,24 +129,23 @@ func (h *Handle) Render(w http.ResponseWriter, r *http.Request, recovered interf
 	}
 
 	exposeDetails := h != nil && h.App != nil && h.App.IsDebug() && canExposeDebugPage(r)
-	if business := asBusinessException(recovered); business != nil {
-		statusErr := validateKnownExceptionStatus(business.HTTPStatus)
+	switch typed := classifyException(recovered).(type) {
+	case *BusinessException:
+		statusErr := validateKnownExceptionStatus(typed.HTTPStatus)
 		if statusErr != nil {
 			h.Report(statusErr)
 			return errors.Join(statusErr, h.renderInternalServerError(w, r))
 		}
-		return h.renderBusinessException(w, r, business, exposeDetails)
-	}
-	if validation := asValidateException(recovered); validation != nil {
-		return h.renderValidateException(w, r, validation)
-	}
-	if httpException := asHTTPException(recovered); httpException != nil {
-		statusErr := validateKnownExceptionStatus(httpException.StatusCode)
+		return h.renderBusinessException(w, r, typed, exposeDetails)
+	case *ValidateException:
+		return h.renderValidateException(w, r, typed)
+	case *HttpException:
+		statusErr := validateKnownExceptionStatus(typed.StatusCode)
 		if statusErr != nil {
 			h.Report(statusErr)
 			return errors.Join(statusErr, h.renderInternalServerError(w, r))
 		}
-		return h.renderHttpException(w, r, httpException, exposeDetails)
+		return h.renderHttpException(w, r, typed, exposeDetails)
 	}
 
 	media := exceptionResponseMedia(r)
@@ -160,42 +159,6 @@ func (h *Handle) Render(w http.ResponseWriter, r *http.Request, recovered interf
 		return writeTextResponse(w, http.StatusInternalServerError, safeExceptionText(recovered))
 	}
 	return writeTextResponse(w, http.StatusInternalServerError, internalServerErrorText)
-}
-
-func asBusinessException(value interface{}) *BusinessException {
-	err, ok := value.(error)
-	if !ok || isNilValue(value) {
-		return nil
-	}
-	var target *BusinessException
-	if safeErrorsAs(err, &target) {
-		return target
-	}
-	return nil
-}
-
-func asValidateException(value interface{}) *ValidateException {
-	err, ok := value.(error)
-	if !ok || isNilValue(value) {
-		return nil
-	}
-	var target *ValidateException
-	if safeErrorsAs(err, &target) {
-		return target
-	}
-	return nil
-}
-
-func asHTTPException(value interface{}) *HttpException {
-	err, ok := value.(error)
-	if !ok || isNilValue(value) {
-		return nil
-	}
-	var target *HttpException
-	if safeErrorsAs(err, &target) {
-		return target
-	}
-	return nil
 }
 
 func safeErrorsAs(err error, target interface{}) (matched bool) {
@@ -309,16 +272,15 @@ func (h *Handle) Report(err interface{}) {
 	if !exceptionLogLevelEnabled(h.Log, frameworkLog.LevelError) && !exceptionLogLevelEnabled(h.Log, frameworkLog.LevelWarning) {
 		return
 	}
-	if business := asBusinessException(err); business != nil {
-		h.reportBusinessException(business)
+	switch typed := classifyException(err).(type) {
+	case *BusinessException:
+		h.reportBusinessException(typed)
 		return
-	}
-	if validation := asValidateException(err); validation != nil {
-		h.reportValidateException(validation)
+	case *ValidateException:
+		h.reportValidateException(typed)
 		return
-	}
-	if httpException := asHTTPException(err); httpException != nil {
-		h.reportHTTPException(httpException)
+	case *HttpException:
+		h.reportHTTPException(typed)
 		return
 	}
 	if !exceptionLogLevelEnabled(h.Log, frameworkLog.LevelError) {
@@ -339,6 +301,9 @@ func (h *Handle) reportHTTPException(err *HttpException) {
 	}
 
 	ctx := map[string]interface{}{"status": err.StatusCode}
+	if err.Cause != nil {
+		ctx["cause"] = safeExceptionLogText(err.Cause)
+	}
 	if err.StatusCode >= http.StatusInternalServerError {
 		ctx["stack"] = string(debug.Stack())
 		h.reportLogMessage(frameworkLog.LevelError, err.Message, ctx)
@@ -740,13 +705,12 @@ func isJSONMediaType(mediaType string) bool {
 
 // getErrorType 返回异常类型名。
 func getErrorType(err interface{}) string {
-	if asBusinessException(err) != nil {
+	switch classifyException(err).(type) {
+	case *BusinessException:
 		return "BusinessException"
-	}
-	if asValidateException(err) != nil {
+	case *ValidateException:
 		return "ValidateException"
-	}
-	if asHTTPException(err) != nil {
+	case *HttpException:
 		return "HttpException"
 	}
 	if _, ok := err.(error); ok {
