@@ -3,7 +3,9 @@ package http
 import (
 	"errors"
 	"io"
+	"iter"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
@@ -12,6 +14,21 @@ import (
 
 // ErrLateResponseDigest 表示动态编码已提交，业务才首次声明原字节的摘要。
 var ErrLateResponseDigest = errors.New("动态编码已提交，无法发送未预告的原表示摘要")
+
+// responseFieldValues 读取业务直接赋值的同名字段，只检查协商条件，不改动原头。
+func responseFieldValues(header http.Header, field string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for name, values := range header {
+			if strings.EqualFold(name, field) {
+				for _, value := range values {
+					if !yield(value) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
 
 // checkedBodyWriter 防止编码器把无错误的下游短写当作完整输出。
 type checkedBodyWriter struct{ io.Writer }

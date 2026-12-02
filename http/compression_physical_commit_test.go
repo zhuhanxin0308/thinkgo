@@ -26,7 +26,11 @@ func TestLateDigestTerminatesCompressedResponse(t *testing.T) {
 						t.Error(err)
 					}
 					<-allowLate
-					w.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:fixture:")
+					if operation == "write" {
+						w.Header().Set("Repr-Digest", "sha-256=:fixture:")
+					} else {
+						w.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:fixture:")
+					}
 					var err error
 					switch operation {
 					case "write":

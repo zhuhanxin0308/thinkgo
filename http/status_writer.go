@@ -205,9 +205,7 @@ func (w *statusTrackingResponseWriter) ResetUncommitted() bool {
 	if w == nil || w.state != responseStateOpen || w.commitErr != nil {
 		return false
 	}
-	for key := range w.Header() {
-		w.Header().Del(key)
-	}
+	clear(w.Header())
 	w.hooks = nil
 	w.status = http.StatusOK
 	w.commitErr = nil

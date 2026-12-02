@@ -145,7 +145,9 @@ type CompressionResponseWriter struct {
 	rejected       bool
 }
 
-// NewCompressionResponseWriter 创建新的压缩响应写入器。
+// NewCompressionResponseWriter 创建按需压缩写入器。嵌套时由最接近传输的压缩器协商编码。
+// 需要协调框架提交钩子和物理提交状态的包装器，应通过 Unwrap 或 FrameworkResponseWriter 公开下层。
+// 独立 net/http 服务须保留底层写截止时间能力以中止网络传输。调用方应检查 Write、FlushError 和 Close 的错误。
 func NewCompressionResponseWriter(w http.ResponseWriter, r *http.Request, minSize int, levels map[string]int) *CompressionResponseWriter {
 	return newCompressionResponseWriter(w, r, minSize, levels, true)
 }
@@ -309,7 +311,7 @@ func (w *CompressionResponseWriter) Close() error {
 
 // Abort 丢弃失败响应的剩余内容并释放压缩器，绝不向客户端补写成功尾部。
 func (w *CompressionResponseWriter) Abort() {
-	if w == nil {
+	if w == nil || w.commitInProgress() {
 		return
 	}
 	if w.rejected {
@@ -330,7 +332,7 @@ func (w *CompressionResponseWriter) Abort() {
 
 // ResetUncommitted 丢弃尚未提交的业务缓冲和响应头，并同步重置底层未提交写入器的钩子与头状态，供统一异常处理安全重写响应。
 func (w *CompressionResponseWriter) ResetUncommitted() bool {
-	if w == nil || w.closed || w.wroteHeader {
+	if w == nil || w.closed || w.commitInProgress() || w.wroteHeader && w.inner == nil {
 		return false
 	}
 	if !resetUnderlyingUncommitted(w.ResponseWriter) {
@@ -338,41 +340,30 @@ func (w *CompressionResponseWriter) ResetUncommitted() bool {
 	}
 	w.buffer.Reset()
 	w.headerSet = false
+	w.wroteHeader = false
 	w.statusCode = http.StatusOK
 	w.Writer = nil
 	w.compressionErr = nil
 	w.rejected = false
-	for key := range w.Header() {
-		w.Header().Del(key)
-	}
+	clear(w.Header())
 	addVaryHeader(w.Header(), "Accept-Encoding")
 	return true
 }
 
 func resetUnderlyingUncommitted(writer http.ResponseWriter) bool {
-	for current := writer; current != nil; {
-		if resetter, ok := current.(interface{ ResetUncommitted() bool }); ok {
-			return resetter.ResetUncommitted()
+	for range maxWriterObservationLayers {
+		switch current := writer.(type) {
+		case interface{ ResetUncommitted() bool }:
+			return current.ResetUncommitted()
+		case interface{ FrameworkResponseWriter() http.ResponseWriter }:
+			writer = current.FrameworkResponseWriter()
+		case interface{ Unwrap() http.ResponseWriter }:
+			writer = current.Unwrap()
+		default:
+			return true
 		}
-		if bridge, ok := current.(interface{ FrameworkResponseWriter() http.ResponseWriter }); ok {
-			next := bridge.FrameworkResponseWriter()
-			if next == current {
-				break
-			}
-			current = next
-			continue
-		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
 	}
-	return true
+	return false
 }
 
 func (w *CompressionResponseWriter) hasStarted() bool {
@@ -432,6 +423,16 @@ func (w *CompressionResponseWriter) startWriter(allowSmallPlain bool) {
 		return
 	}
 	tracker := w.bodyPolicy
+	if tracker != nil && tracker.Written() {
+		// 新安装的公开包装器只能延续已发送响应的编码和状态。
+		w.statusCode = tracker.Status()
+		w.Writer = w.ResponseWriter
+		w.wroteHeader = true
+		if tracker.transportErr != nil {
+			w.compressionErr = errors.Join(w.compressionErr, tracker.transportErr)
+		}
+		return
+	}
 	if tracker != nil && tracker.prepareFinal() != nil {
 		// 底层按钩子错误提交失败响应，后续写入也由它返回同一错误。
 		w.buffer.Reset()
@@ -484,7 +485,7 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 	if w.encoding == "" {
 		return true
 	}
-	for _, line := range w.Header().Values("Content-Encoding") {
+	for line := range responseFieldValues(w.Header(), "Content-Encoding") {
 		if strings.TrimSpace(line) != "" {
 			return true
 		}
@@ -520,8 +521,11 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 	if w.statusCode >= http.StatusOK && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusResetContent && w.statusCode != http.StatusNotModified &&
 		w.responseCodingRejected() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
-		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer"} {
-			w.Header().Del(name)
+		for name := range w.Header() {
+			switch http.CanonicalHeaderKey(name) {
+			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer":
+				delete(w.Header(), name)
+			}
 		}
 		httpheader.RemoveRepresentationValidators(w.Header())
 		w.Header().Set("Content-Length", "0")
@@ -547,7 +551,7 @@ func (w *CompressionResponseWriter) responseCodingRejected() bool {
 		return false
 	}
 	encoded := false
-	for _, line := range w.Header().Values("Content-Encoding") {
+	for line := range responseFieldValues(w.Header(), "Content-Encoding") {
 		for item := range strings.SplitSeq(line, ",") {
 			coding := strings.ToLower(strings.TrimSpace(item))
 			if coding == "" || coding == "identity" {
