@@ -710,7 +710,7 @@ func (w *deferredStreamWriter) FlushError() error {
 		return w.writeErr
 	}
 	err := httpwriter.Flush(w.writer)
-	w.writeErr = errors.Join(w.writeErr, err)
+	w.recordWriteError(err)
 	return err
 }
 
@@ -729,10 +729,15 @@ func (w *deferredStreamWriter) Write(body []byte) (int, error) {
 	if err == nil && written != len(body) {
 		err = io.ErrShortWrite
 	}
-	if !httpwriter.IsOnlyWriteRefusal(err) {
+	w.recordWriteError(err)
+	return written, err
+}
+
+// 拒写只影响当前操作，流回调可提交符合最终边界的正文；真正的发送故障须保留到 Send 返回。
+func (w *deferredStreamWriter) recordWriteError(err error) {
+	if err != nil && !httpwriter.IsOnlyWriteRefusal(err) {
 		w.writeErr = errors.Join(w.writeErr, err)
 	}
-	return written, err
 }
 
 func (w *deferredStreamWriter) commit() {
