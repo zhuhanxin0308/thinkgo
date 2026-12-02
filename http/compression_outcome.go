@@ -55,7 +55,16 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 	if err == http.ErrBodyNotAllowed && (w.statusCode < http.StatusOK || w.statusCode == http.StatusNoContent || w.statusCode == http.StatusNotModified) {
 		return
 	}
+	w.recordTransportError(err)
+}
+
+// 处理器可以自行关闭公开写入器，已提交响应的首次传输失败仍必须由宿主收尾时中止。
+func (w *CompressionResponseWriter) recordTransportError(err error) {
 	w.compressionErr = errors.Join(w.compressionErr, err)
+	tracker := w.bodyPolicy
+	if w.inner == nil && tracker != nil && tracker.state == responseStateFinalCommitted && tracker.transportErr == nil && !w.hasForeignEncoding() {
+		tracker.transportErr = err
+	}
 }
 
 func (w *CompressionResponseWriter) commitInProgress() bool {

@@ -409,7 +409,7 @@ func (w *CompressionResponseWriter) flushResponse() error {
 		flushErr = nil
 	}
 	if flushErr != nil && !httpwriter.IsHandledCommit(flushErr, true) {
-		w.compressionErr = errors.Join(w.compressionErr, flushErr)
+		w.recordTransportError(flushErr)
 	}
 	var commitErr error
 	if w.bodyPolicy != nil {
