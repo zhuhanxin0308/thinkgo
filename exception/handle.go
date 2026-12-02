@@ -3,7 +3,6 @@ package exception
 import (
 	"bytes"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -597,7 +596,7 @@ func marshalExceptionJSON(payload interface{}) (body []byte, err error) {
 			err = fmt.Errorf("序列化异常 JSON 时发生 panic: %s", safeExceptionText(recovered))
 		}
 	}()
-	return json.Marshal(frameworkContext.NormalizeJSONTimes(payload))
+	return frameworkContext.MarshalJSON(payload)
 }
 
 func writeTextResponse(w http.ResponseWriter, code int, message string) error {
