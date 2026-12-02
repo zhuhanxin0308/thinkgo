@@ -26,10 +26,15 @@ type responseCommitState uint8
 const (
 	responseStateOpen responseCommitState = iota
 	responseStatePreparing
+	responseStateAbandoned
 	responseStateFinalCommitted
 	responseStateTerminal
 	responseStateHijacked
 )
+
+func (state responseCommitState) ended() bool {
+	return state == responseStateTerminal || state == responseStateAbandoned
+}
 
 // responseCommitStatusProvider 允许提交钩子把已知冲突映射成安全的最终状态。
 type responseCommitStatusProvider interface {
@@ -108,7 +113,7 @@ func isInterimHTTPStatus(statusCode int) bool {
 
 // Write 在隐式最终提交 200 后写出实体；提交钩子失败时拒绝泄漏业务实体。
 func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
-	if w == nil || w.state == responseStatePreparing || w.state == responseStateTerminal {
+	if w == nil || w.state == responseStatePreparing || w.state.ended() {
 		return 0, ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -275,7 +280,7 @@ func (w *statusTrackingResponseWriter) Flush() {
 func (w *statusTrackingResponseWriter) FlushError() error { return w.flushResponse() }
 
 func (w *statusTrackingResponseWriter) flushResponse() error {
-	if w == nil || w.state == responseStatePreparing || w.state == responseStateTerminal {
+	if w == nil || w.state == responseStatePreparing || w.state.ended() {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -327,7 +332,7 @@ func (w *statusTrackingResponseWriter) Push(target string, opts *http.PushOption
 }
 
 func (w *statusTrackingResponseWriter) pushResponse(target string, opts *http.PushOptions) error {
-	if w == nil || w.state == responseStateHijacked || w.state == responseStateTerminal {
+	if w == nil || w.state == responseStateHijacked || w.state.ended() {
 		return ErrResponseBoundaryCrossed
 	}
 	pusher, ok := w.ResponseWriter.(http.Pusher)

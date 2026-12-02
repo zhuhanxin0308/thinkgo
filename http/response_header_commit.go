@@ -17,6 +17,24 @@ func (w *statusTrackingResponseWriter) Header() http.Header {
 	return w.header
 }
 
+// beginTerminal 先关闭业务写入。后台监督超时后不得首次访问已归还的传输层，即使从未提交状态行。
+func (w *statusTrackingResponseWriter) beginTerminal(supervised bool) {
+	switch w.state {
+	case responseStateHijacked:
+		if supervised && w.header == nil {
+			w.header = make(http.Header)
+		}
+		return
+	case responseStateFinalCommitted:
+		w.state = responseStateTerminal
+	default:
+		w.state = responseStateAbandoned
+	}
+	if supervised {
+		w.Header()
+	}
+}
+
 // publishHeaders 在每个信息响应和最终状态行前发布业务头，保留字段删除及非规范拼写。
 func (w *statusTrackingResponseWriter) publishHeaders() {
 	if w.header == nil {

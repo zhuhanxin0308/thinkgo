@@ -543,13 +543,7 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}()
 	// 异常渲染、响应提交和访问日志都可能调用扩展；先登记收尾，再执行这些步骤。
 	defer func() {
-		if state.statusWriter.state == responseStateFinalCommitted {
-			state.statusWriter.state = responseStateTerminal
-			if boundedEnd {
-				// 超时后监督任务仍可继续，提前断开它与传输层头映射的联系。
-				state.statusWriter.Header()
-			}
-		}
+		state.statusWriter.beginTerminal(boundedEnd)
 		requestErr = errors.Join(requestErr, state.publishResponseTrailers())
 		finished, err := h.endServedRequest(endContext, state, boundedEnd, endPlan)
 		requestErr = errors.Join(requestErr, err)

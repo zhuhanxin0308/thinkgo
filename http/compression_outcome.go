@@ -97,6 +97,9 @@ func (w *CompressionResponseWriter) checkWritable() error {
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
 	}
 	if err := w.forwardingError(); err != nil {
+		if lateErr := w.checkLateDigest(); lateErr != nil {
+			return errors.Join(err, lateErr)
+		}
 		return err
 	}
 	return w.checkLateDigest()
