@@ -15,7 +15,15 @@ func IsOnlyUnsupported(err error) bool {
 	return onlyCauses(err, true, false)
 }
 
-// CommitOutcome 区分已送达的替代响应与真正的传输失败，保留错误的原始身份。
+// ErrContentLengthRefused 仅表示框架在写入底层之前拦截了越界实体；底层可以独立返回同名标准错误。
+var ErrContentLengthRefused = CommitOutcome(http.ErrContentLength, nil)
+
+// IsContentLengthRefusal 排除附带真实传输错误的联合错误。
+func IsContentLengthRefusal(err error) bool {
+	return errors.Is(err, ErrContentLengthRefused) && IsHandledCommit(err, false)
+}
+
+// CommitOutcome 区分不影响已提交响应的操作拒绝与真正的传输失败，保留错误的原始身份。
 func CommitOutcome(commitErr, transportErr error) error {
 	if commitErr == nil {
 		return transportErr
@@ -30,7 +38,7 @@ type commitOutcome struct {
 
 func (e commitOutcome) Unwrap() error { return e.error }
 
-// IsHandledCommit 检查全部原因是否只是已完成的替代响应。可选刷新还可同时不受支持。
+// IsHandledCommit 检查全部原因是否只拒绝了本次操作。可选刷新还可同时不受支持。
 func IsHandledCommit(err error, optionalFlush bool) bool {
 	return onlyCauses(err, optionalFlush, true)
 }

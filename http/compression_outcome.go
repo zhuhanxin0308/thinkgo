@@ -5,6 +5,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,48 @@ func responseFieldValues(header http.Header, field string) iter.Seq[string] {
 // checkedBodyWriter 防止编码器把无错误的下游短写当作完整输出。
 type checkedBodyWriter struct{ io.Writer }
 
+// 实体长度属于实际发往客户端的编码。框架请求的所有包装器共享物理写入层的余量。
+type fixedLengthBodyWriter struct {
+	io.Writer
+	remaining int64
+}
+
+func (w *fixedLengthBodyWriter) Write(body []byte) (int, error) {
+	if int64(len(body)) > w.remaining {
+		return 0, httpwriter.ErrContentLengthRefused
+	}
+	n, err := w.Writer.Write(body)
+	w.remaining -= int64(n)
+	return n, err
+}
+
+type bodylessWriter struct{ io.Writer }
+
+func (w bodylessWriter) Write(body []byte) (int, error) {
+	if len(body) > 0 {
+		return 0, httpwriter.CommitOutcome(http.ErrBodyNotAllowed, nil)
+	}
+	n, err := w.Writer.Write(body)
+	if err == http.ErrBodyNotAllowed {
+		err = httpwriter.CommitOutcome(err, nil)
+	}
+	return n, err
+}
+
+// 使用提交钩子和编码协商之后的最终头。无实体状态优先，传输编码由底层负责分帧。
+func framedBodyWriter(writer http.ResponseWriter, status int) io.Writer {
+	if status < http.StatusOK || status == http.StatusNoContent || status == http.StatusNotModified {
+		return bodylessWriter{writer}
+	}
+	header := writer.Header()
+	if value := header.Get("Content-Length"); value != "" && header.Get("Transfer-Encoding") == "" {
+		if length, err := strconv.ParseUint(value, 10, 63); err == nil {
+			return &fixedLengthBodyWriter{writer, int64(length)}
+		}
+	}
+	return writer
+}
+
 func (w checkedBodyWriter) Write(body []byte) (int, error) {
 	n, err := w.Writer.Write(body)
 	if err == nil && n != len(body) {
@@ -51,10 +94,6 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 	if err == nil || httpwriter.IsHandledCommit(err, false) {
 		return
 	}
-	// net/http 拒绝给 1xx、204、304 写实体时，已提交的无实体响应仍完整。
-	if err == http.ErrBodyNotAllowed && (w.statusCode < http.StatusOK || w.statusCode == http.StatusNoContent || w.statusCode == http.StatusNotModified) {
-		return
-	}
 	w.recordTransportError(err)
 }
 
@@ -62,7 +101,8 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 func (w *CompressionResponseWriter) recordTransportError(err error) {
 	w.compressionErr = errors.Join(w.compressionErr, err)
 	tracker := w.bodyPolicy
-	if tracker != nil && tracker.state == responseStateFinalCommitted && tracker.transportErr == nil {
+	// 内层可能只接受到缓冲区；显式回滚或替代失败页才结束本次实体的错误归属。
+	if tracker != nil && (tracker.state == responseStateOpen || tracker.state == responseStateFinalCommitted) && tracker.transportErr == nil {
 		tracker.transportErr = err
 	}
 }
@@ -155,6 +195,9 @@ func (w *statusTrackingResponseWriter) finalTransportError() error {
 		} else if err := response.checkLateDigest(); err != nil {
 			return errors.Join(w.transportErr, err)
 		}
+	}
+	if length, ok := w.body.(*fixedLengthBodyWriter); ok && length.remaining > 0 {
+		return errors.Join(w.transportErr, io.ErrUnexpectedEOF)
 	}
 	return w.transportErr
 }

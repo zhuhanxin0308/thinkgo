@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"reflect"
@@ -59,6 +60,7 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
+	body           io.Writer
 	header         http.Header
 	trailerFields  map[string]struct{}
 	status         int
@@ -128,7 +130,11 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 	if w.suppressBody {
 		return len(body), nil
 	}
-	return w.ResponseWriter.Write(body)
+	n, err := checkedBodyWriter{w.body}.Write(body)
+	if err != nil && !httpwriter.IsHandledCommit(err, false) && w.transportErr == nil {
+		w.transportErr = err
+	}
+	return n, err
 }
 
 func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
@@ -142,6 +148,9 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 	w.status = statusCode
 	w.state = responseStateFinalCommitted
 	w.publishHeaders()
+	if !w.suppressBody {
+		w.body = framedBodyWriter(w.ResponseWriter, statusCode)
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -196,6 +205,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 	w.status = status
 	w.state = responseStateFinalCommitted
 	w.commitErr = err
+	w.transportErr = nil
 	w.aborted = true
 	w.publishHeaders()
 	w.ResponseWriter.WriteHeader(status)
@@ -220,6 +230,7 @@ func (w *statusTrackingResponseWriter) ResetUncommitted() bool {
 	w.hooks = nil
 	w.status = http.StatusOK
 	w.commitErr = nil
+	w.transportErr = nil
 	w.aborted = false
 	return true
 }
@@ -290,7 +301,7 @@ func (w *statusTrackingResponseWriter) flushResponse() error {
 		w.commitFinal(http.StatusOK)
 	}
 	flushErr := httpwriter.Flush(w.ResponseWriter)
-	if w.aborted && flushErr != nil && !httpwriter.IsOnlyUnsupported(flushErr) {
+	if flushErr != nil && !httpwriter.IsHandledCommit(flushErr, true) {
 		w.transportErr = errors.Join(w.transportErr, flushErr)
 	}
 	return errors.Join(httpwriter.CommitOutcome(w.commitErr, w.transportErr), flushErr)

@@ -308,7 +308,13 @@ func (w *CompressionResponseWriter) Close() error {
 	}
 	if !w.wroteHeader {
 		w.startWriter(true)
-		w.recordBodyError(w.flushBufferedBody())
+		err := w.flushBufferedBody()
+		if httpwriter.IsContentLengthRefusal(err) {
+			// 阈值前已返回写入成功，首次实际写入的拒绝必须从 Close 交付。
+			w.compressionErr = errors.Join(w.compressionErr, err)
+		} else {
+			w.recordBodyError(err)
+		}
 	}
 	if w.pooledWriter != nil {
 		w.recordBodyError(w.pooledWriter.Close())
@@ -547,6 +553,10 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 		return
 	}
 
+	if w.bodyPolicy == nil {
+		w.commitHeader(framedBodyWriter(w.ResponseWriter, w.statusCode))
+		return
+	}
 	w.commitHeader(w.ResponseWriter)
 }
 
