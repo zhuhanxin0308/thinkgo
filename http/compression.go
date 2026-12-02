@@ -229,7 +229,7 @@ func (w *CompressionResponseWriter) Write(b []byte) (int, error) {
 	if w.bodyPolicy != nil && w.BodySuppressed() {
 		// HEAD 无需等待压缩阈值；提交钩子失败必须在本次 Write 返回。
 		w.buffer.Reset()
-		w.startPlainWriter()
+		w.startWriter(false)
 		if err := w.bodyPolicy.CommitError(); err != nil {
 			return 0, err
 		}
@@ -244,17 +244,7 @@ func (w *CompressionResponseWriter) Write(b []byte) (int, error) {
 		return w.buffer.Write(b)
 	}
 
-	if w.shouldBypassCompression() {
-		w.startPlainWriter()
-		if err := w.flushBufferedBody(); err != nil {
-			return 0, err
-		}
-		return w.Writer.Write(b)
-	}
-
-	if err := w.startCompressedWriter(); err != nil {
-		return 0, err
-	}
+	w.startWriter(false)
 	if err := w.flushBufferedBody(); err != nil {
 		return 0, err
 	}
@@ -296,13 +286,7 @@ func (w *CompressionResponseWriter) Close() error {
 	w.closed = true
 	var closeErr error
 	if !w.wroteHeader {
-		if w.shouldBypassCompression() || w.allowSmallPlainResponse() {
-			w.startPlainWriter()
-		} else {
-			if err := w.startCompressedWriter(); err != nil {
-				closeErr = errors.Join(closeErr, err)
-			}
-		}
+		w.startWriter(true)
 		if err := w.flushBufferedBody(); err != nil {
 			closeErr = errors.Join(closeErr, err)
 		}
@@ -402,16 +386,8 @@ func (w *CompressionResponseWriter) flushResponse() error {
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
 	}
 	if !w.wroteHeader {
-		if w.shouldBypassCompression() || w.allowSmallPlainResponse() {
-			w.startPlainWriter()
-			if err := w.flushBufferedBody(); err != nil {
-				w.compressionErr = errors.Join(w.compressionErr, err)
-			}
-		} else if err := w.startCompressedWriter(); err == nil {
-			if err = w.flushBufferedBody(); err != nil {
-				w.compressionErr = errors.Join(w.compressionErr, err)
-			}
-		} else {
+		w.startWriter(true)
+		if err := w.flushBufferedBody(); err != nil {
 			w.compressionErr = errors.Join(w.compressionErr, err)
 		}
 	}
@@ -437,9 +413,33 @@ func (w *CompressionResponseWriter) flushResponse() error {
 	return errors.Join(w.compressionErr, commitErrorThrough(w.ResponseWriter))
 }
 
-// shouldBypassCompression 判断当前响应是否应该跳过压缩。
-func (w *CompressionResponseWriter) shouldBypassCompression() bool {
-	return w.BodySuppressed() || w.shouldBypassRepresentation(w.statusCode, w.Header().Get("Content-Type"))
+// startWriter 在首次物理提交时选择编码；钩子可能刚为原表示添加摘要或声明尾字段。
+func (w *CompressionResponseWriter) startWriter(allowSmallPlain bool) {
+	if w.wroteHeader {
+		return
+	}
+	tracker := w.bodyPolicy
+	if tracker == nil {
+		// 公开构造器也可包装框架外观；只借用已知提交边界，刷新仍经过调用方的包装器。
+		tracker = findTrackedResponseWriter(w.ResponseWriter)
+	}
+	if tracker != nil && tracker.prepareFinal() != nil {
+		// 底层按钩子错误提交失败响应，后续写入也由它返回同一错误。
+		w.buffer.Reset()
+		w.commitHeader(w.ResponseWriter)
+		return
+	}
+	addVaryHeader(w.Header(), "Accept-Encoding")
+	if w.rawHead || tracker != nil && tracker.BodySuppressed() {
+		w.commitHeader(w.ResponseWriter)
+		return
+	}
+	if w.shouldBypassRepresentation(w.statusCode, w.Header().Get("Content-Type")) ||
+		(allowSmallPlain && w.allowSmallPlainResponse()) {
+		w.startPlainWriter()
+		return
+	}
+	w.startCompressedWriter()
 }
 
 // BodySuppressed 与最终状态写入器使用相同的 HEAD 判定。
@@ -502,11 +502,8 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 
 // startPlainWriter 切换到普通写出模式。
 func (w *CompressionResponseWriter) startPlainWriter() {
-	if w.wroteHeader {
-		return
-	}
 	if w.statusCode >= http.StatusOK && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusResetContent && w.statusCode != http.StatusNotModified &&
-		!w.BodySuppressed() && w.responseCodingRejected() {
+		w.responseCodingRejected() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
 		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer"} {
 			w.Header().Del(name)
@@ -515,15 +512,17 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 		w.Header().Set("Content-Length", "0")
 		w.statusCode = http.StatusNotAcceptable
 		w.rejected = true
-		w.Writer = io.Discard
 		w.buffer.Reset()
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		w.wroteHeader = true
+		w.commitHeader(io.Discard)
 		return
 	}
 
+	w.commitHeader(w.ResponseWriter)
+}
+
+func (w *CompressionResponseWriter) commitHeader(body io.Writer) {
 	w.ResponseWriter.WriteHeader(w.statusCode)
-	w.Writer = w.ResponseWriter
+	w.Writer = body
 	w.wroteHeader = true
 }
 
@@ -562,11 +561,7 @@ func (w *CompressionResponseWriter) allowSmallPlainResponse() bool {
 }
 
 // startCompressedWriter 初始化压缩器并写入压缩响应头。
-func (w *CompressionResponseWriter) startCompressedWriter() error {
-	if w.wroteHeader {
-		return nil
-	}
-
+func (w *CompressionResponseWriter) startCompressedWriter() {
 	var (
 		compressor *pooledCompressionWriter
 		err        error
@@ -611,23 +606,19 @@ func (w *CompressionResponseWriter) startCompressedWriter() error {
 		compressor, err = getPooledCompressionWriter(w.encoding, level, w.ResponseWriter)
 	default:
 		w.startPlainWriter()
-		return nil
+		return
 	}
 
 	if err != nil {
 		w.compressionErr = errors.Join(w.compressionErr, err)
 		w.startPlainWriter()
-		return nil
+		return
 	}
 
 	w.Header().Del("Content-Length")
 	w.Header().Set("Content-Encoding", w.encoding)
-	addVaryHeader(w.Header(), "Accept-Encoding")
-	w.ResponseWriter.WriteHeader(w.statusCode)
-	w.Writer = compressor
+	w.commitHeader(compressor)
 	w.pooledWriter = compressor
-	w.wroteHeader = true
-	return nil
 }
 
 // flushBufferedBody 把阈值判断阶段暂存的响应体刷到最终写入器。

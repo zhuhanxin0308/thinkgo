@@ -123,16 +123,20 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 	if w == nil || w.state != responseStateOpen {
 		return
 	}
-	// 最终提交前才读取有效方法，包含中间件 SetMethod；之后实体策略保持不变。
-	w.suppressBody = w.BodySuppressed()
-	w.method = nil
-	if err := w.runBeforeCommitHooks(); err != nil {
+	if err := w.prepareFinal(); err != nil {
 		w.commitFailure(err)
 		return
 	}
 	w.status = statusCode
 	w.state = responseStateFinalCommitted
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+// prepareFinal 在最终提交时冻结有效方法，让压缩协商使用所有提交钩子写完的响应头。
+func (w *statusTrackingResponseWriter) prepareFinal() error {
+	w.suppressBody = w.BodySuppressed()
+	w.method = nil
+	return w.runBeforeCommitHooks()
 }
 
 func (w *statusTrackingResponseWriter) runBeforeCommitHooks() error {
