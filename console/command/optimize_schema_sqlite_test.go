@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,10 @@ func TestOptimizeSchemaSQLiteConsumedOnRestart(t *testing.T) {
 	}
 	content, err := json.Marshal(map[string]interface{}{
 		"default": "sqlite", "connections": map[string]interface{}{
-			"sqlite": map[string]interface{}{"type": "sqlite", "database": configuration.Database, "prefix": "tg_", "fields_cache": true},
+			"sqlite": map[string]interface{}{
+				"type": "sqlite", "database": configuration.Database, "prefix": "tg_", "fields_cache": true,
+				"max_open_conns": 1, "max_idle_conns": 1,
+			},
 		},
 	})
 	if err != nil {
@@ -72,6 +76,43 @@ func TestOptimizeSchemaSQLiteConsumedOnRestart(t *testing.T) {
 	if err != nil || !strings.Contains(string(cache), `"tg_items"`) || !strings.Contains(string(cache), `"title"`) {
 		t.Fatalf("模型自定义表和字段没有进入缓存: %s %v", cache, err)
 	}
+	t.Run("临时表遮蔽通配符枚举的主表", func(t *testing.T) {
+		active, err := application.DBManager().Connection("sqlite")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := active.Execute("CREATE TEMP TABLE tg_items(staged_value TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		run := func(table string) error {
+			input := console.NewInput("--table", table)
+			if err := input.Parse(command.GetArgumentDefinitions(), command.GetOptionDefinitions()); err != nil {
+				t.Fatal(err)
+			}
+			return command.Execute(input, generatorTestOutput())
+		}
+		if err := run("*"); err != nil {
+			t.Fatalf("主库通配符导出失败：%v", err)
+		}
+		if err := run("tg_items"); !errors.Is(err, db.ErrInvalidQuery) {
+			t.Fatalf("显式未限定名称应解析到临时表并拒绝导出：%v", err)
+		}
+		content, err := os.ReadFile(filepath.Join(base, "runtime", "schema", "sqlite.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var exported struct{ Tables []db.TableSchema }
+		if err := json.Unmarshal(content, &exported); err != nil {
+			t.Fatal(err)
+		}
+		if len(exported.Tables) != 1 || exported.Tables[0].Table != "main.tg_items" {
+			t.Fatalf("通配符应导出枚举的主表：%+v", exported.Tables)
+		}
+		columns := exported.Tables[0].Columns
+		if len(columns) != 2 || columns[0].Name != "id" || !columns[0].AutoIncrement || columns[1].Name != "title" {
+			t.Fatalf("主库字段被临时表覆盖：%+v", columns)
+		}
+	})
 	if err := application.Close(); err != nil {
 		t.Fatal(err)
 	}
