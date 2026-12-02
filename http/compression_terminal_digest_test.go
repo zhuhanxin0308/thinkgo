@@ -1,11 +1,14 @@
 package http
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
@@ -65,6 +68,59 @@ func TestTerminalDigestBeforeHTTPExchangeEnds(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// 主体尚未提交即中止请求时，超时后继续运行的终结器也不能触及已归还给 net/http 的写入器。
+func TestTerminalWriterAfterUncommittedAbort(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+	if err := mustHTTPConfig(t, app).Set("app.server.request_end_timeout_ms", int(requestEndBoundaryTestTimeout.Milliseconds())); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	reported := make(chan error, 1)
+	mustHTTPMiddleware(t, app).PipeLifecycle(func(req *fwcontext.Request, next func(*fwcontext.Request) *fwcontext.Response) *fwcontext.Response {
+		return next(req)
+	}, func(req *fwcontext.Request, _ *fwcontext.Response) {
+		var err error
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fmt.Errorf("终结器访问已归还的响应：%v", recovered)
+			}
+			reported <- err
+		}()
+		close(entered)
+		<-release
+		writer, _ := req.ResponseWriter()
+		writer.Header().Set("X-After", "private")
+		_, err = io.WriteString(writer, "已中止")
+	})
+	_, err := mustHTTPRoute(t, app).Get("/abort", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	resp, err := server.Client().Get(server.URL + "/abort")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("客户端未看到提交前中止")
+	}
+	waitHTTPBoundarySignal(t, entered, "终结器未启动")
+	unblock()
+	select {
+	case err := <-reported:
+		if !errors.Is(err, ErrResponseBoundaryCrossed) {
+			t.Fatalf("终结器未收到已结束的传输边界：%v", err)
+		}
+	case <-time.After(requestEndBoundaryTestWait):
+		t.Fatal("终结器未退出")
 	}
 }
 

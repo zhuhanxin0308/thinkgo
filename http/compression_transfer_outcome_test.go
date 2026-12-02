@@ -439,13 +439,23 @@ func TestPublicRejectedDigestAfterCompressorClose(t *testing.T) {
 
 // 压缩流结束和 HTTP 传输结束之间仍可声明尾字段，再次关闭必须向调用方报告原摘要失效。
 func TestStandaloneLateDigestAfterCompressorClose(t *testing.T) {
+	for _, operation := range []string{"close", "nested-write", "nested-flush"} {
+		t.Run(operation, func(t *testing.T) { verifyClosedOwnerLateDigest(t, operation) })
+	}
+}
+
+func verifyClosedOwnerLateDigest(t *testing.T, operation string) {
 	for _, h2 := range []bool{false, true} {
 		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
 			reported := make(chan error, 1)
 			allowLate := make(chan struct{})
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				writer := NewCompressionResponseWriter(w, r, 1, nil)
-				if _, err := io.WriteString(writer, "原表示"); err != nil {
+				outer := writer
+				if operation != "close" {
+					outer = NewCompressionResponseWriter(writer, r, 1, nil)
+				}
+				if _, err := io.WriteString(outer, "原表示"); err != nil {
 					t.Error(err)
 				}
 				if err := writer.Close(); err != nil {
@@ -456,7 +466,15 @@ func TestStandaloneLateDigestAfterCompressorClose(t *testing.T) {
 				}
 				<-allowLate
 				w.Header().Set(http.TrailerPrefix+"Repr-Digest", "sha-256=:original:")
-				reported <- writer.Close()
+				switch operation {
+				case "nested-write":
+					_, err := io.WriteString(outer, "不得再写入")
+					reported <- err
+				case "nested-flush":
+					reported <- outer.FlushError()
+				default:
+					reported <- writer.Close()
+				}
 			}))
 			server.EnableHTTP2 = h2
 			server.StartTLS()
@@ -473,8 +491,10 @@ func TestStandaloneLateDigestAfterCompressorClose(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			_, readErr := io.ReadAll(resp.Body)
-			if closeErr := <-reported; !errors.Is(closeErr, ErrLateResponseDigest) || readErr == nil || resp.Trailer.Get("Repr-Digest") != "" {
-				t.Fatalf("晚到摘要未中止传输：关闭=%v，读取=%v，尾字段=%v", closeErr, readErr, resp.Trailer)
+			operationErr := <-reported
+			if !errors.Is(operationErr, ErrLateResponseDigest) || operation != "close" && !errors.Is(operationErr, io.ErrClosedPipe) ||
+				readErr == nil || resp.Trailer.Get("Repr-Digest") != "" {
+				t.Fatalf("晚到摘要未中止传输：业务=%v，读取=%v，尾字段=%v", operationErr, readErr, resp.Trailer)
 			}
 		})
 	}
