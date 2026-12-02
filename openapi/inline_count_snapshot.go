@@ -31,7 +31,7 @@ func projectInlineCounts[T any](source any) (any, inlineCountFields, error) {
 	projected, _ := p.project(reflect.TypeFor[T](), source, false)
 	if len(p.invalid) != 0 {
 		slices.Sort(p.invalid)
-		return projected, p.fields, fmt.Errorf("Schema 计数超出 uint64 整数范围：%s", strings.Join(p.invalid, "，"))
+		return projected, p.fields, fmt.Errorf("模式计数超出 uint64 整数范围：%s", strings.Join(p.invalid, "，"))
 	}
 	return projected, p.fields, nil
 }
