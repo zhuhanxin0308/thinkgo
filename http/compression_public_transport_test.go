@@ -1,6 +1,7 @@
 package http
 
 import (
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -252,5 +253,89 @@ func TestPublicWrappedBodylessRefusalKeepsIndependentFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// 非实体状态上的空写入不传输数据；包装器仍可同时报告独立的网络故障。
+func TestPublicWrappedBodylessEmptyWrite(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, transportErr := range []error{nil, io.ErrUnexpectedEOF} {
+			t.Run(fmt.Sprint(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], "/", transportErr), func(t *testing.T) {
+				server := serveTransportCase(t, h2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					tracker := newStatusTrackingResponseWriter(w)
+					inner := NewCompressionResponseWriter(tracker, r, 0, nil)
+					inner.WriteHeader(http.StatusNotModified)
+					outer := NewCompressionResponseWriter(contextualBodyWriter{inner, transportErr}, r, 0, nil)
+					n, err := outer.Write(nil)
+					if n != 0 || transportErr != nil && !errors.Is(err, transportErr) || err != nil && transportErr == nil && !errors.Is(err, http.ErrBodyNotAllowed) {
+						t.Errorf("空写入报告了错误结果：字节=%d，错误=%v", n, err)
+					}
+					_ = outer.Close()
+					_ = inner.Close()
+					if got := tracker.finalTransportError(); !errors.Is(got, transportErr) {
+						t.Errorf("空写入改变了宿主结果：%v", got)
+					}
+				}))
+				response := getTransportCase(t, server, "identity")
+				if response.StatusCode != http.StatusNotModified {
+					t.Fatalf("响应状态错误：%d", response.StatusCode)
+				}
+			})
+		}
+	}
+}
+
+// 缓冲的同级写入器在拥有者提交后被拒绝关闭，其错误不应沿后一层包装器污染有效的 gzip 流。
+func TestRewrappedClosedSiblingPreservesOwner(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	owner := NewCompressionResponseWriter(tracker, req, 1, nil)
+	sibling := NewCompressionResponseWriter(tracker, req, len("extra")+1, nil)
+	if _, err := io.WriteString(sibling, "extra"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(owner, "OK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sibling.Close(); !errors.Is(err, ErrResponseBoundaryCrossed) {
+		t.Fatalf("同级没有收到关闭拒绝：%v", err)
+	}
+	outer := NewCompressionResponseWriter(sibling, req, 1, nil)
+	if _, err := io.WriteString(outer, "X"); !errors.Is(err, io.ErrClosedPipe) || !errors.Is(err, ErrResponseBoundaryCrossed) {
+		t.Fatalf("新包装器未保留拒绝原因：%v", err)
+	}
+	if err := errors.Join(safeCloseCompressionWriter(sibling), tracker.finalTransportError()); err != nil {
+		t.Fatalf("同级拒绝破坏了宿主的正常传输：%v", err)
+	}
+	reader, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	if err != nil || string(body) != "OK" {
+		t.Fatalf("原拥有者的 gzip 实体损坏：%q，%v", body, err)
+	}
+}
+
+// 无实体状态在缓冲写入后才被确定时，拒绝应由 Close 交给业务，宿主仍能发送合法状态。
+func TestBufferedBodylessRefusalReachesCloser(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	writer := NewCompressionResponseWriter(tracker, nil, len("extra")+1, nil)
+	writer.WriteHeader(http.StatusNotModified)
+	if n, err := io.WriteString(writer, "extra"); n != len("extra") || err != nil {
+		t.Fatalf("业务写入未进入缓冲：字节=%d，错误=%v", n, err)
+	}
+	if err := writer.Close(); !errors.Is(err, http.ErrBodyNotAllowed) {
+		t.Fatalf("关闭遗漏了缓冲写入遭到的协议拒绝：%v", err)
+	}
+	if err := safeCloseCompressionWriter(writer); err != nil || rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("完整无实体响应不能结束：状态=%d，正文=%q，错误=%v", rec.Code, rec.Body.String(), err)
 	}
 }
