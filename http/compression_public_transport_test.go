@@ -122,3 +122,69 @@ func TestPublicNestedWriterPreservesClosedResponse(t *testing.T) {
 		t.Fatalf("正常关闭的响应被破坏：正文=%q，错误=%v", rec.Body.String(), err)
 	}
 }
+
+// 内层只接收第一字节并继续缓冲，业务包装器在物理提交前报告失败。
+type bufferedPartialWriter struct{ http.ResponseWriter }
+
+func (w bufferedPartialWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w bufferedPartialWriter) Write(body []byte) (int, error) {
+	if len(body) <= 1 {
+		return w.ResponseWriter.Write(body)
+	}
+	n, err := w.ResponseWriter.Write(body[:1])
+	return n, errors.Join(err, io.ErrUnexpectedEOF)
+}
+
+func TestPublicNestedWriterBufferedFailureFollowsResponse(t *testing.T) {
+	const body = "接受了首字节的正文"
+	for _, reset := range []bool{false, true} {
+		t.Run(map[bool]string{false: "close", true: "reset"}[reset], func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tracker := newStatusTrackingResponseWriter(rec)
+			inner := NewCompressionResponseWriter(tracker, nil, len(body)+1, nil)
+			outer := NewCompressionResponseWriter(bufferedPartialWriter{inner}, nil, 1, nil)
+			if n, err := io.WriteString(outer, body); n != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || tracker.Written() {
+				t.Fatalf("未在内层缓冲阶段报告部分失败：字节=%d，错误=%v", n, err)
+			}
+			if reset {
+				if !outer.ResetUncommitted() {
+					t.Fatal("未提交的草稿不能回滚")
+				}
+				if _, err := io.WriteString(outer, "R"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = outer.Close()
+			_ = inner.Close()
+			err := tracker.finalTransportError()
+			if reset {
+				if err != nil || rec.Body.String() != "R" {
+					t.Fatalf("替换响应仍携带草稿的错误：%q，%v", rec.Body.String(), err)
+				}
+			} else if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("宿主忽略了后来才提交的部分响应：%q，%v", rec.Body.String(), err)
+			}
+		})
+	}
+}
+
+// 调用方先把实体交给缓冲区，直到 Close 才能看到最终提交钩子给出的长度。
+func TestPublicWriterReportsBufferedLengthRefusal(t *testing.T) {
+	const body = "abc"
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	writer := NewCompressionResponseWriter(tracker, nil, len(body)+1, nil)
+	if err := tracker.BeforeCommit(func(h http.Header) error {
+		h.Set("Content-Length", "2")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.WriteString(writer, body); n != len(body) || err != nil {
+		t.Fatalf("未接受全部缓冲：字节=%d，错误=%v", n, err)
+	}
+	if err := writer.Close(); !errors.Is(err, http.ErrContentLength) || rec.Body.Len() != 0 {
+		t.Fatalf("未向实际提交者报告拒写：正文=%q，错误=%v", rec.Body.String(), err)
+	}
+}
