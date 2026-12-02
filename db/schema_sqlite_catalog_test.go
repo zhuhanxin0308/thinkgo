@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -155,10 +154,6 @@ func assertSQLiteCatalogRoundTrip(t *testing.T, database *DB, table string, colu
 	if err := fresh.LoadSchemaCache(content, identity); err != nil {
 		t.Fatal(err)
 	}
-	// 新库没有原表；显式限定 main 才能离线消费持久缓存，未限定名必须核验真实作用域。
-	if !strings.Contains(table, ".") {
-		table = "main." + table
-		want.Table = table
-	}
+	// 新库没有原表，未限定名称在排除本连接真实关系后仍可读取已导入的主库结构。
 	check(fresh, false)
 }
