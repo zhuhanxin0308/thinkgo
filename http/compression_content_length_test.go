@@ -14,7 +14,7 @@ import (
 // 状态行可以早于公开压缩器提交。HTTP/1 和 HTTP/2 均须保留已经完整写出的定长正文。
 func TestCompleteContentLengthRejectsOnlyExtraWrite(t *testing.T) {
 	for _, h2 := range []bool{false, true} {
-		for _, mode := range []string{"public", "buffered", "after-prefix", "zero", "stream", "stream-return"} {
+		for _, mode := range []string{"public", "standalone", "buffered", "after-prefix", "zero", "stream", "stream-return"} {
 			t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2]+"/"+mode, func(t *testing.T) {
 				app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
 				want := "OK"
@@ -69,10 +69,16 @@ func TestCompleteContentLengthRejectsOnlyExtraWrite(t *testing.T) {
 						})
 					}
 				}
-				if _, err := mustHTTPRoute(t, app).Get("/length", handler); err != nil {
-					t.Fatal(err)
+				var endpoint http.Handler
+				if mode == "standalone" {
+					endpoint = handler.(http.HandlerFunc)
+				} else {
+					if _, err := mustHTTPRoute(t, app).Get("/length", handler); err != nil {
+						t.Fatal(err)
+					}
+					endpoint = newTestHTTPHandler(t, app)
 				}
-				server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+				server := httptest.NewUnstartedServer(endpoint)
 				server.EnableHTTP2 = h2
 				server.StartTLS()
 				defer server.Close()
