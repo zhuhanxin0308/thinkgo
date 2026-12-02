@@ -302,13 +302,19 @@ func (w *CompressionResponseWriter) Close() error {
 	if w.hasForeignEncoding() {
 		if w.buffer.Len() > 0 {
 			w.buffer.Reset()
-			w.compressionErr = errors.Join(w.compressionErr, ErrResponseBoundaryCrossed)
+			w.compressionErr = errors.Join(w.compressionErr, httpwriter.RefuseWrite(ErrResponseBoundaryCrossed))
 		}
 		return w.compressionErr
 	}
 	if !w.wroteHeader {
 		w.startWriter(true)
-		w.recordBodyError(w.flushBufferedBody())
+		err := w.flushBufferedBody()
+		if httpwriter.IsOnlyWriteRefusal(err) {
+			// 缓冲写入曾向调用方返回成功，只有 Close 能交付实际提交时才得到的拒写原因。
+			w.compressionErr = errors.Join(w.compressionErr, err)
+		} else {
+			w.recordBodyError(err)
+		}
 	}
 	if w.pooledWriter != nil {
 		w.recordBodyError(w.pooledWriter.Close())
@@ -409,7 +415,7 @@ func (w *CompressionResponseWriter) flushResponse() error {
 		flushErr = nil
 	}
 	if flushErr != nil && !httpwriter.IsHandledCommit(flushErr, true) {
-		w.compressionErr = errors.Join(w.compressionErr, flushErr)
+		w.recordTransportError(flushErr)
 	}
 	var commitErr error
 	if w.bodyPolicy != nil {

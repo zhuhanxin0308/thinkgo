@@ -74,3 +74,18 @@ func TestCommitOutcomePreservesTransportProvenance(t *testing.T) {
 		t.Fatal("未运行钩子时应保留独立传输结果")
 	}
 }
+
+func TestBufferedRefusalRetainsOrigin(t *testing.T) {
+	rejected := fmt.Errorf("业务包装：%w", RefuseWrite(http.ErrContentLength))
+	replaced := CommitOutcome(http.ErrContentLength, nil)
+	if RefuseWrite(nil) != nil || !IsOnlyWriteRefusal(rejected) || !IsHandledCommit(rejected, false) || !errors.Is(rejected, http.ErrContentLength) {
+		t.Fatal("缓冲拒写未保留交付给调用方所需的原因")
+	}
+	if IsOnlyWriteRefusal(replaced) || !IsHandledCommit(replaced, false) {
+		t.Fatal("相同哨兵产生的完整替代响应不能当作拒写再次交付")
+	}
+	mixed := errors.Join(rejected, io.ErrUnexpectedEOF)
+	if IsOnlyWriteRefusal(mixed) || IsHandledCommit(mixed, false) {
+		t.Fatal("不能掩盖与协议拒绝同时出现的独立传输失败")
+	}
+}
