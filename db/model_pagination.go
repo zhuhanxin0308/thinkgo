@@ -33,7 +33,7 @@ func Paginate[T any](query *ModelQuery, page, pageSize int) (*Paginator[T], erro
 	if err != nil {
 		return nil, err
 	}
-	rows, raw, err := data.selectRecordRows()
+	rows, raw, err := data.selectRecordRows(scanner.metadata.modelPath != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,7 @@ func (s typedModelScanner[T]) seek(query *ModelQuery, pageSize int, pkField stri
 	if err != nil {
 		return nil, err
 	}
-	rows, raw, err := query.prepareRecordRows(page.List)
+	rows, raw, err := query.prepareRecordRows(page.List, s.metadata.modelPath != nil)
 	if err != nil {
 		return nil, err
 	}
