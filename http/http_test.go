@@ -259,7 +259,11 @@ func TestServeHTTPProvidesRequestScopedServices(t *testing.T) {
 // TestServeHTTPExportsRouteAwareOpenTelemetrySpan 验证 HTTP 内核传播远程父上下文并使用低基数路由模板命名 Span。
 func TestServeHTTPExportsRouteAwareOpenTelemetrySpan(t *testing.T) {
 	spanRecorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
+	// 本用例验证路由追踪字段，固定全量采样以隔离宿主的采样环境配置。
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(spanRecorder),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
 	t.Cleanup(func() { _ = provider.Shutdown(stdcontext.Background()) })
 	tracing, err := fwtelemetry.New(fwtelemetry.Config{
 		Enabled:                true,
