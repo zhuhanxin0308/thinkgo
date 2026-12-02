@@ -98,7 +98,7 @@ func (m *Manager) Add(name string, connection *DB) error {
 }
 
 // RegisterFactory 注册叶工厂。需要其他命名连接的工厂请通过 RegisterFactoryWithResolver 声明依赖。
-// 并发首次访问只执行一次工厂并共享结果，失败后可重试。
+// 并发首次访问只执行一次工厂并共享结果，失败后可重试。工厂返回的非空连接交由管理器接收或回收。
 // 若管理器开始关闭时工厂尚未发布结果，等待该结果的调用者可返回 ErrDatabaseManagerClosed。
 func (m *Manager) RegisterFactory(name string, factory ConnectionFactory) error {
 	return m.registerFactory(name, &lazyConnectionFactory{build: factory})
@@ -106,6 +106,7 @@ func (m *Manager) RegisterFactory(name string, factory ConnectionFactory) error 
 
 // RegisterFactoryWithResolver 注册可在本次构建期间按需解析依赖的工厂。
 // 依赖须经传入的解析器访问；工厂可将它交给协作的 goroutine，回调返回后失效。
+// 工厂返回的非空连接交由管理器接收或回收；已经托管的依赖继续归属原管理器。
 func (m *Manager) RegisterFactoryWithResolver(name string, factory func(ConnectionResolver) (*DB, error)) error {
 	return m.registerFactory(name, &lazyConnectionFactory{resolve: factory})
 }
@@ -310,11 +311,12 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 		err = ErrDatabaseUnavailable
 	}
 	if err == nil {
-		if addErr := m.addConnection(name, connection, true); addErr != nil {
-			closeErr := m.DiscardUnregistered(connection)
-			err = errors.Join(addErr, closeErr)
-			connection = nil
-		}
+		err = m.addConnection(name, connection, true)
+	}
+	if err != nil && connection != nil {
+		// 并发等待者可能全部取消。失败候选仍须在当前构建租约内交还，已托管别名由原所有者保留。
+		err = errors.Join(err, m.DiscardUnregistered(connection))
+		connection = nil
 	}
 	// 格式化错误可能调用第三方 Error/Format，必须在结果结算之前完成。
 	if err != nil {
