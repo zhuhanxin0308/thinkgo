@@ -285,3 +285,46 @@ func TestNativeDigestUsesPhysicalCommitBoundary(t *testing.T) {
 		})
 	}
 }
+
+// 回滚或提交失败时，外层为原实体刚写入的字段也属于待撤销的元数据。
+func TestNativeFieldsAreClearedWhenReplacingResponse(t *testing.T) {
+	for _, mode := range []string{"reset", "commit", "hijack"} {
+		t.Run(mode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			target := &flusherHijackerCapabilityWriter{optionalCapabilityWriter: &optionalCapabilityWriter{ResponseRecorder: rec}}
+			tracker := newStatusTrackingResponseWriter(target)
+			tracker.Header().Set("X-Draft", "original")
+			writeDraftFields := func() {
+				target.Header().Set("Content-Digest", "sha-256=:original:")
+				target.Header().Set("Content-Encoding", "br")
+				target.Header().Set("Content-Length", "999")
+				target.Header().Set("Trailer", "Repr-Digest")
+			}
+			if mode == "reset" {
+				writeDraftFields()
+				if !tracker.ResetUncommitted() {
+					t.Fatal("未能撤销原实体")
+				}
+				http.Error(tracker, "replacement", http.StatusInternalServerError)
+			} else {
+				if err := tracker.BeforeCommit(func(http.Header) error {
+					writeDraftFields()
+					return errors.New("事务提交失败")
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "hijack" {
+					if _, _, err := tracker.Hijack(); err == nil {
+						t.Fatal("劫持应报告钩子失败")
+					}
+				} else {
+					tracker.CommitEmpty()
+				}
+			}
+			head := rec.Result().Header
+			if rec.Code != http.StatusInternalServerError || head.Get("Content-Digest") != "" || head.Get("Content-Encoding") != "" || head.Get("Trailer") != "" || head.Get("Content-Length") == "999" {
+				t.Fatalf("替代响应复用了原实体字段：状态=%d，头=%v", rec.Code, head)
+			}
+		})
+	}
+}
