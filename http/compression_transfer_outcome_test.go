@@ -11,7 +11,37 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+// 记录写截止时间，验证相同的系统时钟刻度下也能触发同步中止。
+type digestDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *digestDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestStandaloneLateDigestSetsAlreadyExpiredDeadline(t *testing.T) {
+	recorder := &digestDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	writer := NewCompressionResponseWriter(recorder, req, 1, nil)
+	if _, err := io.WriteString(writer, "已发送的字节"); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	writer.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:fixture:")
+	if err := writer.Close(); !errors.Is(err, ErrLateResponseDigest) {
+		t.Fatalf("关闭未报告晚摘要：%v", err)
+	}
+	if recorder.deadline.IsZero() || !recorder.deadline.Before(before) {
+		t.Fatalf("截止时间必须非零且在进入关闭前就已过期：开始=%v，截止=%v", before, recorder.deadline)
+	}
+}
 
 // 脱离 ThinkGo 宿主时，关闭方法仍向业务返回错误并阻止标准 HTTP 服务正常结束传输。
 func TestStandaloneCompressionLateDigest(t *testing.T) {
@@ -287,6 +317,86 @@ func TestSiblingCannotAppendToCommittedCompression(t *testing.T) {
 			body, err := io.ReadAll(reader)
 			if err != nil || string(body) != original {
 				t.Fatalf("原编码流被混写：正文=%q，错误=%v", body, err)
+			}
+		})
+	}
+}
+
+// 中间件可以先关闭自己的压缩器，上层业务随后才设置尾字段。最终的空 406 不能携带原摘要。
+func TestPublicRejectedDigestAfterCompressorClose(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+	_, err := mustHTTPRoute(t, app).Get("/rejected", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writer := NewCompressionResponseWriter(w, r, 1, nil)
+		writer.Header().Set("Content-Digest", "sha-256=:original:")
+		if _, err := io.WriteString(writer, "原表示"); err != nil {
+			t.Error(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:original:")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/rejected", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip, identity;q=0")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusNotAcceptable || len(body) != 0 || resp.Trailer.Get("Content-Digest") != "" {
+		t.Fatalf("拒绝表示的响应无效：状态=%d，正文=%q，尾字段=%v，错误=%v", resp.StatusCode, body, resp.Trailer, err)
+	}
+}
+
+// 压缩流结束和 HTTP 传输结束之间仍可声明尾字段，再次关闭必须向调用方报告原摘要失效。
+func TestStandaloneLateDigestAfterCompressorClose(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
+			reported := make(chan error, 1)
+			allowLate := make(chan struct{})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writer := NewCompressionResponseWriter(w, r, 1, nil)
+				if _, err := io.WriteString(writer, "原表示"); err != nil {
+					t.Error(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Error(err)
+				}
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+				}
+				<-allowLate
+				w.Header().Set(http.TrailerPrefix+"Repr-Digest", "sha-256=:original:")
+				reported <- writer.Close()
+			}))
+			server.EnableHTTP2 = h2
+			server.StartTLS()
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := server.Client().Do(req)
+			close(allowLate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			_, readErr := io.ReadAll(resp.Body)
+			if closeErr := <-reported; !errors.Is(closeErr, ErrLateResponseDigest) || readErr == nil || resp.Trailer.Get("Repr-Digest") != "" {
+				t.Fatalf("晚到摘要未中止传输：关闭=%v，读取=%v，尾字段=%v", closeErr, readErr, resp.Trailer)
 			}
 		})
 	}
