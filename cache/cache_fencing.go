@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachevalue"
 )
 
 const (
 	cacheValueEnvelopeMarker = "thinkgo-cache-value-v1"
-	cacheIntegerEncoding     = "integer:"
+	cacheIntegerEncoding     = cachevalue.IntegerEncoding
 )
 
 var errCacheFenceNoChange = errors.New("缓存 fencing 无需变更")
@@ -49,73 +50,15 @@ func newAtomicCacheValueEnvelope(generation, origin uint64, value interface{}) c
 
 // encodePreciseCacheInteger 避免 int64、uint64 和 json.Number 经 JSON 后端转成 float64 丢失精度。
 func encodePreciseCacheInteger(value interface{}) (interface{}, string) {
-	switch typed := value.(type) {
-	case int:
-		if int64(typed) > 1<<53 || int64(typed) < -(1<<53) {
-			return strconv.FormatInt(int64(typed), 10), cacheIntegerEncoding + "int"
-		}
-	case int64:
-		return strconv.FormatInt(typed, 10), cacheIntegerEncoding + "int64"
-	case uint:
-		if uint64(typed) > 1<<53 {
-			return strconv.FormatUint(uint64(typed), 10), cacheIntegerEncoding + "uint"
-		}
-	case uint64:
-		return strconv.FormatUint(typed, 10), cacheIntegerEncoding + "uint64"
-	case json.Number:
-		if _, err := strconv.ParseInt(typed.String(), 10, 64); err == nil {
-			return typed.String(), cacheIntegerEncoding + "json-number"
-		}
-		if validCacheJSONInteger(typed.String()) {
-			return typed.String(), cacheIntegerEncoding + "json-number-wide"
-		}
-	}
-	return value, ""
+	return cachevalue.EncodeInteger(value)
 }
 
 func decodePreciseCacheInteger(value interface{}, encoding string) (interface{}, error) {
-	if encoding == "" {
-		return value, nil
-	}
-	text, ok := value.(string)
-	if !ok || !strings.HasPrefix(encoding, cacheIntegerEncoding) {
+	decoded, err := cachevalue.DecodeInteger(value, encoding)
+	if err != nil {
 		return nil, ErrCorruptCacheEnvelope
 	}
-	kind := strings.TrimPrefix(encoding, cacheIntegerEncoding)
-	switch kind {
-	case "json-number-wide":
-		if !validCacheJSONInteger(text) {
-			return nil, ErrCorruptCacheEnvelope
-		}
-		return json.Number(text), nil
-	case "int", "int64", "json-number":
-		parsed, err := strconv.ParseInt(text, 10, 64)
-		if err != nil {
-			return nil, ErrCorruptCacheEnvelope
-		}
-		switch kind {
-		case "int":
-			if strconv.IntSize == 32 && (parsed < math.MinInt32 || parsed > math.MaxInt32) {
-				return nil, ErrCorruptCacheEnvelope
-			}
-			return int(parsed), nil
-		case "json-number":
-			return json.Number(text), nil
-		default:
-			return parsed, nil
-		}
-	case "uint", "uint64":
-		parsed, err := strconv.ParseUint(text, 10, 64)
-		if err != nil || kind == "uint" && strconv.IntSize == 32 && parsed > math.MaxUint32 {
-			return nil, ErrCorruptCacheEnvelope
-		}
-		if kind == "uint" {
-			return uint(parsed), nil
-		}
-		return parsed, nil
-	default:
-		return nil, ErrCorruptCacheEnvelope
-	}
+	return decoded, nil
 }
 
 // decodeCacheValueEnvelope 同时兼容内存结构、JSON 后端 map 和升级前原始值。

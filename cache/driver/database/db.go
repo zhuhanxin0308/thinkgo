@@ -262,9 +262,9 @@ func (c *DB) changeCounter(key string, step int64, subtract bool) (int64, error)
 			if err != nil {
 				return 0, err
 			}
-			storedValue, err := decodeCounterJSON(previous)
+			storedValue, err := decodeDatabaseCacheValue(previous)
 			if err != nil {
-				return 0, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
+				return 0, err
 			}
 			current, err = strictCounterValue(storedValue)
 			if err != nil {
@@ -283,7 +283,11 @@ func (c *DB) changeCounter(key string, step int64, subtract bool) (int64, error)
 		if err != nil {
 			return 0, err
 		}
-		encoded := strconv.FormatInt(value, 10)
+		encodedBytes, err := encodeDatabaseCacheValue(value)
+		if err != nil {
+			return 0, err
+		}
+		encoded := string(encodedBytes)
 		if row == nil {
 			data := map[string]interface{}{"key": physicalKey, "value": encoded, "expiry": expiry}
 			insertErr := requireCacheMutation(db.NewDB(c.conn).Table(c.table).Insert(data))
@@ -362,7 +366,7 @@ func (c *DB) writeStored(key string, value interface{}, expiry int64) error {
 	if err := c.validateKeySize(len(key), maxDBPhysicalKeyBytes); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(value)
+	encoded, err := encodeDatabaseCacheValue(value)
 	if err != nil {
 		return err
 	}
@@ -481,24 +485,6 @@ func databaseCacheBytes(raw interface{}) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("%w: value 类型 %T", ErrCorruptCacheEntry, raw)
 	}
-}
-
-func decodeDatabaseCacheValue(raw interface{}) (interface{}, error) {
-	encoded, err := databaseCacheBytes(raw)
-	if err != nil {
-		return nil, err
-	}
-	var value interface{}
-	if err = json.Unmarshal(encoded, &value); err == nil {
-		return value, nil
-	}
-	// 仅恢复旧解码器无法表示的顶层整数，保持已有数值类型和嵌套值的解码语义。
-	literal := bytes.Trim(encoded, " \t\r\n")
-	if len(literal) > 0 && (literal[0] == '-' || literal[0] >= '0' && literal[0] <= '9') &&
-		!bytes.ContainsAny(literal, ".eE") && json.Valid(encoded) {
-		return json.Number(literal), nil
-	}
-	return nil, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
 }
 
 func cacheExpiryReached(expiry int64, now time.Time) bool {
