@@ -7,6 +7,15 @@ import (
 
 // RequiresOriginalRepresentation 检查依赖原实体字节的验证信息，供内容注入和压缩共用。
 func RequiresOriginalRepresentation(headers http.Header) bool {
+	return representationNeedsIdentity(headers, true)
+}
+
+// HasDigest 检查已提供的内容或表示摘要，包含已预告的尾字段。
+func HasDigest(headers http.Header) bool {
+	return representationNeedsIdentity(headers, false)
+}
+
+func representationNeedsIdentity(headers http.Header, includeEntityTag bool) bool {
 	for name, values := range headers {
 		name, trailer := strings.CutPrefix(name, http.TrailerPrefix)
 		if trailer && isDigestField(name) {
@@ -19,7 +28,7 @@ func RequiresOriginalRepresentation(headers http.Header) bool {
 				continue
 			}
 			switch {
-			case strings.EqualFold(name, "ETag"):
+			case includeEntityTag && strings.EqualFold(name, "ETag"):
 				if !strings.HasPrefix(value, "W/") {
 					return true
 				}
@@ -28,7 +37,7 @@ func RequiresOriginalRepresentation(headers http.Header) bool {
 			case strings.EqualFold(name, "Trailer"):
 				for field := range strings.SplitSeq(value, ",") {
 					field = strings.TrimSpace(field)
-					if isDigestField(field) || strings.EqualFold(field, "ETag") {
+					if isDigestField(field) || includeEntityTag && strings.EqualFold(field, "ETag") {
 						return true
 					}
 				}

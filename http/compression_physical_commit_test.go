@@ -17,6 +17,7 @@ func TestLateDigestTerminatesCompressedResponse(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": 1})
 				observed := make(chan error, 1)
+				allowLate := make(chan struct{})
 				_, err := mustHTTPRoute(t, app).Get("/stream", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					if _, err := io.WriteString(w, "已经发送的分块"); err != nil {
 						t.Error(err)
@@ -24,6 +25,7 @@ func TestLateDigestTerminatesCompressedResponse(t *testing.T) {
 					if err := http.NewResponseController(w).Flush(); err != nil {
 						t.Error(err)
 					}
+					<-allowLate
 					w.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:fixture:")
 					var err error
 					switch operation {
@@ -47,13 +49,14 @@ func TestLateDigestTerminatesCompressedResponse(t *testing.T) {
 				}
 				req.Header.Set("Accept-Encoding", "gzip")
 				response, err := server.Client().Do(req)
+				close(allowLate)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer response.Body.Close()
 				_, readErr := io.ReadAll(response.Body)
-				if err := <-observed; operation != "finish" && err == nil {
-					t.Error("业务调用未收到晚到摘要错误")
+				if err := <-observed; operation != "finish" && !errors.Is(err, ErrLateResponseDigest) {
+					t.Errorf("业务调用未收到可识别的晚到摘要错误：%v", err)
 				}
 				if readErr == nil || response.Header.Get("Content-Encoding") != "gzip" || response.Trailer.Get("Content-Digest") != "" {
 					t.Fatalf("客户端未观察到已编码响应中止：头=%v，尾=%v，读取错误=%v", response.Header, response.Trailer, readErr)

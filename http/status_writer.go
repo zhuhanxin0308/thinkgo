@@ -25,6 +25,7 @@ type responseCommitState uint8
 
 const (
 	responseStateOpen responseCommitState = iota
+	responseStatePreparing
 	responseStateFinalCommitted
 	responseStateHijacked
 )
@@ -52,14 +53,16 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
-	status       int
-	state        responseCommitState
-	hooks        []beforeCommitHook
-	hooksRun     bool
-	commitErr    error
-	aborted      bool
-	suppressBody bool
-	method       interface{ Method(...bool) string }
+	status        int
+	state         responseCommitState
+	hooks         []beforeCommitHook
+	hooksRun      bool
+	commitErr     error
+	transportErr  error
+	encodedHeader http.Header
+	aborted       bool
+	suppressBody  bool
+	method        interface{ Method(...bool) string }
 }
 
 // newStatusTrackingResponseWriter 创建带最终提交事务和状态跟踪能力的响应写入器。
@@ -101,7 +104,7 @@ func isInterimHTTPStatus(statusCode int) bool {
 
 // Write 在隐式最终提交 200 后写出实体；提交钩子失败时拒绝泄漏业务实体。
 func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
-	if w == nil {
+	if w == nil || w.state == responseStatePreparing {
 		return 0, ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -111,7 +114,7 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 		w.commitFinal(http.StatusOK)
 	}
 	if w.aborted {
-		return 0, w.commitErr
+		return 0, httpwriter.CommitOutcome(w.commitErr, w.transportErr)
 	}
 	if w.suppressBody {
 		return len(body), nil
@@ -144,13 +147,15 @@ func (w *statusTrackingResponseWriter) runBeforeCommitHooks() error {
 		return w.commitErr
 	}
 	w.hooksRun = true
+	w.state = responseStatePreparing
 	var result error
 	for _, hook := range w.hooks {
 		result = errors.Join(result, invokeBeforeCommitHook(hook, w.Header()))
 	}
 	w.hooks = nil
-	w.commitErr = result
-	return result
+	w.state = responseStateOpen
+	w.commitErr = httpwriter.CommitOutcome(result, nil)
+	return w.commitErr
 }
 
 func invokeBeforeCommitHook(hook beforeCommitHook, header http.Header) (err error) {
@@ -173,7 +178,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 	}
 	header := w.Header()
 	for key := range header {
-		header.Del(key)
+		delete(header, key)
 	}
 	header.Set("Content-Type", "text/plain; charset=utf-8")
 	header.Set("X-Content-Type-Options", "nosniff")
@@ -184,7 +189,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 	w.aborted = true
 	w.ResponseWriter.WriteHeader(status)
 	if !w.suppressBody {
-		_, _ = w.ResponseWriter.Write([]byte(http.StatusText(status)))
+		_, w.transportErr = checkedBodyWriter{w.ResponseWriter}.Write([]byte(http.StatusText(status)))
 	}
 }
 
@@ -232,7 +237,7 @@ func (w *statusTrackingResponseWriter) Status() int {
 
 // Written 判断最终响应是否已经提交或连接是否已经被成功劫持。
 func (w *statusTrackingResponseWriter) Written() bool {
-	return w != nil && w.state != responseStateOpen
+	return w != nil && (w.state == responseStateFinalCommitted || w.state == responseStateHijacked)
 }
 
 // Hijacked 判断底层连接所有权是否已经转移。
@@ -266,7 +271,7 @@ func (w *statusTrackingResponseWriter) Flush() {
 func (w *statusTrackingResponseWriter) FlushError() error { return w.flushResponse() }
 
 func (w *statusTrackingResponseWriter) flushResponse() error {
-	if w == nil {
+	if w == nil || w.state == responseStatePreparing {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -275,7 +280,11 @@ func (w *statusTrackingResponseWriter) flushResponse() error {
 	if w.state == responseStateOpen {
 		w.commitFinal(http.StatusOK)
 	}
-	return errors.Join(w.commitErr, httpwriter.Flush(w.ResponseWriter))
+	flushErr := httpwriter.Flush(w.ResponseWriter)
+	if w.aborted && flushErr != nil && !httpwriter.IsOnlyUnsupported(flushErr) {
+		w.transportErr = errors.Join(w.transportErr, flushErr)
+	}
+	return errors.Join(httpwriter.CommitOutcome(w.commitErr, w.transportErr), flushErr)
 }
 
 // Hijack 是旧具体类型的兼容入口；不支持时稳定返回 http.ErrNotSupported。

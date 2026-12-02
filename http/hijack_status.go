@@ -30,17 +30,28 @@ func RecordHijackedStatus(writer http.ResponseWriter, status int) error {
 }
 
 func findTrackedResponseWriter(writer http.ResponseWriter) *statusTrackingResponseWriter {
+	_, tracker := compressionBoundary(writer)
+	return tracker
+}
+
+// compressionBoundary 查找同一响应已安装的编码器和提交状态；实际写入仍经过完整包装链。
+func compressionBoundary(writer http.ResponseWriter) (inner *CompressionResponseWriter, tracker *statusTrackingResponseWriter) {
 	for range maxWriterObservationLayers {
 		switch current := writer.(type) {
 		case *statusTrackingResponseWriter:
-			return current
+			return inner, current
+		case *CompressionResponseWriter:
+			if inner == nil {
+				inner = current
+			}
+			writer = current.ResponseWriter
 		case interface{ FrameworkResponseWriter() http.ResponseWriter }:
 			writer = current.FrameworkResponseWriter()
 		case interface{ Unwrap() http.ResponseWriter }:
 			writer = current.Unwrap()
 		default:
-			return nil
+			return inner, nil
 		}
 	}
-	return nil
+	return inner, nil
 }
