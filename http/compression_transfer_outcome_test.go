@@ -221,3 +221,65 @@ func TestNestedCompressionResetUsesPhysicalBoundary(t *testing.T) {
 		t.Fatalf("重置后的最终响应错误：%d %q", rec.Code, rec.Body.String())
 	}
 }
+
+// 同一物理响应的两个同级包装器不能交错发送编码字节与原字节，已缓冲的兄弟也须被拒绝。
+func TestSiblingCannotAppendToCommittedCompression(t *testing.T) {
+	const original, sibling = "原始响应", "不应混入的原字节"
+	for _, mode := range []string{"write", "write-after-close", "flush-buffer", "close-buffer"} {
+		t.Run(mode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tracker := newStatusTrackingResponseWriter(rec)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			owner := NewCompressionResponseWriter(tracker, req, 1, nil)
+			makeSibling := func() *CompressionResponseWriter {
+				return NewCompressionResponseWriter(reviewTransparentWriter{tracker}, req, len(sibling)+1, nil)
+			}
+			var other *CompressionResponseWriter
+			if mode == "flush-buffer" || mode == "close-buffer" {
+				other = makeSibling()
+				if _, err := io.WriteString(other, sibling); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := io.WriteString(owner, original); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.FlushError(); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "write-after-close" {
+				if err := owner.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if other == nil {
+				other = makeSibling()
+			}
+			var err error
+			switch mode {
+			case "flush-buffer":
+				err = other.FlushError()
+			case "close-buffer":
+				err = other.Close()
+			default:
+				_, err = io.WriteString(other, sibling)
+			}
+			if !errors.Is(err, ErrResponseBoundaryCrossed) {
+				t.Fatalf("同级包装器未报告已提交的编码边界：%v", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reader, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			body, err := io.ReadAll(reader)
+			if err != nil || string(body) != original {
+				t.Fatalf("原编码流被混写：正文=%q，错误=%v", body, err)
+			}
+		})
+	}
+}
