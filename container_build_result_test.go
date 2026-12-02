@@ -7,6 +7,124 @@ import (
 	"testing/synctest"
 )
 
+type containerResolutionResult struct {
+	value any
+	err   error
+}
+
+// 两代单例同时构建时，旧调用共享旧实例，旧构建结束也不能发布实例或移除新构建。
+func TestContainerSingletonWaitersStayWithTheirBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		container := NewContainer()
+		oldResource, newResource := &reboundScopedResource{}, &reboundScopedResource{}
+		resolve := func(result chan<- containerResolutionResult) {
+			value, err := container.Make("resource")
+			result <- containerResolutionResult{value, err}
+		}
+		oldRelease, newRelease := make(chan struct{}), make(chan struct{})
+		oldResults, newResults := make(chan containerResolutionResult, 2), make(chan containerResolutionResult, 2)
+		var oldCalls, newCalls atomic.Int32
+		container.Bind("resource", func() any {
+			oldCalls.Add(1)
+			<-oldRelease
+			return oldResource
+		})
+		go resolve(oldResults)
+		synctest.Wait()
+		go resolve(oldResults)
+		synctest.Wait()
+		container.Bind("resource", func() any {
+			newCalls.Add(1)
+			<-newRelease
+			return newResource
+		})
+		go resolve(newResults)
+		synctest.Wait()
+		close(oldRelease)
+		for range 2 {
+			result := <-oldResults
+			if result.value != oldResource || result.err != nil {
+				t.Errorf("旧单例构建者和等待者应取得同一成功结果：%+v", result)
+			}
+		}
+		if value, found := container.LookupInstance("resource"); found {
+			t.Errorf("新单例尚未完成却发布了实例：%v", value)
+		}
+		go resolve(newResults)
+		synctest.Wait()
+		close(newRelease)
+		for range 2 {
+			result := <-newResults
+			if result.value != newResource || result.err != nil {
+				t.Errorf("新单例构建者和等待者应取得同一成功结果：%+v", result)
+			}
+		}
+		if value, found := container.LookupInstance("resource"); !found || value != newResource || oldCalls.Load() != 1 || newCalls.Load() != 1 {
+			t.Fatalf("两代构建次数或缓存错误：旧 %d，新 %d，缓存 %v", oldCalls.Load(), newCalls.Load(), value)
+		}
+		if oldResource.closed.Load() != 0 || newResource.closed.Load() != 0 {
+			t.Fatal("绑定变更关闭了已经交付的共享实例")
+		}
+	})
+}
+
+// 普通工厂成功后向本次调用移交资源，删除和各种替换都不改变资源所有权。
+func TestContainerFactoryTransfersResourceAcrossMutation(t *testing.T) {
+	for _, replacement := range []struct {
+		name string
+		bind func(*Container, string, any)
+	}{
+		{"删除", nil},
+		{"新工厂", (*Container).BindFactory},
+		{"新单例", (*Container).Bind},
+		{"新作用域", (*Container).BindScoped},
+		{"显式实例", (*Container).Instance},
+	} {
+		t.Run(replacement.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				container := NewContainer()
+				scope := container.NewScope()
+				resource := &reboundScopedResource{}
+				release := make(chan struct{})
+				container.BindFactory("resource", func() any {
+					<-release
+					return resource
+				})
+				finished := make(chan containerResolutionResult, 1)
+				go func() {
+					value, err := scope.MakeContext(t.Context(), "resource")
+					finished <- containerResolutionResult{value, err}
+				}()
+				synctest.Wait()
+				if replacement.bind == nil {
+					container.Delete("resource")
+				} else {
+					replacement.bind(container, "resource", "new")
+				}
+				close(release)
+				result := <-finished
+				if result.err != nil || result.value != resource {
+					t.Fatalf("工厂未向原调用方移交成功产物：%+v", result)
+				}
+				current, err := scope.Make("resource")
+				if replacement.bind == nil {
+					if current != nil || !errors.Is(err, ErrServiceNotBound) {
+						t.Fatalf("已删除的工厂被重新发布：%v，%v", current, err)
+					}
+				} else if err != nil || current != "new" {
+					t.Fatalf("新调用无法解析替换后的服务：%v，%v", current, err)
+				}
+				if err := scope.Close(); err != nil || resource.closed.Load() != 0 {
+					t.Fatalf("作用域接管了普通工厂的产物：关闭 %d 次，错误 %v", resource.closed.Load(), err)
+				}
+				if err := result.value.(*reboundScopedResource).Close(); err != nil || resource.closed.Load() != 1 {
+					t.Fatalf("原调用方未能恰好关闭资源一次：关闭 %d 次，错误 %v", resource.closed.Load(), err)
+				}
+			})
+		})
+	}
+}
+
 // 工厂报错时没有移交服务。共享构建的两位调用方应获得同一错误，下一次解析仍能重试。
 func TestContainerFactoryFailureDoesNotTransferPartialService(t *testing.T) {
 	for _, lifecycle := range []struct {
