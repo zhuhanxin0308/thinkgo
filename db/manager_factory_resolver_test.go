@@ -332,3 +332,68 @@ func TestFactoryErrorLeavesManagedDependencyUsable(t *testing.T) {
 		t.Fatalf("托管连接未正确关闭：%v", err)
 	}
 }
+
+type factoryAttachExitDriver struct {
+	identityCountingConnection
+	identityCalls atomic.Int32
+	exit          func()
+}
+
+func (d *factoryAttachExitDriver) ConnectionID() ConnectionID {
+	if d.identityCalls.Add(1) == 2 {
+		d.exit()
+	}
+	return d.id
+}
+
+// 工厂已经交还候选后，挂载驱动或错误候选的关闭器仍可能异常退出。后台构建应结算并保留资源归属。
+func TestFactoryDependencyWorkerDriverExit(t *testing.T) {
+	panicCause := errors.New("驱动异常")
+	rejection := errors.New("候选失败")
+	for _, mode := range []string{"attach-goexit", "attach-panic", "close-goexit", "close-panic"} {
+		t.Run(mode, func(t *testing.T) {
+			manager := NewManager("parent")
+			exit := func() {
+				if strings.HasSuffix(mode, "goexit") {
+					runtime.Goexit()
+				}
+				panic(panicCause)
+			}
+			attach := &factoryAttachExitDriver{exit: exit}
+			attach.id = NewConnectionID("candidate")
+			var closeCalls atomic.Int32
+			closeDriver := &managerCloseCallback{close: func() error {
+				closeCalls.Add(1)
+				exit()
+				return nil
+			}}
+			if err := manager.RegisterFactory("child", func() (*DB, error) {
+				if strings.HasPrefix(mode, "attach") {
+					return NewDB(attach), nil
+				}
+				return NewDB(closeDriver), rejection
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.RegisterFactoryWithResolver("parent", func(resolve ConnectionResolver) (*DB, error) {
+				return resolve(context.Background(), "child")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			db, err := manager.Default()
+			if db != nil || !errors.Is(err, ErrConnectionFactoryAborted) || strings.HasSuffix(mode, "panic") && !errors.Is(err, panicCause) {
+				t.Fatalf("后台驱动退出未交付到等待者：%p %v", db, err)
+			}
+			closed := manager.Close()
+			if strings.HasPrefix(mode, "attach") {
+				if closed != nil || attach.closeCalls.Load() != 1 {
+					t.Fatalf("挂载中止的候选未完整回收：%v，次数=%d", closed, attach.closeCalls.Load())
+				}
+			} else if !errors.Is(closed, ErrConnectionCloseAborted) || closeCalls.Load() != 1 {
+				t.Fatalf("失败关闭没有保留不确定结果：%v，次数=%d", closed, closeCalls.Load())
+			} else if !errors.Is(err, rejection) || !errors.Is(err, ErrConnectionCloseAborted) {
+				t.Fatalf("等待者没有收到原工厂和清理的两项错误：%v", err)
+			}
+		})
+	}
+}
