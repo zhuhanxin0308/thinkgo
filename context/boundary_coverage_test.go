@@ -56,4 +56,12 @@ func TestResponseTransmissionErrorSafety(t *testing.T) {
 	if wrapped.Error() != underlying.Error() || !errors.Is(wrapped, underlying) {
 		t.Fatalf("传输错误应保留可诊断的 Unwrap: error=%q unwrap=%v", wrapped.Error(), wrapped.Unwrap())
 	}
+	if cause := ResponseTransmissionCause(ErrInvalidResponseHeader); cause != nil {
+		t.Fatalf("独立构建告警被当成传输失败：%v", cause)
+	}
+	sendErr := errors.Join(ErrInvalidResponseHeader, markResponseTransmissionError(errors.Join(underlying, io.ErrShortWrite)))
+	cause := ResponseTransmissionCause(sendErr)
+	if !errors.Is(sendErr, ErrInvalidResponseHeader) || errors.Is(cause, ErrInvalidResponseHeader) || !errors.Is(cause, underlying) || !errors.Is(cause, io.ErrShortWrite) {
+		t.Fatal("完整 Send 错误与实际传输原因没有分别保留")
+	}
 }
