@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -190,8 +191,15 @@ func TestCompressionNegotiatesNoncanonicalVerifiedCoding(t *testing.T) {
 			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), encoded.Bytes()) {
 				t.Fatalf("客户端接受的原表示被替换：状态=%d，长度=%d", rec.Code, rec.Body.Len())
 			}
-		} else if rec.Code != http.StatusNotAcceptable || rec.Body.Len() != 0 || len(rec.Result().Header["trailer"]) != 0 || len(rec.Result().Header["content-encoding"]) != 0 {
-			t.Fatalf("空 406 仍携带原表示字段：%v", rec.Result().Header)
+			continue
+		}
+		if rec.Code != http.StatusNotAcceptable || rec.Body.Len() != 0 {
+			t.Fatalf("拒绝响应应无实体：状态=%d，实体长度=%d", rec.Code, rec.Body.Len())
+		}
+		for name := range rec.Result().Header {
+			if strings.EqualFold(name, "Trailer") || strings.EqualFold(name, "Content-Encoding") || strings.EqualFold(name, "Content-Digest") {
+				t.Fatalf("空 406 仍携带原表示字段：%v", rec.Result().Header)
+			}
 		}
 	}
 }
