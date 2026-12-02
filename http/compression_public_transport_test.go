@@ -188,3 +188,23 @@ func TestPublicWriterReportsBufferedLengthRefusal(t *testing.T) {
 		t.Fatalf("未向实际提交者报告拒写：正文=%q，错误=%v", rec.Body.String(), err)
 	}
 }
+
+// 另一条写入路径已经完成定长实体，宿主关闭尚有缓冲的包装器时仍应正常结束 HTTP 传输。
+func TestHostClosePreservesCompletedContentLength(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	writer := NewCompressionResponseWriter(tracker, nil, len("extra")+1, nil)
+	writer.Header().Set("Content-Length", "2")
+	if _, err := io.WriteString(writer, "extra"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tracker, "OK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := safeCloseCompressionWriter(writer); err != nil || rec.Body.String() != "OK" {
+		t.Fatalf("宿主把完整实体误判为传输失败：%q，%v", rec.Body.String(), err)
+	}
+	if err := writer.Close(); !errors.Is(err, http.ErrContentLength) {
+		t.Fatalf("包装器没有保留本次缓冲写入的拒绝原因：%v", err)
+	}
+}
