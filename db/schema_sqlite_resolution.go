@@ -21,6 +21,9 @@ func persistentSchemaTableKey(dialect, table string) (string, error) {
 	if namespace != "" && !strings.EqualFold(namespace, "main") {
 		return "", fmt.Errorf("%w: SQLite 临时表及附加数据库不能用于跨连接结构缓存", ErrInvalidQuery)
 	}
+	if strings.EqualFold(name, "sqlite_temp_schema") || strings.EqualFold(name, "sqlite_temp_master") {
+		return "", fmt.Errorf("%w: SQLite 临时目录别名不能用于跨连接结构缓存", ErrInvalidQuery)
+	}
 	return sqliteSchemaCacheKey(name), nil
 }
 
