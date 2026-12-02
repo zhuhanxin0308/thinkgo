@@ -337,6 +337,7 @@ type factoryAttachExitDriver struct {
 	identityCountingConnection
 	identityCalls atomic.Int32
 	exit          func()
+	closeExit     func()
 }
 
 func (d *factoryAttachExitDriver) ConnectionID() ConnectionID {
@@ -346,11 +347,20 @@ func (d *factoryAttachExitDriver) ConnectionID() ConnectionID {
 	return d.id
 }
 
+func (d *factoryAttachExitDriver) Close() error {
+	err := d.identityCountingConnection.Close()
+	if d.closeExit != nil {
+		d.closeExit()
+	}
+	return err
+}
+
 // 工厂已经交还候选后，挂载驱动或错误候选的关闭器仍可能异常退出。后台构建应结算并保留资源归属。
 func TestFactoryDependencyWorkerDriverExit(t *testing.T) {
 	panicCause := errors.New("驱动异常")
 	rejection := errors.New("候选失败")
-	for _, mode := range []string{"attach-goexit", "attach-panic", "close-goexit", "close-panic"} {
+	closePanic := errors.New("挂载失败后关闭也异常")
+	for _, mode := range []string{"attach-goexit", "attach-panic", "close-goexit", "close-panic", "both-goexit", "both-panic"} {
 		t.Run(mode, func(t *testing.T) {
 			manager := NewManager("parent")
 			exit := func() {
@@ -361,6 +371,15 @@ func TestFactoryDependencyWorkerDriverExit(t *testing.T) {
 			}
 			attach := &factoryAttachExitDriver{exit: exit}
 			attach.id = NewConnectionID("candidate")
+			if strings.HasPrefix(mode, "both") {
+				attach.exit = func() { panic(panicCause) }
+				attach.closeExit = func() {
+					if strings.HasSuffix(mode, "goexit") {
+						runtime.Goexit()
+					}
+					panic(closePanic)
+				}
+			}
 			var closeCalls atomic.Int32
 			closeDriver := &managerCloseCallback{close: func() error {
 				closeCalls.Add(1)
@@ -368,7 +387,7 @@ func TestFactoryDependencyWorkerDriverExit(t *testing.T) {
 				return nil
 			}}
 			if err := manager.RegisterFactory("child", func() (*DB, error) {
-				if strings.HasPrefix(mode, "attach") {
+				if !strings.HasPrefix(mode, "close") {
 					return NewDB(attach), nil
 				}
 				return NewDB(closeDriver), rejection
@@ -385,7 +404,13 @@ func TestFactoryDependencyWorkerDriverExit(t *testing.T) {
 				t.Fatalf("后台驱动退出未交付到等待者：%p %v", db, err)
 			}
 			closed := manager.Close()
-			if strings.HasPrefix(mode, "attach") {
+			if strings.HasPrefix(mode, "both") {
+				if !errors.Is(err, panicCause) || !errors.Is(err, ErrConnectionCloseAborted) ||
+					strings.HasSuffix(mode, "panic") && !errors.Is(err, closePanic) ||
+					!errors.Is(closed, ErrConnectionCloseAborted) || attach.closeCalls.Load() != 1 {
+					t.Fatalf("候选关闭覆盖了已知的挂载错误：%v，关闭=%v，次数=%d", err, closed, attach.closeCalls.Load())
+				}
+			} else if strings.HasPrefix(mode, "attach") {
 				if closed != nil || attach.closeCalls.Load() != 1 {
 					t.Fatalf("挂载中止的候选未完整回收：%v，次数=%d", closed, attach.closeCalls.Load())
 				}
