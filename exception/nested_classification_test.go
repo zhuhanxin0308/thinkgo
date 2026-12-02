@@ -29,6 +29,16 @@ type classifiedBusinessCause struct {
 
 func (adapter classifiedBusinessCause) Unwrap() error { return adapter.cause }
 
+// 该适配器只公开 HTTP 异常，内部原因仍由原异常持有。
+type concreteHTTPAdapter struct{ error }
+
+func (adapter concreteHTTPAdapter) As(target any) bool {
+	if _, ok := target.(**HttpException); !ok {
+		return false
+	}
+	return errors.As(adapter.error, target)
+}
+
 func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 	business := NewBusinessException(101, "业务冲突").WithStatus(http.StatusConflict)
 	internal := NewHttpException(http.StatusInternalServerError, "动作依赖不可用")
@@ -47,6 +57,8 @@ func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 		{"并列分支按顺序分类", errors.Join(failure, business), http.StatusInternalServerError, "HttpException"},
 		{"第三方只转交具体异常", concreteBusinessAdapter{business}, http.StatusConflict, "BusinessException"},
 		{"第三方分类先于内部原因", classifiedBusinessCause{concreteBusinessAdapter{business}, internal}, http.StatusConflict, "BusinessException"},
+		{"首分支适配业务异常", errors.Join(fmt.Errorf("包装: %w", concreteBusinessAdapter{business}), failure), http.StatusConflict, "BusinessException"},
+		{"首分支适配系统异常", errors.Join(concreteHTTPAdapter{failure}, business), http.StatusInternalServerError, "HttpException"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logger := &mockExceptionLogger{}
@@ -71,6 +83,13 @@ func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 				t.Fatalf("公开异常响应或日志级别错误: %s %#v", writer.Body, logger)
 			}
 		})
+	}
+}
+
+func TestHTTPExceptionRejectsDirectSelfCause(t *testing.T) {
+	failure := NewHttpException(http.StatusInternalServerError, "动作依赖不可用")
+	if failure.WithCause(failure).Unwrap() != nil {
+		t.Fatal("自引用不能成为 HTTP 异常的内部原因")
 	}
 }
 
