@@ -25,6 +25,13 @@ type rememberReferenceDriver struct {
 	writes int
 }
 
+type rememberLockedReferenceDriver struct {
+	*rememberReferenceDriver
+	DistributedLocker
+	LockRenewer
+	LockGuardedUpdater
+}
+
 func (driver *rememberReferenceDriver) Get(key string) (interface{}, bool, error) {
 	if key != "shared" {
 		return driver.Driver.Get(key)
@@ -112,21 +119,44 @@ func TestRememberSnapshotSeparatesCoalescedResults(t *testing.T) {
 
 // 初次命中和共享加载中的二次命中都不能把定制驱动持有的引用交给调用者。
 func TestRememberSnapshotCopiesCacheHits(t *testing.T) {
-	for _, misses := range []int{0, 1} {
-		memory := cacheDriver.NewMemory()
-		source := newRememberSnapshotSource()
-		backend := &rememberReferenceDriver{Driver: memory, value: source, found: true, misses: misses}
-		manager := NewCache(nil, backend)
-		value, err := manager.Remember("shared", time.Minute, func() (interface{}, error) {
-			t.Error("命中缓存时执行了加载回调")
-			return nil, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		value.(rememberSnapshotMap)["first"][0] = 'x'
-		if source["first"][0] != 'l' || backend.writes != 0 {
-			t.Errorf("第 %d 次读取后，命中结果污染了源值或产生写回", misses+1)
+	for _, locked := range []bool{false, true} {
+		for _, misses := range []int{0, 1} {
+			for _, unsafe := range []bool{false, true} {
+				memory := cacheDriver.NewMemory()
+				source := newRememberSnapshotSource()
+				backend := &rememberReferenceDriver{Driver: memory, value: source, found: true, misses: misses}
+				if unsafe {
+					backend.value = rememberPrivateValue{values: []int{1}}
+				}
+				var driver Driver = backend
+				if locked {
+					driver = &rememberLockedReferenceDriver{backend, memory, memory, memory}
+				}
+				manager := NewCache(nil, driver)
+				load := func() (interface{}, error) {
+					t.Error("命中缓存时执行了加载回调")
+					return nil, nil
+				}
+				var value interface{}
+				var err error
+				if locked {
+					value, err = manager.RememberWithLock("shared", time.Minute, time.Minute, load)
+				} else {
+					value, err = manager.Remember("shared", time.Minute, load)
+				}
+				if unsafe {
+					if !errors.Is(err, ErrInvalidCacheValue) || value != nil {
+						t.Errorf("已存储的不安全值没有被拒绝：带锁 %t，未命中次数 %d，%T，%v", locked, misses, value, err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				} else {
+					value.(rememberSnapshotMap)["first"][0] = 'x'
+				}
+				if source["first"][0] != 'l' || backend.writes != 0 {
+					t.Errorf("带锁 %t，第 %d 次读取后，命中结果污染了源值或产生写回", locked, misses+1)
+				}
+			}
 		}
 	}
 }
@@ -244,4 +274,36 @@ func TestRememberWithLockSnapshotRejectsUnsafeValue(t *testing.T) {
 	if value, err := manager.RememberWithLock("shared", time.Minute, time.Minute, func() (interface{}, error) { return "retry", nil }); err != nil || value != "retry" {
 		t.Fatalf("快照失败后没有释放租约：%v，%v", value, err)
 	}
+}
+
+// 不可复制的加载结果向合并调用统一报错，并释放加载组以允许下一次重试。
+func TestRememberSnapshotRejectsSharedUnsafeResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := &rememberReferenceDriver{Driver: cacheDriver.NewMemory()}
+		owner, alias := newIssue148Aliases(t, backend)
+		entered, release := make(chan struct{}), make(chan struct{})
+		first := startRemember(t.Context(), owner, func() (interface{}, error) {
+			close(entered)
+			<-release
+			return &sync.Mutex{}, nil
+		})
+		<-entered
+		second := startRemember(t.Context(), alias, func() (interface{}, error) {
+			t.Error("同一加载组重复执行回调")
+			return nil, nil
+		})
+		synctest.Wait()
+		close(release)
+		for _, result := range []issue148RememberResult{<-first, <-second} {
+			if result.value != nil || !errors.Is(result.err, ErrInvalidCacheValue) {
+				t.Errorf("等待者没有取得统一快照错误：%T，%v", result.value, result.err)
+			}
+		}
+		if backend.writes != 0 {
+			t.Fatal("不安全的共享结果进入了驱动")
+		}
+		if value, err := alias.Remember("shared", time.Minute, func() (interface{}, error) { return "retry", nil }); err != nil || value != "retry" {
+			t.Fatalf("失败的共享加载组未释放：%v，%v", value, err)
+		}
+	})
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachevalue"
 )
 
-// ErrInvalidCacheValue 表示缓存值无法按公开的编码合同无损保存。
+// ErrInvalidCacheValue 表示缓存值无法满足公开的编码或独立快照合同。
 var ErrInvalidCacheValue = errors.New("缓存值编码无效")
 
 // validateCacheNumber 在写入前拒绝非法数字文本，所有后端保留相同失败语义。
