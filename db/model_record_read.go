@@ -52,18 +52,21 @@ func (m *Model) FindMap() (map[string]any, error) { return m.newModelQuery().Fin
 // SelectMaps 查询动态字段列表；常规业务模型使用 Select 映射到结构体切片。
 func (m *Model) SelectMaps() ([]map[string]any, error) { return m.newModelQuery().SelectMaps() }
 
-// findRecordRow 为记录绑定保留获取器执行前的数据库身份和已加载字段。
-func (mq *ModelQuery) findRecordRow() (map[string]any, map[string]any, error) {
+// findRecordRow 仅在绑定记录或校验自定义驱动值时复制原始行。
+func (mq *ModelQuery) findRecordRow(bindRecord bool) (map[string]any, map[string]any, error) {
 	row, err := mq.prepareQuery().Find()
 	if err != nil || row == nil {
 		return nil, nil, err
 	}
-	if len(mq.relations) == 0 && !mq.model.hasGetters() && reusableModelRow(row) {
+	transformed := len(mq.relations) > 0 || mq.model.hasGetters()
+	raw := row
+	if (bindRecord && transformed) || !reusableModelRow(row) {
+		raw, err = cloneDatabaseMap(row)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if !transformed {
 		return row, row, nil
-	}
-	raw, err := cloneDatabaseMap(row)
-	if err != nil {
-		return nil, nil, err
 	}
 	if len(mq.relations) > 0 {
 		if err := mq.loadRelations([]map[string]any{row}); err != nil {
@@ -73,26 +76,26 @@ func (mq *ModelQuery) findRecordRow() (map[string]any, map[string]any, error) {
 	return mq.model.applyGetters(row), raw, nil
 }
 
-func (mq *ModelQuery) selectRecordRows() ([]map[string]any, []map[string]any, error) {
+func (mq *ModelQuery) selectRecordRows(bindRecord bool) ([]map[string]any, []map[string]any, error) {
 	rows, err := mq.prepareQuery().Select()
 	if err != nil {
 		return nil, nil, err
 	}
-	return mq.prepareRecordRows(rows)
+	return mq.prepareRecordRows(rows, bindRecord)
 }
 
-// prepareRecordRows 在关联和获取器处理前保留原始字段，游标同样使用原始数据库值。
-func (mq *ModelQuery) prepareRecordRows(rows []map[string]any) ([]map[string]any, []map[string]any, error) {
-	if len(mq.relations) == 0 && !mq.model.hasGetters() && reusableModelRows(rows) {
-		return rows, rows, nil
-	}
-	raw := make([]map[string]any, len(rows))
-	for i, row := range rows {
+// prepareRecordRows 在关联和获取器执行前隔离可保存记录的原值，并完成整批驱动值的校验。
+func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) ([]map[string]any, []map[string]any, error) {
+	transformed := len(mq.relations) > 0 || mq.model.hasGetters()
+	raw := rows
+	if (bindRecord && transformed) || !reusableModelRows(rows) {
 		var err error
-		raw[i], err = cloneDatabaseMap(row)
+		raw, err = cloneDatabaseRows(rows)
 		if err != nil {
 			return nil, nil, err
 		}
+	} else if !transformed {
+		return rows, rows, nil
 	}
 	if len(mq.relations) > 0 {
 		rows = separateRelationParents(rows)

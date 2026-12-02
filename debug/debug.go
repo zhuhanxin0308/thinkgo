@@ -3,6 +3,7 @@ package debug
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
@@ -57,12 +58,17 @@ var defaultMemSampler = newMemStatsSampler(defaultMemStatsSampleInterval, runtim
 
 // memStatsSampler 负责对运行时内存统计做时间窗口缓存，避免请求路径频繁触发 ReadMemStats。
 type memStatsSampler struct {
-	lock         sync.Mutex
-	interval     time.Duration
-	reader       func(*runtime.MemStats)
-	now          func() time.Time
-	lastSampleAt time.Time
-	lastAlloc    uint64
+	lock     sync.Mutex
+	interval time.Duration
+	reader   func(*runtime.MemStats)
+	now      func() time.Time
+	latest   atomic.Pointer[memStatsSample]
+}
+
+// 采样开始时间与采样值一起发布，发布后只读。
+type memStatsSample struct {
+	at    time.Time
+	alloc uint64
 }
 
 // newMemStatsSampler 创建内存采样器。
@@ -86,22 +92,31 @@ func (s *memStatsSampler) CurrentAlloc() uint64 {
 		return 0
 	}
 
+	clock := s.now
+	if clock == nil {
+		clock = time.Now
+	}
+	// 先取得快照再读时钟，避免用较早的时刻检查其后才发布的慢样本。
+	if sample := s.latest.Load(); sample.freshAt(clock(), s.interval) {
+		return sample.alloc
+	}
+
 	s.lock.Lock()
 	defer s.lock.Unlock()
-
-	now := time.Now()
-	if s.now != nil {
-		now = s.now()
-	}
-	if !s.lastSampleAt.IsZero() && now.Sub(s.lastSampleAt) < s.interval {
-		return s.lastAlloc
+	// 等待刷新锁期间可能已有新样本。以获取锁后的时间重新判断窗口。
+	now := clock()
+	if sample := s.latest.Load(); sample.freshAt(now, s.interval) {
+		return sample.alloc
 	}
 
 	var stats runtime.MemStats
 	s.reader(&stats)
-	s.lastSampleAt = now
-	s.lastAlloc = stats.Alloc
-	return s.lastAlloc
+	s.latest.Store(&memStatsSample{at: now, alloc: stats.Alloc})
+	return stats.Alloc
+}
+
+func (sample *memStatsSample) freshAt(now time.Time, interval time.Duration) bool {
+	return sample != nil && !sample.at.IsZero() && now.Sub(sample.at) < interval
 }
 
 // Debug 调试信息管理器（每个请求应创建独立实例）
