@@ -9,16 +9,6 @@ import (
 	"testing/synctest"
 )
 
-// 只通过公开能力启动，便于在缺少该入口的版本上运行相同的合同测试。
-func startRequestCleanup(t *testing.T, request *Request) {
-	t.Helper()
-	starter, ok := any(request).(interface{ StartCleanup() })
-	if !ok {
-		t.Fatal("请求未提供不等待的清理入口 StartCleanup")
-	}
-	starter.StartCleanup()
-}
-
 // 发起清理后，外部等待者必须等解析器退出，再等按绑定逆序归还的最后一个资源结束。
 func TestStartCleanupInsideResolver(t *testing.T) {
 	resolverPanic := errors.New("解析器故障")
@@ -34,12 +24,15 @@ func TestStartCleanupInsideResolver(t *testing.T) {
 					order = append(order, "origin")
 					return lastErr
 				}}
-				target := &requestServiceScopeProbe{name: "target", order: &order, start: make(chan struct{}), finish: make(chan struct{})}
+				target := &requestServiceScopeProbe{
+					name: "target", order: &order,
+					start: make(chan struct{}), finish: make(chan struct{}),
+				}
 				resolver := requestResolverFunc(func(string, ...any) (any, error) {
 					if err := WithServiceScope(target, target)(request); err != nil {
 						t.Error(err)
 					}
-					startRequestCleanup(t, request)
+					request.StartCleanup()
 					close(ready)
 					<-releaseResolver
 					switch exit {
@@ -65,7 +58,7 @@ func TestStartCleanupInsideResolver(t *testing.T) {
 				case <-exited:
 					t.Fatal("解析器没有完成清理申请")
 				}
-				startRequestCleanup(t, request)
+				request.StartCleanup()
 				if _, err := request.Make("late"); !errors.Is(err, ErrRequestCleaned) {
 					t.Errorf("申请清理后仍能准入新解析：%v", err)
 				}
@@ -86,7 +79,11 @@ func TestStartCleanupInsideResolver(t *testing.T) {
 					t.Fatalf("解析器退出前已关闭资源：%v", order)
 				}
 				close(releaseResolver)
-				if recovered := <-exited; exit == "panic" && recovered != resolverPanic || exit != "panic" && recovered != nil {
+				var wantPanic any
+				if exit == "panic" {
+					wantPanic = resolverPanic
+				}
+				if recovered := <-exited; recovered != wantPanic {
 					t.Fatalf("清理改变了解析器的退出原因：%v", recovered)
 				}
 				<-target.start
@@ -97,7 +94,7 @@ func TestStartCleanupInsideResolver(t *testing.T) {
 				}
 				close(target.finish)
 				result := <-closed
-				startRequestCleanup(t, request)
+				request.StartCleanup()
 				if !errors.Is(result, lastErr) || request.Cleanup() != result || !slices.Equal(order, []string{"target", "origin"}) {
 					t.Fatalf("重复清理的顺序或最终错误不一致：%v，%v", order, result)
 				}
@@ -114,7 +111,7 @@ func TestStartCleanupDuringSynchronousCleanup(t *testing.T) {
 		finished := make(chan error, 1)
 		go func() { finished <- request.Cleanup() }()
 		<-scope.idleEntered
-		startRequestCleanup(t, request)
+		request.StartCleanup()
 		close(scope.idleRelease)
 		if err := <-finished; err != nil {
 			t.Fatal(err)
@@ -122,11 +119,36 @@ func TestStartCleanupDuringSynchronousCleanup(t *testing.T) {
 	})
 }
 
+// 单独发起清理也不能执行同步空闲探针；HTTP 宿主须能为仍在关闭的作用域启用截止时间。
+func TestStartCleanupSupervisesTrustedScope(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scope := &requestIdleScopeProbe{requestServiceScopeProbe{
+			start: make(chan struct{}), finish: make(chan struct{}),
+		}}
+		request := MustNewRequest(nil, WithTrustedIdleServiceScope(scope, scope))
+		request.StartCleanup()
+		<-scope.start
+		if !request.CleanupRequiresSupervisor() {
+			t.Error("作用域尚未关闭，HTTP 宿主必须监督清理")
+		}
+		ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+		cancel()
+		if err := request.CleanupContext(ctx); !errors.Is(err, stdcontext.Canceled) {
+			t.Errorf("其他等待者不能独立取消：%v", err)
+		}
+		request.StartCleanup()
+		close(scope.finish)
+		if err := request.Cleanup(); err != nil || scope.closed.Load() != 1 {
+			t.Fatalf("作用域未完成唯一一次关闭：%v，%d", err, scope.closed.Load())
+		}
+	})
+}
+
 func TestStartCleanupNilAndZeroRequest(t *testing.T) {
 	var request *Request
-	startRequestCleanup(t, request)
+	request.StartCleanup()
 	request = new(Request)
-	startRequestCleanup(t, request)
+	request.StartCleanup()
 	if err := request.Cleanup(); err != nil {
 		t.Fatal(err)
 	}
