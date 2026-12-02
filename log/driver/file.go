@@ -33,6 +33,8 @@ var errUnsafeLogFilePath = errors.New("日志文件路径必须指向当前打�
 
 // FileOptions 定义文件轮转和磁盘容量治理边界；零值使用安全默认值。
 type FileOptions struct {
+	// MaxFileSize 是当前驱动的轮转字节阈值。单条记录超过阈值时，驱动将其完整写入空文件。
+	// 后续使用相同阈值时会选择其他文件。使用更大阈值的驱动仍可在空间足够时追加该文件。
 	MaxFileSize   int64
 	RetentionDays int
 	MaxFiles      int

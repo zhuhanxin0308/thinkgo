@@ -28,6 +28,7 @@ type exactSchemaCompiler struct {
 	legacy      bool
 	adapted     map[*jsonschema.Schema]bool
 	countMinima map[exactCountLocation]json.Number
+	hasCount    bool
 }
 
 func newExactSchemaCompiler(document any, direction string, legacy bool, numbers *exactNumberScope) (*exactSchemaCompiler, error) {
@@ -96,7 +97,7 @@ func (c *exactSchemaCompiler) Compile(location string) (*exactCompiledSchema, er
 			return nil, err
 		}
 	}
-	return &exactCompiledSchema{Schema: schema, countMinima: c.countMinima}, nil
+	return &exactCompiledSchema{Schema: schema, countMinima: c.countMinima, hasCount: c.hasCount}, nil
 }
 
 // 保留显式禁用外部引用的边界，不能因更换实例校验器而开放本地文件读取。
