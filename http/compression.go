@@ -302,15 +302,15 @@ func (w *CompressionResponseWriter) Close() error {
 	if w.hasForeignEncoding() {
 		if w.buffer.Len() > 0 {
 			w.buffer.Reset()
-			w.compressionErr = errors.Join(w.compressionErr, ErrResponseBoundaryCrossed)
+			w.compressionErr = errors.Join(w.compressionErr, httpwriter.RefuseWrite(ErrResponseBoundaryCrossed))
 		}
 		return w.compressionErr
 	}
 	if !w.wroteHeader {
 		w.startWriter(true)
 		err := w.flushBufferedBody()
-		if errors.Is(err, errResponseContentLength) && httpwriter.IsHandledCommit(err, false) {
-			// 缓冲写入曾向调用方返回成功，只有 Close 能交付提交后才确定的长度错误。
+		if httpwriter.IsOnlyWriteRefusal(err) {
+			// 缓冲写入曾向调用方返回成功，只有 Close 能交付实际提交时才得到的拒写原因。
 			w.compressionErr = errors.Join(w.compressionErr, err)
 		} else {
 			w.recordBodyError(err)

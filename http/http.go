@@ -724,8 +724,8 @@ func safeCloseCompressionWriter(writer *CompressionResponseWriter) (err error) {
 		}
 	}()
 	err = writer.Close()
-	// 另一路写入已完成定长实体时，缓冲区的额外写入仅由业务调用方处理。
-	if writer.bodyPolicy != nil && writer.bodyPolicy.remainingLength == 0 && httpwriter.IsHandledCommit(err, false) {
+	// 有效响应不因已拒绝的缓冲写入而中止；定长实体尚不完整或有独立传输错误时仍须中止。
+	if writer.bodyPolicy != nil && writer.bodyPolicy.remainingLength <= 0 && httpwriter.IsOnlyWriteRefusal(err) {
 		return nil
 	}
 	return err

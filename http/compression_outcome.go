@@ -92,10 +92,10 @@ func (w *CompressionResponseWriter) checkWritable() error {
 			return errors.Join(io.ErrClosedPipe, err)
 		}
 		// 正常关闭仅拒绝本次操作；先前发生的真实错误仍须穿过外层包装器。
-		return errors.Join(httpwriter.CommitOutcome(io.ErrClosedPipe, nil), w.compressionErr)
+		return errors.Join(httpwriter.RefuseWrite(io.ErrClosedPipe), w.compressionErr)
 	}
 	if w.hasForeignEncoding() {
-		return httpwriter.CommitOutcome(ErrResponseBoundaryCrossed, nil)
+		return httpwriter.RefuseWrite(ErrResponseBoundaryCrossed)
 	}
 	return w.checkLateDigest()
 }
