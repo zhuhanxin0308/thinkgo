@@ -9,8 +9,39 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+// 记录写截止时间，验证相同的系统时钟刻度下也能触发同步中止。
+type digestDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *digestDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestStandaloneLateDigestSetsAlreadyExpiredDeadline(t *testing.T) {
+	recorder := &digestDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	writer := NewCompressionResponseWriter(recorder, req, 1, nil)
+	if _, err := io.WriteString(writer, "已发送的字节"); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	writer.Header().Set(http.TrailerPrefix+"Content-Digest", "sha-256=:fixture:")
+	if err := writer.Close(); !errors.Is(err, ErrLateResponseDigest) {
+		t.Fatalf("关闭未报告晚摘要：%v", err)
+	}
+	if recorder.deadline.IsZero() || !recorder.deadline.Before(before) {
+		t.Fatalf("截止时间必须非零且在进入关闭前就已过期：开始=%v，截止=%v", before, recorder.deadline)
+	}
+}
 
 // 脱离 ThinkGo 宿主时，关闭方法仍向业务返回错误并阻止标准 HTTP 服务正常结束传输。
 func TestStandaloneCompressionLateDigest(t *testing.T) {
@@ -190,8 +221,15 @@ func TestCompressionNegotiatesNoncanonicalVerifiedCoding(t *testing.T) {
 			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), encoded.Bytes()) {
 				t.Fatalf("客户端接受的原表示被替换：状态=%d，长度=%d", rec.Code, rec.Body.Len())
 			}
-		} else if rec.Code != http.StatusNotAcceptable || rec.Body.Len() != 0 || len(rec.Result().Header["trailer"]) != 0 || len(rec.Result().Header["content-encoding"]) != 0 {
-			t.Fatalf("空 406 仍携带原表示字段：%v", rec.Result().Header)
+			continue
+		}
+		if rec.Code != http.StatusNotAcceptable || rec.Body.Len() != 0 {
+			t.Fatalf("拒绝响应应无实体：状态=%d，实体长度=%d", rec.Code, rec.Body.Len())
+		}
+		for name := range rec.Result().Header {
+			if strings.EqualFold(name, "Trailer") || strings.EqualFold(name, "Content-Encoding") || strings.EqualFold(name, "Content-Digest") {
+				t.Fatalf("空 406 仍携带原表示字段：%v", rec.Result().Header)
+			}
 		}
 	}
 }

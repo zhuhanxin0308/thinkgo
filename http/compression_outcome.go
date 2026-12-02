@@ -62,13 +62,13 @@ func (w *CompressionResponseWriter) commitInProgress() bool {
 	return w.bodyPolicy != nil && w.bodyPolicy.state == responseStatePreparing
 }
 
-// 同级包装器绕过了已协商的编码器，不能往同一条物理响应中追加原字节。
-func (w *CompressionResponseWriter) siblingCommitted() bool {
+// 同级包装器找不到已实际提交的编码器，不能把普通实体插入同一传输。
+func (w *CompressionResponseWriter) hasForeignEncoding() bool {
 	return w.inner == nil && w.bodyPolicy != nil && w.bodyPolicy.representation != nil && w.bodyPolicy.representation != w
 }
 
 func (w *CompressionResponseWriter) checkWritable() error {
-	if w.commitInProgress() || w.siblingCommitted() {
+	if w.commitInProgress() {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.closed {
@@ -76,6 +76,9 @@ func (w *CompressionResponseWriter) checkWritable() error {
 			return errors.Join(io.ErrClosedPipe, err)
 		}
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
+	}
+	if w.hasForeignEncoding() {
+		return ErrResponseBoundaryCrossed
 	}
 	return w.checkLateDigest()
 }
@@ -86,11 +89,12 @@ func (w *CompressionResponseWriter) checkLateDigest() error {
 			return err
 		}
 	}
-	// 编码器归还池后，HTTP 传输仍可能接受尾字段，继续以已提交的编码判断。
+	if errors.Is(w.compressionErr, ErrLateResponseDigest) {
+		httpheader.RemoveRepresentationValidators(w.Header())
+		return w.compressionErr
+	}
+	// 编码流已关闭时，宿主仍可接收尾字段，归还压缩器不等于 HTTP 传输结束。
 	if !w.encoded || !httpheader.HasDigest(w.Header()) {
-		if errors.Is(w.compressionErr, ErrLateResponseDigest) {
-			return w.compressionErr
-		}
 		return nil
 	}
 	// 已提交的编码头无法撤回，编码器不得再向传输层补写尾部。
@@ -110,7 +114,8 @@ func expireResponseWrites(writer http.ResponseWriter) error {
 	for range maxWriterObservationLayers {
 		switch current := writer.(type) {
 		case interface{ SetWriteDeadline(time.Time) error }:
-			return current.SetWriteDeadline(time.Now())
+			// HTTP/2 只在截止时间严格早于当前时钟时同步重置流；零值会解除截止时间。
+			return current.SetWriteDeadline(time.Unix(0, 0))
 		case interface{ Unwrap() http.ResponseWriter }:
 			writer = current.Unwrap()
 		default:
@@ -125,8 +130,8 @@ func (w *statusTrackingResponseWriter) finalTransportError() error {
 	if response := w.representation; response != nil {
 		if response.rejected {
 			httpheader.RemoveRepresentationValidators(response.Header())
-		} else {
-			_ = response.checkLateDigest()
+		} else if err := response.checkLateDigest(); err != nil {
+			return errors.Join(w.transportErr, err)
 		}
 	}
 	return w.transportErr
