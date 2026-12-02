@@ -251,6 +251,7 @@ func (w *CompressionResponseWriter) Write(b []byte) (int, error) {
 
 	w.startWriter(false)
 	if err := w.flushBufferedBody(); err != nil {
+		w.recordBodyError(err)
 		return 0, err
 	}
 	return w.writeBody(b)
@@ -297,7 +298,7 @@ func (w *CompressionResponseWriter) Close() error {
 	w.closed = true
 	if !w.wroteHeader {
 		w.startWriter(true)
-		w.flushBufferedBody()
+		w.recordBodyError(w.flushBufferedBody())
 	}
 	if w.pooledWriter != nil {
 		w.recordBodyError(w.pooledWriter.Close())
@@ -396,6 +397,7 @@ func (w *CompressionResponseWriter) flushResponse() error {
 	if !w.wroteHeader {
 		w.startWriter(true)
 		bodyErr = w.flushBufferedBody()
+		w.recordBodyError(bodyErr)
 	}
 	if w.pooledWriter != nil {
 		err := w.pooledWriter.Flush()
@@ -645,7 +647,7 @@ func (w *CompressionResponseWriter) flushBufferedBody() error {
 	if w.buffer.Len() == 0 {
 		return nil
 	}
-	_, err := w.writeBody(w.buffer.Bytes())
+	_, err := checkedBodyWriter{w.Writer}.Write(w.buffer.Bytes())
 	w.buffer.Reset()
 	return err
 }
