@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const logConflictPrefix = "[KEY_CONFLICT]"
@@ -28,6 +29,8 @@ func sanitizeLogMap(value reflect.Value, visiting map[logReference]int, budget *
 		if represented && !budget.text(name) {
 			return nil
 		}
+		// 先限制原名的处理预算，再检查编码；不可编码的原名仍用于脱敏。
+		represented = represented && utf8.ValidString(name)
 		item := sanitizeLogReflectValue(iterator.Value(), name, visiting, budget, depth+1)
 		if budget.exhausted {
 			return nil
