@@ -161,3 +161,69 @@ func TestPartialBufferedBodyErrorFollowsRepresentation(t *testing.T) {
 		})
 	}
 }
+
+// 已声明的无实体状态和保存于阈值缓冲区的正文，直到公开 Close 才会相遇。
+func TestBufferedBodylessRejectionReportedByCloser(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusNotModified} {
+		rec := httptest.NewRecorder()
+		tracker := newStatusTrackingResponseWriter(rec)
+		writer := NewCompressionResponseWriter(tracker, nil, 16, nil)
+		writer.Header().Set("Content-Length", "1")
+		writer.WriteHeader(status)
+		if _, err := io.WriteString(writer, "extra"); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); !errors.Is(err, http.ErrBodyNotAllowed) {
+			t.Fatalf("无实体状态 %d 未从关闭操作报告拒写：%v", status, err)
+		}
+		if err := safeCloseCompressionWriter(writer); err != nil || tracker.finalTransportError() != nil || rec.Code != status || rec.Body.Len() != 0 {
+			t.Fatalf("无实体状态 %d 的响应被中止：%v", status, err)
+		}
+	}
+}
+
+func TestCommittedLengthTracksNegotiatedBytes(t *testing.T) {
+	for _, coding := range []string{"gzip", "identity"} {
+		t.Run(coding, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tracker := newStatusTrackingResponseWriter(rec)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Accept-Encoding", coding)
+			writer := NewCompressionResponseWriter(tracker, req, 1, nil)
+			if err := tracker.BeforeCommit(func(h http.Header) error {
+				h.Set("Content-Length", "2")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(writer, "OK"); err != nil {
+				t.Fatal(err)
+			}
+			n, err := io.WriteString(writer, "X")
+			if coding == "identity" && (n != 0 || !errors.Is(err, http.ErrContentLength)) || coding == "gzip" && (n != 1 || err != nil) {
+				t.Fatalf("未按提交后的编码和长度限制正文：%d %v", n, err)
+			}
+			if err := errors.Join(writer.Close(), tracker.finalTransportError()); err != nil {
+				t.Fatal(err)
+			}
+			if coding == "gzip" && (rec.Result().Header.Get("Content-Length") != "" || rec.Result().Header.Get("Content-Encoding") != "gzip") {
+				t.Fatalf("动态编码仍使用原实体的长度：%v", rec.Result().Header)
+			}
+		})
+	}
+}
+
+func TestFixedLengthKeepsIndependentTransportError(t *testing.T) {
+	for _, failure := range []error{http.ErrContentLength, io.ErrUnexpectedEOF} {
+		physical := &commitPageTransport{ResponseRecorder: httptest.NewRecorder(), writeError: failure}
+		tracker := newStatusTrackingResponseWriter(physical)
+		writer := NewCompressionResponseWriter(tracker, nil, 1, nil)
+		writer.Header().Set("Content-Length", "2")
+		if n, err := io.WriteString(writer, "O"); n != 0 || !errors.Is(err, failure) {
+			t.Fatalf("实际写入失败丢失：%d %v", n, err)
+		}
+		if !errors.Is(writer.Close(), failure) || !errors.Is(tracker.finalTransportError(), failure) {
+			t.Fatalf("尚未写满的长度隐藏了底层错误：%v", failure)
+		}
+	}
+}
