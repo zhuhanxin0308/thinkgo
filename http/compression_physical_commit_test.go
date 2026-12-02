@@ -72,7 +72,9 @@ func TestNestedCompressionSharesPhysicalCommit(t *testing.T) {
 			var calls atomic.Int32
 			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": minSize})
 			_, err := mustHTTPRoute(t, app).Get("/nested", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if err := w.(interface{ BeforeCommit(func(http.Header) error) error }).BeforeCommit(func(h http.Header) error {
+				if err := w.(interface {
+					BeforeCommit(func(http.Header) error) error
+				}).BeforeCommit(func(h http.Header) error {
 					calls.Add(1)
 					h.Set("Content-Digest", "sha-256=:fixture:")
 					return nil
