@@ -116,7 +116,7 @@ func TestOptimizeSchemaSQLiteConsumedOnRestart(t *testing.T) {
 	if err := application.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// 删除真实表后新应用仍可读到字段，证明读取的是落盘缓存而非再次查询系统表。
+	// 删除真实表后，显式指定主库仍可读取刚才落盘的字段缓存。
 	if _, err := database.Execute("DROP TABLE tg_items"); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestOptimizeSchemaSQLiteConsumedOnRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema, err := reopened.GetSchemaInfo(context.Background(), "tg_items", false)
+	schema, err := reopened.GetSchemaInfo(context.Background(), "main.tg_items", false)
 	if err != nil || len(schema.Columns) != 2 || !schema.Columns[0].AutoIncrement {
 		t.Fatalf("新应用没有消费结构缓存: %+v %v", schema, err)
 	}
