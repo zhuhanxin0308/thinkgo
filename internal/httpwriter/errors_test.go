@@ -49,3 +49,28 @@ func TestOnlyUnsupportedPreservesEveryIndependentFailure(t *testing.T) {
 		})
 	}
 }
+
+// 相同哨兵可以由钩子、可选刷新和传输分别返回，调用方必须按来源决定是否结束响应。
+func TestCommitOutcomePreservesTransportProvenance(t *testing.T) {
+	sentinel := http.ErrNotSupported
+	completed := CommitOutcome(sentinel, nil)
+	truncated := CommitOutcome(sentinel, sentinel)
+	if !errors.Is(completed, sentinel) || !errors.Is(truncated, sentinel) {
+		t.Fatal("提交结果未保留原始错误身份")
+	}
+	if IsOnlyUnsupported(completed) || !IsHandledCommit(completed, false) || IsHandledCommit(truncated, true) {
+		t.Fatal("已完成的替代响应与真实传输失败未正确区分")
+	}
+	withOptionalFlush := errors.Join(completed, fmt.Errorf("可选刷新：%w", sentinel))
+	if !IsHandledCommit(withOptionalFlush, true) || IsHandledCommit(withOptionalFlush, false) {
+		t.Fatal("必需写入和可选刷新应分别分类")
+	}
+	for _, transportErr := range []error{io.ErrClosedPipe, io.ErrShortWrite} {
+		if IsHandledCommit(errors.Join(completed, transportErr), true) {
+			t.Fatalf("错误树中的独立传输失败不得被忽略：%v", transportErr)
+		}
+	}
+	if CommitOutcome(nil, nil) != nil || CommitOutcome(nil, io.ErrClosedPipe) != io.ErrClosedPipe {
+		t.Fatal("未运行钩子时应保留独立传输结果")
+	}
+}

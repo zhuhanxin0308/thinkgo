@@ -1,7 +1,6 @@
 package context
 
 import (
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -408,7 +407,7 @@ func (r *Response) Json(data interface{}) *Response {
 	r.clearEntitySource()
 	r.data = data
 	r.Header("Content-Type", "application/json; charset=utf-8")
-	bytes, err := json.Marshal(NormalizeJSONTimes(data))
+	bytes, err := MarshalJSON(data)
 	if err != nil {
 		r.addError(fmt.Errorf("%w: JSON: %v", ErrResponseSerialization, err))
 		r.status = http.StatusInternalServerError
@@ -430,7 +429,7 @@ func (r *Response) Jsonp(callback string, data interface{}) *Response {
 		})
 	}
 
-	payload, err := json.Marshal(NormalizeJSONTimes(data))
+	payload, err := MarshalJSON(data)
 	if err != nil {
 		r.clearEntitySource()
 		r.addError(fmt.Errorf("%w: JSONP: %v", ErrResponseSerialization, err))
