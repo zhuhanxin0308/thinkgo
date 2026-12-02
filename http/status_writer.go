@@ -55,6 +55,7 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
 	header         http.Header
+	trailerFields  map[string]struct{}
 	status         int
 	state          responseCommitState
 	hooks          []beforeCommitHook

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Header 交给业务的映射在请求内保持稳定；即使被终结回调保存，也不会与网络层共享可变切片。
@@ -23,32 +25,48 @@ func (w *statusTrackingResponseWriter) publishHeaders() {
 	target := w.ResponseWriter.Header()
 	clear(target)
 	maps.Copy(target, w.header.Clone())
+	clear(w.trailerFields)
+	for key := range w.header {
+		if strings.HasPrefix(key, http.TrailerPrefix) {
+			w.trackTrailer(key)
+		}
+	}
+	for line := range responseFieldValues(w.header, "Trailer") {
+		for field := range strings.SplitSeq(line, ",") {
+			key := http.CanonicalHeaderKey(strings.TrimSpace(field))
+			if key != "" && httpguts.ValidTrailerHeader(key) {
+				w.trackTrailer(key)
+			}
+		}
+	}
 }
 
-// publishTrailers 只同步 net/http 将在请求返回时读取的尾字段，不改写已经提交的普通头。
+func (w *statusTrackingResponseWriter) trackTrailer(key string) {
+	if w.trailerFields == nil {
+		w.trailerFields = make(map[string]struct{})
+	}
+	w.trailerFields[key] = struct{}{}
+}
+
+// publishTrailers 只同步业务拥有的尾字段，不改写已经提交的普通头或底层中间件的尾字段。
 func (w *statusTrackingResponseWriter) publishTrailers() {
 	if w.header == nil {
 		return
 	}
+	for key := range w.header {
+		if strings.HasPrefix(key, http.TrailerPrefix) {
+			w.trackTrailer(key)
+		}
+	}
+	if len(w.trailerFields) == 0 {
+		return
+	}
 	target := w.ResponseWriter.Header()
-	for key := range target {
-		if strings.HasPrefix(key, http.TrailerPrefix) {
-			delete(target, key)
-		}
-	}
-	for key, values := range w.header {
-		if strings.HasPrefix(key, http.TrailerPrefix) {
+	for key := range w.trailerFields {
+		if values, ok := w.header[key]; ok {
 			target[key] = slices.Clone(values)
-		}
-	}
-	for line := range responseFieldValues(target, "Trailer") {
-		for field := range strings.SplitSeq(line, ",") {
-			key := http.CanonicalHeaderKey(strings.TrimSpace(field))
-			if values, ok := w.header[key]; ok {
-				target[key] = slices.Clone(values)
-			} else {
-				delete(target, key)
-			}
+		} else {
+			delete(target, key)
 		}
 	}
 }
