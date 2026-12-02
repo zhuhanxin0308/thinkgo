@@ -3,6 +3,7 @@ package openapi
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,44 @@ import (
 
 type exactAmountSource struct {
 	Amount int64 `json:"amount" validate:"min:9007199254740993"`
+}
+
+func TestValidationLoaderKeepsNativeSamplesAndReferencedCounts(t *testing.T) {
+	// 直接 uint64 字段的科学记数法由上游的 YAML 兼容解码读取，普通整数走 JSON。
+	for _, ordinary := range []string{"100", "1e2", `"invalid"`} {
+		raw := `{"openapi":"3.1.0","info":{"title":"订单","version":"1"},"paths":{},"components":{"schemas":{
+			"Ordinary":{"maxLength":` + ordinary + `,"default":7},
+			"Order":{"additionalProperties":{"minLength":9007199254740993,"maxLength":18446744073709551615}},
+			"Alias":{"$ref":"#/components/schemas/Order/additionalProperties"},
+			"Sibling":{"$ref":"#/components/schemas/Order/additionalProperties","description":"订单别名"}}}}`
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.UseNumber()
+		var source map[string]any
+		if err := decoder.Decode(&source); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := loadValidationDocument(t.Context(), []byte(raw), source, true)
+		if ordinary == `"invalid"` {
+			// 只留下普通结构错误的对照文档，直接向原加载器取得 JSON 与 YAML 的组合诊断。
+			control := strings.NewReplacer("9007199254740993", "1", "18446744073709551615", "1").Replace(raw)
+			_, native := openapi3.NewLoader().LoadFromData([]byte(control))
+			if err == nil || native == nil || err.Error() != native.Error() {
+				t.Errorf("应保留加载器的组合错误：得到 %v，原生 %v", err, native)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		schemas := doc.Components.Schemas
+		child := schemas["Order"].Value.AdditionalProperties.Schema.Value
+		sibling := schemas["Sibling"].Value
+		if child != schemas["Alias"].Value || *child.MaxLength != math.MaxUint64 || sibling.MinLength != 1<<53+1 ||
+			sibling.Description != "订单别名" || schemas["Ordinary"].Value.Default != float64(7) || child.Origin != nil {
+			t.Errorf("计数、别名或原生样本在 %s 解码后不一致：上限 %d，别名下限 %d，样本 %T",
+				ordinary, *child.MaxLength, sibling.MinLength, schemas["Ordinary"].Value.Default)
+		}
+	}
 }
 
 func registryWithExactAmount(t *testing.T) (*Registry, *openapi3.SchemaRef) {

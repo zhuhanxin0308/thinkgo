@@ -454,7 +454,7 @@ jobs:
           sudo apt-get install --no-install-recommends -y qemu-user
           go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
           # 在真实 32 位执行中检查超宽计数，编译成功不能证明整数转换后仍保留原约束。
-          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=120s -run '^(TestExactSchemaCountRange|TestExactCountNativeWordWidth|TestExactCountContainsKeepsDraftAndEvaluation|TestExactCountDynamicScopeSelectsOuterUnsignedLimit|TestRegistryUnsignedMinimumReportsDeclaredLimit|TestReviewRegistryKeepsUnsignedMaximumLength|TestRegistryCountDispatch|TestRegistryCountWithIndependentExactSample)$' ./openapi
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=120s -run '^(TestExactSchemaCountRange|TestExactCountNativeWordWidth|TestExactCountContainsKeepsDraftAndEvaluation|TestExactCountDynamicScopeSelectsOuterUnsignedLimit|TestRegistryUnsignedMinimumReportsDeclaredLimit|TestReviewRegistryKeepsUnsignedMaximumLength|TestRegistryCountDispatch|TestRegistryCountWithIndependentExactSample|TestRegistryInlineSchemaCountSnapshot|TestRegisterOperationFreezesInlineCountAndReference|TestRegisterTypedInlineArrayCount|TestRegisterDirectCountInResponseAndQuery|TestRegisterCallbackRequestBodyCount|TestInlineCountKeepsBooleanSchemasAndBusinessData|TestInlineCountKeepsReferenceAndInvalidCountErrors|TestInlineCountRejectsFractionsBeforeRounding|TestInlineCountKeepsIntegralDecimalForms|TestValidationLoaderKeepsNativeSamplesAndReferencedCounts)$' ./openapi
 
       - name: Cross-build supported target
         shell: bash

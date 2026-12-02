@@ -59,16 +59,20 @@ func needsExactCount(value any) bool {
 
 // 预筛只决定是否需要观察编译队列；注解、默认值或属性名不会因此成为断言。
 func containsExactCount(value any) bool {
+	return containsSchemaCount(value, needsExactCount)
+}
+
+func containsSchemaCount(value any, match func(any) bool) bool {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
-			if schemaCountFields[key] != nil && needsExactCount(child) || containsExactCount(child) {
+			if schemaCountFields[key] != nil && match(child) || containsSchemaCount(child, match) {
 				return true
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if containsExactCount(child) {
+			if containsSchemaCount(child, match) {
 				return true
 			}
 		}
