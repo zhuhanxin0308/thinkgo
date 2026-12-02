@@ -19,6 +19,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
@@ -722,7 +723,12 @@ func safeCloseCompressionWriter(writer *CompressionResponseWriter) (err error) {
 			err = fmt.Errorf("关闭压缩器 panic: %v", recovered)
 		}
 	}()
-	return writer.Close()
+	err = writer.Close()
+	// 另一路写入已完成定长实体时，缓冲区的额外写入仅由业务调用方处理。
+	if writer.bodyPolicy != nil && writer.bodyPolicy.remainingLength == 0 && httpwriter.IsHandledCommit(err, false) {
+		return nil
+	}
+	return err
 }
 
 func (h *Http) writeAccessLogContext(ctx stdcontext.Context, state *requestServeState) error {

@@ -68,7 +68,8 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 func (w *CompressionResponseWriter) recordTransportError(err error) {
 	w.compressionErr = errors.Join(w.compressionErr, err)
 	tracker := w.bodyPolicy
-	if tracker != nil && tracker.state == responseStateFinalCommitted && tracker.transportErr == nil && !w.hasForeignEncoding() {
+	// 内层可能尚在缓冲。除非显式回滚或改送失败页，否则该错误随本次实体到达宿主。
+	if tracker != nil && (tracker.state == responseStateOpen || tracker.state == responseStateFinalCommitted) && tracker.transportErr == nil && !w.hasForeignEncoding() {
 		tracker.transportErr = err
 	}
 }
@@ -91,7 +92,7 @@ func (w *CompressionResponseWriter) checkWritable() error {
 			return errors.Join(io.ErrClosedPipe, err)
 		}
 		// 正常关闭仅拒绝本次操作；先前发生的真实错误仍须穿过外层包装器。
-		return httpwriter.CommitOutcome(io.ErrClosedPipe, w.compressionErr)
+		return errors.Join(httpwriter.CommitOutcome(io.ErrClosedPipe, nil), w.compressionErr)
 	}
 	if w.hasForeignEncoding() {
 		return httpwriter.CommitOutcome(ErrResponseBoundaryCrossed, nil)

@@ -308,7 +308,13 @@ func (w *CompressionResponseWriter) Close() error {
 	}
 	if !w.wroteHeader {
 		w.startWriter(true)
-		w.recordBodyError(w.flushBufferedBody())
+		err := w.flushBufferedBody()
+		if errors.Is(err, errResponseContentLength) && httpwriter.IsHandledCommit(err, false) {
+			// 缓冲写入曾向调用方返回成功，只有 Close 能交付提交后才确定的长度错误。
+			w.compressionErr = errors.Join(w.compressionErr, err)
+		} else {
+			w.recordBodyError(err)
+		}
 	}
 	if w.pooledWriter != nil {
 		w.recordBodyError(w.pooledWriter.Close())

@@ -17,6 +17,8 @@ var (
 	ErrResponseBoundaryCrossed = errors.New("HTTP 响应边界已经越过")
 	// ErrInvalidBeforeCommitHook 表示调用方尝试注册空的提交钩子。
 	ErrInvalidBeforeCommitHook = errors.New("HTTP 提交钩子不能为空")
+	// 只标记由实体长度检查拒绝的操作，提交钩子也可能碰巧返回同名标准错误。
+	errResponseContentLength = httpwriter.CommitOutcome(http.ErrContentLength, nil)
 )
 
 // beforeCommitHook 在最终响应头提交前执行；1xx 不触发该钩子。
@@ -130,7 +132,7 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 	}
 	// 在 HTTP/1 和 HTTP/2 的缓冲分歧之前拒绝越界写入，已接受的实体仍可正常结束。
 	if int64(len(body)) > w.remainingLength {
-		return 0, httpwriter.CommitOutcome(http.ErrContentLength, nil)
+		return 0, errResponseContentLength
 	}
 	n, err := w.ResponseWriter.Write(body)
 	w.remainingLength -= int64(n)
@@ -213,6 +215,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 	w.status = status
 	w.state = responseStateFinalCommitted
 	w.commitErr = err
+	w.transportErr = nil
 	w.aborted = true
 	w.ResponseWriter.WriteHeader(status)
 	if !w.suppressBody {
@@ -236,6 +239,7 @@ func (w *statusTrackingResponseWriter) ResetUncommitted() bool {
 	w.hooks = nil
 	w.status = http.StatusOK
 	w.commitErr = nil
+	w.transportErr = nil
 	w.aborted = false
 	return true
 }
