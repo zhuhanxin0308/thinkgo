@@ -128,6 +128,7 @@ type CompressionResponseWriter struct {
 	io.Writer
 	http.ResponseWriter
 	encoding       string
+	encoded        bool
 	minSize        int
 	levels         map[string]int
 	headerSet      bool
@@ -531,6 +532,9 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 		w.Header().Set("Content-Length", "0")
 		w.statusCode = http.StatusNotAcceptable
 		w.rejected = true
+		if w.bodyPolicy != nil {
+			w.bodyPolicy.representation = w
+		}
 		w.buffer.Reset()
 		w.commitHeader(io.Discard)
 		return
@@ -641,8 +645,9 @@ func (w *CompressionResponseWriter) startCompressedWriter() {
 	w.Header().Set("Content-Encoding", w.encoding)
 	w.commitHeader(compressor)
 	w.pooledWriter = compressor
+	w.encoded = true
 	if w.bodyPolicy != nil && !w.bodyPolicy.aborted {
-		w.bodyPolicy.encodedHeader = w.Header()
+		w.bodyPolicy.representation = w
 	}
 }
 

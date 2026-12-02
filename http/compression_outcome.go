@@ -67,6 +67,9 @@ func (w *CompressionResponseWriter) checkWritable() error {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.closed {
+		if err := w.checkLateDigest(); err != nil {
+			return errors.Join(io.ErrClosedPipe, err)
+		}
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
 	}
 	return w.checkLateDigest()
@@ -78,13 +81,11 @@ func (w *CompressionResponseWriter) checkLateDigest() error {
 			return err
 		}
 	}
-	if w.pooledWriter == nil {
+	// 编码器归还池后，HTTP 传输仍可能接受尾字段，继续以已提交的编码判断。
+	if !w.encoded || !httpheader.HasDigest(w.Header()) {
 		if errors.Is(w.compressionErr, ErrLateResponseDigest) {
 			return w.compressionErr
 		}
-		return nil
-	}
-	if !httpheader.HasDigest(w.Header()) {
 		return nil
 	}
 	// 已提交的编码头无法撤回，编码器不得再向传输层补写尾部。
@@ -116,9 +117,12 @@ func expireResponseWrites(writer http.ResponseWriter) error {
 
 // 公开压缩器可以先于宿主关闭。宿主在正常结束传输前最后一次核对原写入器的尾字段。
 func (w *statusTrackingResponseWriter) finalTransportError() error {
-	if w.encodedHeader != nil && httpheader.HasDigest(w.encodedHeader) {
-		httpheader.RemoveRepresentationValidators(w.encodedHeader)
-		w.transportErr = errors.Join(w.transportErr, ErrLateResponseDigest)
+	if response := w.representation; response != nil {
+		if response.rejected {
+			httpheader.RemoveRepresentationValidators(response.Header())
+		} else {
+			_ = response.checkLateDigest()
+		}
 	}
 	return w.transportErr
 }
