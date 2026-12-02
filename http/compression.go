@@ -285,7 +285,7 @@ func (w *CompressionResponseWriter) ensureContentType(current []byte) {
 
 // Close 在请求结束时补写尚未刷出的缓冲区，并关闭压缩器。
 func (w *CompressionResponseWriter) Close() error {
-	if w.commitInProgress() {
+	if w.commitInProgress() || w.siblingCommitted() {
 		return ErrResponseBoundaryCrossed
 	}
 	if err := w.checkLateDigest(); err != nil {

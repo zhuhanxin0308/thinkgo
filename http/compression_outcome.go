@@ -62,8 +62,13 @@ func (w *CompressionResponseWriter) commitInProgress() bool {
 	return w.bodyPolicy != nil && w.bodyPolicy.state == responseStatePreparing
 }
 
+// 同级包装器绕过了已协商的编码器，不能往同一条物理响应中追加原字节。
+func (w *CompressionResponseWriter) siblingCommitted() bool {
+	return w.inner == nil && w.bodyPolicy != nil && w.bodyPolicy.representation != nil && w.bodyPolicy.representation != w
+}
+
 func (w *CompressionResponseWriter) checkWritable() error {
-	if w.commitInProgress() {
+	if w.commitInProgress() || w.siblingCommitted() {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.closed {
