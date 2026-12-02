@@ -1,10 +1,45 @@
 package cache
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // strictBatchGetter 保留单键读取的坏类型错误，并按参数顺序读取。
 type strictBatchGetter interface {
 	GetManyStrictContext(context.Context, []string) (map[string]interface{}, error)
+}
+
+// 业务值可能很大，预检不能把一万个旧值连同 Redis 响应同时留在内存。
+const batchTicketReadWindow = 64
+
+// inspectBatchValues 以有界窗口检查批次键的当前值，旧驱动保持逐键读取。
+func inspectBatchValues(ctx context.Context, driver Driver, keys []string, check func(interface{}, bool) error) error {
+	if batch, ok := driver.(strictBatchGetter); ok {
+		for window := range slices.Chunk(keys, batchTicketReadWindow) {
+			values, err := batch.GetManyStrictContext(ctx, window)
+			if err != nil {
+				return err
+			}
+			for _, key := range window {
+				raw, found := values[key]
+				if err := check(raw, found); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, key := range keys {
+		raw, found, err := getCacheValueContext(ctx, driver, key)
+		if err != nil {
+			return err
+		}
+		if err := check(raw, found); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Cache) batchInvalidationReader(ctx context.Context, driver Driver, values map[string]interface{}) (func(string) (uint64, error), error) {

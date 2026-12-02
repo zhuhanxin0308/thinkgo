@@ -18,6 +18,8 @@ const (
 
 var errCacheFenceNoChange = errors.New("缓存 fencing 无需变更")
 
+var errCacheReplacementTicketReused = fmt.Errorf("%w: 提交票与已存信封重号", ErrCacheLockLost)
+
 type cacheValueEnvelope struct {
 	Marker     string      `json:"__thinkgo_cache_envelope"`
 	Generation string      `json:"generation"`
@@ -376,17 +378,34 @@ func (c *Cache) commitFencedValueContext(ctx context.Context, driver Driver, key
 		return err
 	}
 	return atomicUpdateCacheValueContext(ctx, driver, key, ttl, func(raw interface{}, found bool) (interface{}, bool, error) {
-		if found {
-			_, currentGeneration, enveloped, err := decodeCacheValueEnvelope(raw)
-			if err != nil {
-				return nil, false, err
-			}
-			if enveloped && currentGeneration > generation {
-				return nil, false, ErrCacheLockLost
-			}
+		if err := checkReplacementTicket(raw, found, generation); err != nil {
+			return nil, false, err
 		}
 		return newCacheValueEnvelope(generation, value), false, nil
 	})
+}
+
+func checkReplacementTicket(raw interface{}, found bool, ticket uint64) error {
+	current, err := distinctStoredGeneration(raw, found, ticket)
+	if err == nil && current > ticket {
+		return ErrCacheLockLost
+	}
+	return err
+}
+
+// 新写者还未在该键提交。命中的来源或提交票与新票相同，已能证明序列重发。
+func distinctStoredGeneration(raw interface{}, found bool, ticket uint64) (uint64, error) {
+	if !found {
+		return 0, nil
+	}
+	_, current, origin, enveloped, err := decodeCacheValueFence(raw)
+	if err != nil || !enveloped {
+		return 0, err
+	}
+	if current == ticket || origin == ticket {
+		return 0, errCacheReplacementTicketReused
+	}
+	return current, nil
 }
 
 func (c *Cache) writeFencedCacheValuesContext(ctx context.Context, driver Driver, keys []string, values map[string]interface{}, ttl time.Duration) error {
@@ -405,23 +424,31 @@ func (c *Cache) writeFencedCacheValuesContext(ctx context.Context, driver Driver
 	if _, err := c.checkBatchWriteFence(ctx, driver, keys, values, generation); err != nil {
 		return err
 	}
+	// 首键由第一次原子提交检查，剩余键的既有重号必须在任何写入前发现。
+	check := func(raw interface{}, found bool) error { return checkReplacementTicket(raw, found, generation) }
+	if err := inspectBatchValues(ctx, driver, keys[1:], check); err != nil {
+		return err
+	}
 	committed := make([]cacheBatchSnapshot, 0, len(keys))
 	for _, key := range keys {
 		snapshot := cacheBatchSnapshot{key: key}
+		var reused bool
 		err = updater.UpdateWithExpiryContext(ctx, key, ttl, func(raw interface{}, found bool, expiry time.Time) (interface{}, bool, *time.Time, error) {
 			snapshot = cacheBatchSnapshot{key: key}
-			if found {
-				_, current, enveloped, decodeErr := decodeCacheValueEnvelope(raw)
-				if decodeErr != nil {
-					return nil, false, nil, decodeErr
-				}
-				if enveloped && current > generation {
-					return nil, false, nil, ErrCacheLockLost
-				}
+			if ticketErr := check(raw, found); ticketErr != nil {
+				reused = reused || errors.Is(ticketErr, errCacheReplacementTicketReused)
+				return nil, false, nil, ticketErr
 			}
 			snapshot = cacheBatchSnapshot{key: key, value: raw, found: found, expiry: expiry, captured: true}
 			return newCacheValueEnvelope(generation, values[key]), false, nil, nil
 		})
+		// 后端可能返回取消或传输错误；已经在其回调中看见的重号仍然禁止补偿。
+		if errors.Is(err, errCacheReplacementTicketReused) {
+			return err
+		}
+		if reused {
+			return errors.Join(errCacheReplacementTicketReused, err)
+		}
 		// 即使响应丢失，回调已执行的键也可能实际提交；条件回滚会核验真正的代际。
 		if snapshot.captured {
 			committed = append(committed, snapshot)
@@ -446,8 +473,27 @@ func (c *Cache) writeFencedCacheValuesContext(ctx context.Context, driver Driver
 	if status, fenceErr := c.checkBatchWriteFence(cleanupCtx, driver, keys, values, generation); status != batchFenceChecked {
 		return errors.Join(err, fenceErr)
 	}
+	// 先检查整批再补偿。已尝试写入的键允许同票同来源，未曾写入的键不允许该票出现。
+	ticketErr := inspectBatchValues(cleanupCtx, driver, keys[:len(committed)], func(raw interface{}, found bool) error {
+		_, err := batchOwnsStoredValue(raw, found, generation)
+		return err
+	})
+	if ticketErr != nil {
+		return errors.Join(err, ticketErr)
+	}
+	ticketErr = inspectBatchValues(cleanupCtx, driver, keys[len(committed):], func(raw interface{}, found bool) error {
+		_, err := distinctStoredGeneration(raw, found, generation)
+		return err
+	})
+	if ticketErr != nil {
+		return errors.Join(err, ticketErr)
+	}
 	for index := len(committed) - 1; index >= 0; index-- {
-		err = errors.Join(err, rollbackCacheBatchSnapshot(cleanupCtx, updater, committed[index], generation))
+		rollbackErr := rollbackCacheBatchSnapshot(cleanupCtx, updater, committed[index], generation)
+		err = errors.Join(err, rollbackErr)
+		if errors.Is(rollbackErr, errCacheReplacementTicketReused) {
+			break
+		}
 	}
 	return err
 }
