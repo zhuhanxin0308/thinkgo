@@ -43,12 +43,23 @@ func (connection *SQLConnection) getSQLiteSchemaInfo(ctx context.Context, table,
 	if persistent && namespace != "" && !main {
 		return TableSchema{}, fmt.Errorf("%w: SQLite 临时表及附加数据库不能导出结构缓存", ErrInvalidQuery)
 	}
+	// 领票必须早于等待连接和建立快照，后安装的缓存不能被旧请求覆盖。
+	version := connection.reserveSchemaRead()
 	physical, err := connection.DB.Conn(ctx)
 	if err != nil {
 		return TableSchema{}, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, physical.Close()) }()
-	namespace, catalog, err := connection.resolveSQLiteSchema(ctx, physical, namespace, name)
+	transaction, err := physical.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return TableSchema{}, err
+	}
+	defer func() {
+		if err := transaction.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+	namespace, catalog, err := connection.resolveSQLiteSchema(ctx, transaction, namespace, name)
 	if err != nil {
 		return TableSchema{}, err
 	}
@@ -58,18 +69,18 @@ func (connection *SQLConnection) getSQLiteSchemaInfo(ctx context.Context, table,
 	} else if persistent {
 		return TableSchema{}, fmt.Errorf("%w: SQLite 表 %q 未解析为 main 目录成员，不能导出结构缓存", ErrInvalidQuery, table)
 	}
-	return connection.readSchemaInfo(ctx, table, cacheKey, refresh, func() ([]map[string]interface{}, error) {
-		query, args := sqliteSchemaCatalogQuery(namespace, name)
-		rows, err := physical.QueryContext(ctx, query, args...)
+	return connection.readSchemaInfo(ctx, table, cacheKey, refresh, version, func() ([]map[string]interface{}, error) {
+		rows, err := connection.readSQLiteSchemaRows(ctx, transaction, namespace, name)
 		if err != nil {
 			return nil, err
 		}
-		return scanSQLRows(rows, connection.Builder, connection.Location())
+		// 快照正常结束后才能发布缓存，事务失败不能留下看似成功的新结构。
+		return rows, transaction.Commit()
 	})
 }
 
 // 直接 PRAGMA 不会被同名业务表遮蔽；原生名称匹配也保留 sqlite_temp_master 等目录别名。
-func (connection *SQLConnection) resolveSQLiteSchema(ctx context.Context, physical *sql.Conn, namespace, name string) (string, bool, error) {
+func (connection *SQLConnection) resolveSQLiteSchema(ctx context.Context, transaction *sql.Tx, namespace, name string) (string, bool, error) {
 	// SQLite 保留目录名不可被业务表占用，但 table_list 不统一识别其全部合法别名。
 	switch strings.ToLower(name) {
 	case "sqlite_schema", "sqlite_master":
@@ -82,15 +93,7 @@ func (connection *SQLConnection) resolveSQLiteSchema(ctx context.Context, physic
 			return "temp", true, nil
 		}
 	}
-	prefix := ""
-	if namespace != "" {
-		prefix = `"` + strings.ReplaceAll(namespace, `"`, `""`) + `".`
-	}
-	rows, err := physical.QueryContext(ctx, "PRAGMA "+prefix+"table_list('"+strings.ReplaceAll(name, "'", "''")+"')")
-	if err != nil {
-		return "", false, err
-	}
-	tables, err := scanSQLRows(rows, connection.Builder, connection.Location())
+	tables, err := connection.querySQLiteSchemaRows(ctx, transaction, sqliteSchemaPragma(namespace, "table_list", name))
 	if err != nil {
 		return "", false, err
 	}
@@ -110,11 +113,7 @@ func (connection *SQLConnection) resolveSQLiteSchema(ctx context.Context, physic
 			return preferred, true, nil
 		}
 	}
-	rows, err = physical.QueryContext(ctx, "PRAGMA database_list")
-	if err != nil {
-		return "", false, err
-	}
-	databases, err := scanSQLRows(rows, connection.Builder, connection.Location())
+	databases, err := connection.querySQLiteSchemaRows(ctx, transaction, "PRAGMA database_list")
 	if err != nil {
 		return "", false, err
 	}

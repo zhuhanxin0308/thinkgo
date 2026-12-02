@@ -50,11 +50,7 @@ WHERE t.oid = pg_catalog.to_regclass(pg_catalog.concat_ws('.', pg_catalog.quote_
   AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum`, []interface{}{namespace, name}, nil
 	case "sqlite":
-		if namespace == "" {
-			return "", nil, fmt.Errorf("%w: SQLite 未限定表名必须在物理连接内解析", ErrInvalidQuery)
-		}
-		query, args := sqliteSchemaCatalogQuery(namespace, name)
-		return query, args, nil
+		return "", nil, fmt.Errorf("%w: SQLite 结构必须在物理连接的同一事务快照读取", ErrInvalidQuery)
 	case "sqlserver":
 		return "SELECT c.name AS name, t.name AS data_type, c.is_nullable AS nullable, OBJECT_DEFINITION(c.default_object_id) AS default_value, c.is_identity AS auto_increment, CASE WHEN EXISTS (SELECT 1 FROM sys.index_columns ic JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id WHERE ic.object_id = c.object_id AND ic.column_id = c.column_id AND i.is_primary_key = 1) THEN 1 ELSE 0 END AS primary_key FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(?) ORDER BY c.column_id", []interface{}{table}, nil
 	case "oracle":
