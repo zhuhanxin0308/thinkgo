@@ -45,7 +45,7 @@ type binding struct {
 type missingBindingError string
 
 func bindingNotFound(name string) error {
-	return missingBindingError("binding not found: " + name)
+	return &missingServiceBinding{name: name, error: missingBindingError("binding not found: " + name)}
 }
 
 func (message missingBindingError) Error() string {

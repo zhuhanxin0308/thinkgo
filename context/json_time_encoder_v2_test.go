@@ -23,13 +23,13 @@ func (v *streamedSettlementDay) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return enc.WriteToken(jsontext.String(v.At.Format(time.DateOnly)))
 }
 
-// 流式方法可按单值回退，规范化阶段不能预调用它；保留其原有的 UTC 输入。
+// 业务方法取得原始日期，主动回退时由标准库递归编码时间字段。
 func TestJSONTimePreservesStreamingFallback(t *testing.T) {
 	at := time.Date(2026, 7, 25, 0, 30, 0, 0, time.FixedZone("local", 8*60*60))
 	for _, fallback := range []bool{false, true} {
 		calls := 0
 		in := &streamedSettlementDay{at, fallback, func() { calls++ }}
-		want := `"2026-07-24"`
+		want := `"2026-07-25"`
 		if fallback {
 			want = `{"At":"2026-07-24T16:30:00Z"}`
 		}

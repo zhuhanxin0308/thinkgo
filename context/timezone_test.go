@@ -2,7 +2,7 @@ package context
 
 import (
 	"encoding/json"
-	"reflect"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -17,28 +17,21 @@ type cyclicTimezonePayload struct {
 	CreatedAt time.Time              `json:"created_at"`
 }
 
-// TestNormalizeJSONTimesSkipsCopyWithoutTime 验证没有时间字段的普通结果不会被反射复制。
-func TestNormalizeJSONTimesSkipsCopyWithoutTime(t *testing.T) {
-	input := map[string]interface{}{"name": "thinkgo", "items": []string{"one", "two"}}
-	normalized, ok := NormalizeJSONTimes(input).(map[string]interface{})
-	if !ok {
-		t.Fatalf("普通 JSON 结果类型不应变化: %T", NormalizeJSONTimes(input))
+// 普通值遵循标准 JSON；循环错误来自标准库，失败不会修改输入。
+func TestMarshalJSONPreservesNativeValuesAndCycleError(t *testing.T) {
+	input := map[string]any{"name": "thinkgo", "items": []string{"one", "two"}}
+	got, err := MarshalJSON(input)
+	want, nativeErr := json.Marshal(input)
+	if err != nil || nativeErr != nil || string(got) != string(want) {
+		t.Fatalf("普通值编码不一致：%s，%s，%v，%v", got, want, err, nativeErr)
 	}
-	if reflect.ValueOf(normalized).Pointer() != reflect.ValueOf(input).Pointer() {
-		t.Fatal("没有时间字段时不应复制根 map")
-	}
-}
-
-// TestNormalizeJSONTimesPreservesCycleForJSONEncoder 验证循环对象不会在时间规范化阶段无限递归。
-func TestNormalizeJSONTimesPreservesCycleForJSONEncoder(t *testing.T) {
-	input := &cyclicTimezonePayload{CreatedAt: time.Date(2026, 7, 30, 12, 0, 0, 0, time.FixedZone("CST", 8*60*60))}
-	input.Next = input
-	normalized := NormalizeJSONTimes(input)
-	if _, err := json.Marshal(normalized); err == nil {
-		t.Fatal("循环 JSON 应由 encoding/json 返回错误，而不是在规范化阶段递归耗尽栈")
-	}
-	if normalized.(*cyclicTimezonePayload).CreatedAt.Location() != time.UTC {
-		t.Fatal("循环对象中的时间字段仍应规范化为 UTC")
+	at := time.Date(2026, 7, 30, 12, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+	cycle := &cyclicTimezonePayload{CreatedAt: at}
+	cycle.Next = cycle
+	wire, err := MarshalJSON(cycle)
+	var unsupported *json.UnsupportedValueError
+	if !errors.As(err, &unsupported) || len(wire) != 0 || cycle.Next != cycle || cycle.CreatedAt != at {
+		t.Fatalf("循环错误、部分输出或输入身份不正确：输出=%s，错误=%v", wire, err)
 	}
 }
 
