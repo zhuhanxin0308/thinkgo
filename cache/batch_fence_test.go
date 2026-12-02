@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -43,6 +44,34 @@ func (driver *batchFenceProbe) GetManyStrictContext(_ context.Context, keys []st
 	return values, nil
 }
 
+func TestBatchTicketPreflightChecksEveryWindowBeforeWriting(t *testing.T) {
+	probe := &batchFenceProbe{Memory: cacheDriver.NewMemory()}
+	manager := NewCache(nil, probe)
+	keys := make([]string, batchTicketReadWindow+2)
+	values := make(map[string]interface{}, len(keys))
+	for index := range keys {
+		keys[index] = fmt.Sprintf("preflight:%03d", index)
+		values[keys[index]] = "批次值"
+	}
+	last := keys[len(keys)-1]
+	if err := manager.Set(last, "旧值"); err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.Delete(manager.fenceSequenceKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetMany(values); !errors.Is(err, ErrCacheLockLost) {
+		t.Fatalf("末窗口的已有重号未阻止整批：%v", err)
+	}
+	if len(probe.fenceReads) != 3 || !slices.Equal(probe.fenceReads[1], keys[1:len(keys)-1]) ||
+		!slices.Equal(probe.fenceReads[2], []string{last}) {
+		t.Fatalf("预检窗口未按有界顺序遍历全部目标：%v", probe.fenceReads)
+	}
+	if _, found, err := probe.Get(keys[0]); err != nil || found {
+		t.Fatalf("检查末窗口之前已写入首键：%t %v", found, err)
+	}
+}
+
 func TestBatchReadsDistinctFenceKeysOnceAndRejectsStaleValues(t *testing.T) {
 	ctx := t.Context()
 	probe := &batchFenceProbe{Memory: cacheDriver.NewMemory()}
@@ -55,8 +84,15 @@ func TestBatchReadsDistinctFenceKeysOnceAndRejectsStaleValues(t *testing.T) {
 	if err := manager.SetMany(input, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if len(probe.fenceReads) != 2 {
-		t.Fatalf("批写必须在发送前和提交后各批量核验一次：%v", probe.fenceReads)
+	wantUnwritten := []string{driver.key("prefix:new"), driver.key("prefix:old"), driver.key("visible")}
+	if len(probe.fenceReads) != 3 || !slices.Equal(probe.fenceReads[1], wantUnwritten) {
+		t.Fatalf("两次水位核验之间应批量预检尚未写入的业务键：%v", probe.fenceReads)
+	}
+	for _, index := range []int{0, 2} {
+		reads := probe.fenceReads[index]
+		if len(reads) == 0 || reads[len(reads)-1] != driver.key(manager.fenceInvalidationKey()) {
+			t.Fatalf("写入前后的水位核验均须最后读取整 store 水位：%v", reads)
+		}
 	}
 	if _, err := manager.beginKeyInvalidation(ctx, driver, []string{"exact"}); err != nil {
 		t.Fatal(err)

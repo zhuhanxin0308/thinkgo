@@ -36,12 +36,12 @@ type requestTaskRegistry struct {
 	budgets  map[time.Duration]int
 }
 
-// RequestTask 绑定请求执行和真实收尾的同一租约；Release 可以安全重复调用。
+// RequestTask 绑定请求执行和真实收尾的同一租约。复制句柄后调用 Release 也只归还一次。
 type RequestTask struct {
 	registry    *requestTaskRegistry
 	operational bool
 	timeout     time.Duration
-	once        sync.Once
+	once        *sync.Once
 }
 
 // AcquireRequestTask 在进入业务前预约一个有限槽位，收尾超时不会提前归还槽位。
@@ -87,7 +87,13 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 	if operational {
 		registry.snapshot.Operational++
 	}
-	return &RequestTask{registry: registry, operational: operational, timeout: timeout}, nil
+	// 句柄和本次准入的归还标记共用一次分配，所有副本指向同一标记。
+	var lease struct {
+		task RequestTask
+		once sync.Once
+	}
+	lease.task = RequestTask{registry: registry, operational: operational, timeout: timeout, once: &lease.once}
+	return &lease.task, nil
 }
 
 // Release 只在业务执行和全部后台清理实际返回之后归还容量。

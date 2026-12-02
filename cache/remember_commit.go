@@ -41,14 +41,8 @@ func (c *Cache) commitRememberValue(ctx context.Context, key string, value inter
 			if !fenced {
 				return value, false, nil
 			}
-			if found {
-				_, current, enveloped, err := decodeCacheValueEnvelope(raw)
-				if err != nil {
-					return nil, false, err
-				}
-				if enveloped && current > generation {
-					return nil, false, ErrCacheLockLost
-				}
+			if err := checkReplacementTicket(raw, found, generation); err != nil {
+				return nil, false, err
 			}
 			return newCacheValueEnvelope(generation, value), false, nil
 		})

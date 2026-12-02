@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -31,7 +30,7 @@ type containerScopeState struct {
 	lock         sync.Mutex
 	instances    map[string]scopedInstance
 	building     map[scopedBuildKey]*buildState
-	waiting      map[string]map[string]struct{}
+	waiting      buildWaitGraph
 	created      []interface{}
 	resolving    int
 	drained      chan struct{}
@@ -262,7 +261,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 	}
 	key := scopedBuildKey{name: abstract, generation: registered.generation}
 	if active, ok := state.building[key]; ok {
-		addedNodes, err := addScopeWaitEdgesLocked(state, resolutionScope, active.node, abstract)
+		addedNodes, err := state.waiting.addEdgesLocked(resolutionScope, active.node, abstract, Scoped)
 		if err != nil {
 			state.lock.Unlock()
 			return nil, err
@@ -270,7 +269,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		state.lock.Unlock()
 		<-active.done
 		state.lock.Lock()
-		removeScopeWaitEdgesLocked(state, addedNodes, active.node)
+		state.waiting.removeEdgesLocked(addedNodes, active.node)
 		state.lock.Unlock()
 		return active.instance, active.err
 	}
@@ -325,52 +324,4 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		err = fmt.Errorf("build scoped %s failed: %w", abstract, err)
 	}
 	return instance, err
-}
-
-// addScopeWaitEdgesLocked 将当前解析链上所有未完成的作用域节点记为等待源，
-// 覆盖同作用域嵌套构建及 Factory 中转链路的环路检测。
-func addScopeWaitEdgesLocked(state *containerScopeState, scope *resolution, toNode string, toName string) ([]string, error) {
-	if scope == nil || toNode == "" {
-		return nil, nil
-	}
-	targets := make(map[string]struct{})
-	var sourceNodes []string
-	for frame := scope.stack; frame != nil; frame = frame.parent {
-		if frame.isActive() && frame.lifecycle == Scoped && frame.node != "" {
-			if _, seen := targets[frame.node]; !seen {
-				targets[frame.node] = struct{}{}
-				sourceNodes = append(sourceNodes, frame.node)
-			}
-		}
-	}
-	if len(sourceNodes) == 0 {
-		return nil, nil
-	}
-	slices.Reverse(sourceNodes)
-	if hitNode, found := findReachableWaitTarget(state.waiting, toNode, targets, make(map[string]bool)); found {
-		return nil, scope.circularWaitError(hitNode, toName, true)
-	}
-	if state.waiting == nil {
-		state.waiting = make(map[string]map[string]struct{})
-	}
-	added := make([]string, 0, len(sourceNodes))
-	for _, fromNode := range sourceNodes {
-		if state.waiting[fromNode] == nil {
-			state.waiting[fromNode] = make(map[string]struct{})
-		}
-		if _, exists := state.waiting[fromNode][toNode]; !exists {
-			state.waiting[fromNode][toNode] = struct{}{}
-			added = append(added, fromNode)
-		}
-	}
-	return added, nil
-}
-
-func removeScopeWaitEdgesLocked(state *containerScopeState, fromNodes []string, toNode string) {
-	for _, from := range fromNodes {
-		delete(state.waiting[from], toNode)
-		if len(state.waiting[from]) == 0 {
-			delete(state.waiting, from)
-		}
-	}
 }
