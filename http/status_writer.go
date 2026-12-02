@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strconv"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
@@ -22,6 +23,9 @@ var (
 type beforeCommitHook func(http.Header) error
 
 type responseCommitState uint8
+
+// 无显式实体长度时，由底层协议决定如何分帧。
+const unknownResponseLength int64 = -1
 
 const (
 	responseStateOpen responseCommitState = iota
@@ -53,23 +57,25 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
-	status         int
-	state          responseCommitState
-	hooks          []beforeCommitHook
-	hooksRun       bool
-	commitErr      error
-	transportErr   error
-	representation *CompressionResponseWriter
-	aborted        bool
-	suppressBody   bool
-	method         interface{ Method(...bool) string }
+	status          int
+	state           responseCommitState
+	hooks           []beforeCommitHook
+	hooksRun        bool
+	commitErr       error
+	transportErr    error
+	remainingLength int64
+	representation  *CompressionResponseWriter
+	aborted         bool
+	suppressBody    bool
+	method          interface{ Method(...bool) string }
 }
 
 // newStatusTrackingResponseWriter 创建带最终提交事务和状态跟踪能力的响应写入器。
 func newStatusTrackingResponseWriter(w http.ResponseWriter) *statusTrackingResponseWriter {
 	return &statusTrackingResponseWriter{
-		ResponseWriter: w,
-		status:         http.StatusOK,
+		ResponseWriter:  w,
+		status:          http.StatusOK,
+		remainingLength: unknownResponseLength,
 	}
 }
 
@@ -119,7 +125,16 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 	if w.suppressBody {
 		return len(body), nil
 	}
-	return w.ResponseWriter.Write(body)
+	if w.remainingLength == unknownResponseLength {
+		return w.ResponseWriter.Write(body)
+	}
+	// 在 HTTP/1 和 HTTP/2 的缓冲分歧之前拒绝越界写入，已接受的实体仍可正常结束。
+	if int64(len(body)) > w.remainingLength {
+		return 0, httpwriter.CommitOutcome(http.ErrContentLength, nil)
+	}
+	n, err := w.ResponseWriter.Write(body)
+	w.remainingLength -= int64(n)
+	return n, err
 }
 
 func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
@@ -132,7 +147,19 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 	}
 	w.status = statusCode
 	w.state = responseStateFinalCommitted
+	// 长度必须是提交钩子和编码协商之后的值。HEAD 及无实体状态只携带表示元数据。
+	if !w.suppressBody && responseAllowsBody(statusCode) && w.Header().Get("Transfer-Encoding") == "" {
+		if length := w.Header().Get("Content-Length"); length != "" {
+			if n, err := strconv.ParseUint(length, 10, 63); err == nil {
+				w.remainingLength = int64(n)
+			}
+		}
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func responseAllowsBody(status int) bool {
+	return status >= http.StatusOK && status != http.StatusNoContent && status != http.StatusNotModified
 }
 
 // prepareFinal 在最终提交时冻结有效方法，让压缩协商使用所有提交钩子写完的响应头。

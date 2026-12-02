@@ -15,7 +15,7 @@ func IsOnlyUnsupported(err error) bool {
 	return onlyCauses(err, true, false)
 }
 
-// CommitOutcome 区分已送达的替代响应与真正的传输失败，保留错误的原始身份。
+// CommitOutcome 区分不影响既有响应的操作拒绝与真正的传输失败，保留错误的原始身份。
 func CommitOutcome(commitErr, transportErr error) error {
 	if commitErr == nil {
 		return transportErr
@@ -30,7 +30,7 @@ type commitOutcome struct {
 
 func (e commitOutcome) Unwrap() error { return e.error }
 
-// IsHandledCommit 检查全部原因是否只是已完成的替代响应。可选刷新还可同时不受支持。
+// IsHandledCommit 检查全部原因是否只拒绝了本次操作。可选刷新还可同时不受支持。
 func IsHandledCommit(err error, optionalFlush bool) bool {
 	return onlyCauses(err, optionalFlush, true)
 }
