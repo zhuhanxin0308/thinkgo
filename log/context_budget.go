@@ -19,6 +19,7 @@ type logContextBudget struct {
 	nodes     int
 	bytes     int
 	exhausted bool
+	grouped   bool
 }
 
 func (budget *logContextBudget) visit(depth int) bool {
@@ -45,6 +46,28 @@ func (budget *logContextBudget) collection(length int) bool {
 	if length > budget.nodes {
 		budget.exhausted = true
 		return false
+	}
+	return true
+}
+
+// 冲突分组把原值放入更深的数组。仅在产生过分组时检查最终树的真实深度。
+func logValueFitsDepth(value any, depth int) bool {
+	if depth > maxLogContextDepth {
+		return false
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		for _, child := range value {
+			if !logValueFitsDepth(child, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if !logValueFitsDepth(child, depth+1) {
+				return false
+			}
+		}
 	}
 	return true
 }

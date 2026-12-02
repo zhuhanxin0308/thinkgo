@@ -92,7 +92,7 @@ func newLogReference(value reflect.Value) logReference {
 func sanitizeLogContext(ctx map[string]interface{}) map[string]interface{} {
 	budget := logContextBudget{nodes: maxLogContextNodes, bytes: maxLogContextBytes}
 	sanitized, ok := sanitizeLogReflectValue(reflect.ValueOf(ctx), "", make(map[logReference]int), &budget, 0).(map[string]interface{})
-	if budget.exhausted {
+	if budget.exhausted || budget.grouped && !logValueFitsDepth(sanitized, 0) {
 		// 整体替换保证 map 迭代顺序不会决定哪些业务字段偶然保留下来。
 		return map[string]interface{}{"log_context": logTruncatedPlaceholder}
 	}
@@ -140,40 +140,7 @@ func sanitizeLogReflectValue(value reflect.Value, key string, visiting map[logRe
 	case reflect.Pointer:
 		return sanitizeLogReflectValue(value.Elem(), key, visiting, budget, depth+1)
 	case reflect.Map:
-		if !budget.collection(value.Len()) {
-			return logTruncatedPlaceholder
-		}
-		sanitized := make(map[string]interface{}, value.Len())
-		iterator := value.MapRange()
-		var unnamed []any
-		for iterator.Next() {
-			innerKey, represented := logMapKey(iterator.Key())
-			if represented && !budget.text(innerKey) {
-				return logTruncatedPlaceholder
-			}
-			item := sanitizeLogReflectValue(iterator.Value(), innerKey, visiting, budget, depth+1)
-			if budget.exhausted {
-				return logTruncatedPlaceholder
-			}
-			if _, exists := sanitized[innerKey]; represented && !exists {
-				sanitized[innerKey] = item
-			} else {
-				unnamed = append(unnamed, item)
-			}
-		}
-		// 合法的文字键全部就位后再命名其余值，不受映射迭代次序影响。
-		for index, next := 0, 0; index < len(unnamed); next++ {
-			name := logUnsupportedValue + "_" + strconv.Itoa(next)
-			if _, exists := sanitized[name]; exists {
-				continue
-			}
-			if !budget.text(name) {
-				return logTruncatedPlaceholder
-			}
-			sanitized[name] = unnamed[index]
-			index++
-		}
-		return sanitized
+		return sanitizeLogMap(value, visiting, budget, depth)
 	case reflect.Slice, reflect.Array:
 		if !budget.collection(value.Len()) {
 			return logTruncatedPlaceholder
