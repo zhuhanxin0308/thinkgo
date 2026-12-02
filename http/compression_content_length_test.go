@@ -1,0 +1,157 @@
+package http
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+
+	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
+)
+
+// 状态行可以早于公开压缩器提交。HTTP/1 和 HTTP/2 均须保留已经完整写出的定长正文。
+func TestCompleteContentLengthRejectsOnlyExtraWrite(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, mode := range []string{"public", "buffered", "after-prefix", "zero", "stream", "stream-return"} {
+			t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2]+"/"+mode, func(t *testing.T) {
+				app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+				want := "OK"
+				if mode == "zero" {
+					want = ""
+				}
+				checkExtra := func(w io.Writer) error {
+					n, err := io.WriteString(w, "X")
+					if n != 0 || !errors.Is(err, http.ErrContentLength) {
+						t.Errorf("追加正文应得到长度拒写：n=%d, err=%v", n, err)
+					}
+					return err
+				}
+				var handler any = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					w.Header().Set("Content-Length", strconv.Itoa(len(want)))
+					tail := want
+					if mode == "after-prefix" {
+						if _, err := io.WriteString(w, "O"); err != nil {
+							t.Error(err)
+						}
+						tail = "K"
+					}
+					writer := NewCompressionResponseWriter(w, req, 1, nil)
+					if _, err := io.WriteString(writer, tail); err != nil {
+						t.Error(err)
+					}
+					if mode != "buffered" {
+						if err := writer.FlushError(); err != nil {
+							t.Error(err)
+						}
+					}
+					checkExtra(writer)
+					if n, err := writer.Write(nil); n != 0 || err != nil {
+						t.Errorf("空写入有误：%d %v", n, err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Errorf("完整定长响应收尾失败：%v", err)
+					}
+				})
+				if mode == "stream" || mode == "stream-return" {
+					handler = func(*fwcontext.Request) *fwcontext.Response {
+						return fwcontext.NewResponse().Stream(func(w io.Writer) error {
+							w.(http.ResponseWriter).Header().Set("Content-Length", strconv.Itoa(len(want)))
+							if _, err := io.WriteString(w, want); err != nil {
+								return err
+							}
+							err := checkExtra(w)
+							if mode == "stream-return" {
+								return err
+							}
+							return nil
+						})
+					}
+				}
+				if _, err := mustHTTPRoute(t, app).Get("/length", handler); err != nil {
+					t.Fatal(err)
+				}
+				server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+				server.EnableHTTP2 = h2
+				server.StartTLS()
+				defer server.Close()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/length", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Accept-Encoding", "identity")
+				resp, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || (resp.ProtoMajor == 2) != h2 || resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(want)) || string(body) != want {
+					t.Fatalf("已写满的定长响应有误：协议=%s，状态=%d，正文=%q，错误=%v", resp.Proto, resp.StatusCode, body, err)
+				}
+			})
+		}
+	}
+}
+
+// 业务层可能先暂存额外正文，再由另一路写满实际响应；关闭缓冲器仍须交付此次拒写。
+func TestBufferedCloseWithCompletedLength(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	writer := NewCompressionResponseWriter(tracker, nil, 16, nil)
+	tracker.Header().Set("Content-Length", "1")
+	if _, err := io.WriteString(writer, "X"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tracker, "O"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); !errors.Is(err, http.ErrContentLength) {
+		t.Fatalf("首次释放缓冲区的长度拒写丢失：%v", err)
+	}
+	if err := safeCloseCompressionWriter(writer); err != nil || tracker.finalTransportError() != nil || rec.Body.String() != "O" {
+		t.Fatalf("额外的缓冲字节损坏已经完成的实体：%q，%v", rec.Body.String(), err)
+	}
+}
+
+type bufferedPrefixFailureWriter struct{ http.ResponseWriter }
+
+func (w bufferedPrefixFailureWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w bufferedPrefixFailureWriter) Write(body []byte) (int, error) {
+	if len(body) < 2 {
+		return w.ResponseWriter.Write(body)
+	}
+	n, err := w.ResponseWriter.Write(body[:1])
+	return n, errors.Join(err, io.ErrUnexpectedEOF)
+}
+
+// 下层业务暂存一个字节后报告失败；只有提交前显式回滚才可开始新的完整实体。
+func TestPartialBufferedBodyErrorFollowsRepresentation(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		t.Run(map[bool]string{false: "commit", true: "reset"}[reset], func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tracker := newStatusTrackingResponseWriter(rec)
+			inner := NewCompressionResponseWriter(tracker, nil, 16, nil)
+			outer := NewCompressionResponseWriter(bufferedPrefixFailureWriter{inner}, nil, 1, nil)
+			if n, err := io.WriteString(outer, "original"); n != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || tracker.Written() {
+				t.Fatalf("内层暂存期间没有报告部分失败：%d %v", n, err)
+			}
+			if reset {
+				if !outer.ResetUncommitted() {
+					t.Fatal("未能撤销尚未提交的实体")
+				}
+				if _, err := io.WriteString(inner, "replacement"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := inner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := tracker.finalTransportError(); reset && (err != nil || rec.Body.String() != "replacement") || !reset && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("最终实体与传输结果不符：%q %v", rec.Body.String(), err)
+			}
+		})
+	}
+}
