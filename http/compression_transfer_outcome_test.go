@@ -95,3 +95,29 @@ func TestPartialCommitFailureCannotFinishSuccessfully(t *testing.T) {
 		})
 	}
 }
+
+// 公开包装器即使在物理提交后才安装，也必须沿用线上已确定的 identity 编码。
+func TestPublicCompressionRespectsAlreadyCommittedIdentity(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(recorder)
+	const prefix = "已发出的前缀"
+	const suffix = "继续输出的正文"
+	if _, err := io.WriteString(tracker, prefix); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.FlushError(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	writer := NewCompressionResponseWriter(reviewTransparentWriter{tracker}, req, 1, nil)
+	if _, err := io.WriteString(writer, suffix); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := recorder.Body.String(); got != prefix+suffix || recorder.Result().Header.Get("Content-Encoding") != "" {
+		t.Fatalf("已提交的原表示被改变：实体=%q，头=%v", got, recorder.Result().Header)
+	}
+}

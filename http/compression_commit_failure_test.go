@@ -75,7 +75,7 @@ func TestCommitHookRejectsReentrantOutput(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	transport := &flusherHijackerCapabilityWriter{
 		optionalCapabilityWriter: &optionalCapabilityWriter{ResponseRecorder: recorder},
-		err:                     errors.New("不应抵达底层劫持"),
+		err:                      errors.New("不应抵达底层劫持"),
 	}
 	tracker := newStatusTrackingResponseWriter(transport)
 	writer := NewCompressionResponseWriter(tracker, nil, 1, nil)
