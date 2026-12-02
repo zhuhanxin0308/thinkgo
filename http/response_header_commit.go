@@ -62,6 +62,14 @@ func (w *statusTrackingResponseWriter) readNativeHeaders() {
 	}
 }
 
+// 回滚以当前两端的字段为界；替代响应不得再次读入已经丢弃的原实体元数据。
+func (w *statusTrackingResponseWriter) clearDraftHeaders() http.Header {
+	w.readNativeHeaders()
+	header := w.Header()
+	clear(header)
+	return header
+}
+
 // beginTerminal 先关闭业务写入。后台监督超时后不得首次访问已归还的传输层，即使从未提交状态行。
 func (w *statusTrackingResponseWriter) beginTerminal(supervised bool) {
 	switch w.state {

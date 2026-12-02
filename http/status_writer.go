@@ -159,13 +159,11 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 func (w *statusTrackingResponseWriter) prepareFinal() error {
 	w.suppressBody = w.BodySuppressed()
 	w.method = nil
-	w.readNativeHeaders()
-	err := w.runBeforeCommitHooks()
-	w.readNativeHeaders()
-	return err
+	return w.runBeforeCommitHooks()
 }
 
 func (w *statusTrackingResponseWriter) runBeforeCommitHooks() error {
+	w.readNativeHeaders()
 	if w.hooksRun {
 		return w.commitErr
 	}
@@ -177,6 +175,7 @@ func (w *statusTrackingResponseWriter) runBeforeCommitHooks() error {
 	}
 	w.hooks = nil
 	w.state = responseStateOpen
+	w.readNativeHeaders()
 	w.commitErr = httpwriter.CommitOutcome(result, nil)
 	return w.commitErr
 }
@@ -199,10 +198,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 			status = candidate
 		}
 	}
-	header := w.Header()
-	for key := range header {
-		delete(header, key)
-	}
+	header := w.clearDraftHeaders()
 	header.Set("Content-Type", "text/plain; charset=utf-8")
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Cache-Control", "no-store")
@@ -230,7 +226,7 @@ func (w *statusTrackingResponseWriter) ResetUncommitted() bool {
 	if w == nil || w.state != responseStateOpen || w.commitErr != nil {
 		return false
 	}
-	clear(w.Header())
+	w.clearDraftHeaders()
 	w.hooks = nil
 	w.status = http.StatusOK
 	w.commitErr = nil
