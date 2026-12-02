@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"testing/synctest"
 )
 
 // 同一 SQLite 表的 ASCII 大小写拼写共享刷新结果与持久身份。
@@ -45,16 +46,64 @@ func TestSQLiteSchemaCaseAliasesShareCache(t *testing.T) {
 
 // 合法业务表不能遮蔽框架用于解析真实关系的 PRAGMA。
 func TestSQLiteSchemaResolverIgnoresPragmaNamedTables(t *testing.T) {
-	for _, name := range []string{"pragma_database_list", "pragma_table_list"} {
+	for _, name := range []string{"pragma_database_list", "pragma_table_list", "pragma_table_xinfo", "pragma_index_list"} {
 		t.Run(name, func(t *testing.T) {
 			database, raw := newModelScanSQLite(t)
-			if _, err := raw.Exec("CREATE TABLE " + name + "(business_value TEXT); CREATE TABLE items(actual_value TEXT)"); err != nil {
+			if _, err := raw.Exec("CREATE TABLE " + name + "(business_value TEXT); CREATE TEMP TABLE " + name + "(business_value TEXT); CREATE TABLE items(actual_value INTEGER PRIMARY KEY)"); err != nil {
 				t.Fatal(err)
 			}
-			assertSQLiteResolvedColumns(t, database, raw, "items", true, []string{"actual_value"})
+			info := assertSQLiteResolvedColumns(t, database, raw, "items", true, []string{"actual_value"})
+			if info.Columns[0].Nullable || !info.Columns[0].PrimaryKey {
+				t.Fatalf("行号主键被同名业务表干扰：%+v", info)
+			}
 			assertSQLiteResolvedColumns(t, database, raw, name, true, []string{"business_value"})
 		})
 	}
+}
+
+// 读取在等待物理连接之前已经发出，随后安装的权威缓存不能被该旧请求重新覆盖。
+func TestSQLiteSchemaPendingReadCannotReplaceInstalledCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, raw := newModelScanSQLite(t)
+		if _, err := raw.Exec("CREATE TABLE items(old_value TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		reserved, err := raw.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reserved.Close() }()
+		waiting := raw.Stats().WaitCount
+		finished := make(chan error, 1)
+		go func() {
+			_, err := database.GetSchemaInfo(t.Context(), "items", true)
+			finished <- err
+		}()
+		synctest.Wait()
+		if raw.Stats().WaitCount <= waiting {
+			t.Fatal("回归未让结构读取在物理连接池等待")
+		}
+		const identity = "sqlite-authoritative-install"
+		content, err := json.Marshal(schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: "sqlite", Tables: []TableSchema{
+			{Table: "main.items", Columns: []SchemaColumn{{Name: "installed_value"}}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := database.LoadSchemaCache(content, identity); err != nil {
+			t.Fatal(err)
+		}
+		if err := reserved.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		info, err := database.GetSchemaInfo(t.Context(), "main.items", false)
+		if err != nil || len(info.Columns) != 1 || info.Columns[0].Name != "installed_value" {
+			t.Fatalf("旧读取覆盖了后安装的权威缓存：%+v，%v", info, err)
+		}
+	})
 }
 
 // 未列入目录的同名虚拟表只能在当前物理连接读取，不能借用或生成 main 持久缓存。
