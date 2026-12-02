@@ -53,16 +53,16 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
-	status        int
-	state         responseCommitState
-	hooks         []beforeCommitHook
-	hooksRun      bool
-	commitErr     error
-	transportErr  error
-	encodedHeader http.Header
-	aborted       bool
-	suppressBody  bool
-	method        interface{ Method(...bool) string }
+	status         int
+	state          responseCommitState
+	hooks          []beforeCommitHook
+	hooksRun       bool
+	commitErr      error
+	transportErr   error
+	representation *CompressionResponseWriter
+	aborted        bool
+	suppressBody   bool
+	method         interface{ Method(...bool) string }
 }
 
 // newStatusTrackingResponseWriter 创建带最终提交事务和状态跟踪能力的响应写入器。
