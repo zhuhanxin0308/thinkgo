@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -100,7 +99,7 @@ func (c *DB) updateLeasedRecord(transaction *db.Tx, key string, ttl time.Duratio
 		}
 		return sql.ErrNoRows
 	}
-	encoded, err := json.Marshal(next)
+	encoded, err := encodeDatabaseCacheValue(next)
 	if err != nil {
 		return err
 	}

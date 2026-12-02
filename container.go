@@ -56,13 +56,12 @@ func (missingBindingError) Unwrap() error {
 	return ErrServiceNotBound
 }
 
-// buildState 保存一次单例构建的完成信号和最终结果。
+// buildState 保存一次共享构建的完成信号和最终结果。
 type buildState struct {
-	done       chan struct{}
-	instance   interface{}
-	err        error
-	generation uint64
-	node       string
+	done     chan struct{}
+	instance interface{}
+	err      error
+	node     string
 }
 
 // containerState 是所有作用域容器共享的并发状态。
@@ -119,7 +118,7 @@ func newContainerState() *containerState {
 	}
 }
 
-// Bind 注册单例绑定；同名重绑定会使旧实例和在途构建失效。
+// Bind 注册单例绑定。后续解析使用新绑定，已加入旧单例构建的调用共享其结果。
 //
 // 归属应用的容器在生命周期拒绝变更时会 panic；需要显式处理错误的调用方应使用 TryBind。
 func (c *Container) Bind(abstract string, concrete interface{}) {
@@ -147,12 +146,12 @@ func (c *Container) bindDirect(abstract string, concrete interface{}, lifecycle 
 		generation: state.nextSequenceLocked(),
 	}
 	delete(state.instances, abstract)
-	// 将旧构建从当前索引移除，使新绑定可以立即开始构建；旧构建完成时会因代际不符返回错误。
+	// 新调用可以立即开始构建，旧构建与其等待者仍持有原来的完成信号。
 	delete(state.building, abstract)
 	state.lock.Unlock()
 }
 
-// Instance 绑定已经创建的显式实例，并使同名旧工厂立即失效。
+// Instance 绑定已经创建的显式实例，后续解析立即取得该实例。
 //
 // 归属应用的容器在生命周期或内置服务契约拒绝变更时会 panic；
 // 需要显式处理错误的调用方应使用 TryInstance。
@@ -225,18 +224,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 	if registered.lifecycle == Factory {
 		state.lock.RUnlock()
-		// Factory 不参与单例等待图，使用空节点即可避免为每次请求获取排他锁。
-		instance, err := c.build(registered, scope.push(abstract, "", Factory), params...)
-		if err != nil {
-			return nil, fmt.Errorf("build factory %s failed: %w", abstract, err)
-		}
-		state.lock.RLock()
-		current, exists := state.bindings[abstract]
-		state.lock.RUnlock()
-		if !exists || current.generation != registered.generation {
-			return nil, bindingChangedError(abstract)
-		}
-		return instance, nil
+		return c.buildFactory(abstract, registered, scope, params...)
 	}
 	state.lock.RUnlock()
 
@@ -253,7 +241,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 	if registered.lifecycle == Factory {
 		state.lock.Unlock()
-		return c.makeWithResolution(scope, abstract, params...)
+		return c.buildFactory(abstract, registered, scope, params...)
 	}
 	if registered.lifecycle == Scoped {
 		state.lock.Unlock()
@@ -278,9 +266,8 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 
 	active := &buildState{
-		done:       make(chan struct{}),
-		generation: registered.generation,
-		node:       fmt.Sprintf("%s@%d", abstract, state.nextSequenceLocked()),
+		done: make(chan struct{}),
+		node: fmt.Sprintf("%s@%d", abstract, state.nextSequenceLocked()),
 	}
 	state.building[abstract] = active
 	state.lock.Unlock()
@@ -307,7 +294,7 @@ func (c *Container) Has(abstract string) bool {
 	return hasInstance || hasBinding
 }
 
-// Delete 删除绑定和实例，并使对应在途构建失效。
+// Delete 删除绑定和已发布实例，先前开始的构建不能重新发布该服务。
 //
 // 归属应用的容器在生命周期或内置服务契约拒绝变更时会 panic；
 // 需要显式处理错误的调用方应使用 TryDelete。
@@ -322,6 +309,15 @@ func (c *Container) deleteDirect(abstract string) {
 	delete(state.instances, abstract)
 	delete(state.building, abstract)
 	state.lock.Unlock()
+}
+
+// 普通工厂独立交付锁内选定绑定的产物，无需再次解析名称或发布到共享实例表。
+func (c *Container) buildFactory(abstract string, registered binding, scope *resolution, params ...interface{}) (interface{}, error) {
+	instance, err := c.build(registered, scope.push(abstract, "", Factory), params...)
+	if err != nil {
+		return nil, fmt.Errorf("build factory %s failed: %w", abstract, err)
+	}
+	return instance, nil
 }
 
 // build 构建普通值、reflect.Type 或工厂函数。
@@ -352,12 +348,15 @@ func (c *Container) build(registered binding, scope *resolution, params ...inter
 func (c *Container) callFactory(plan *factoryPlan, scope *resolution, params []interface{}) (result interface{}, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			result = nil
 			err = fmt.Errorf("工厂执行 panic: %v", recovered)
 			if cause, ok := recovered.(error); ok && factoryPanicIsMissingBinding(cause) {
 				// 仅传播缺少依赖这一分类；工厂内的其他错误不能触发外层解析器重试。
 				err = missingBindingError(err.Error())
 			}
+		}
+		// 工厂仅在成功时移交实例，失败后由工厂负责其半成品。
+		if err != nil {
+			result = nil
 		}
 	}()
 
@@ -445,8 +444,7 @@ func reflectArgument(parameter interface{}, targetType reflect.Type) (reflect.Va
 	return value, nil
 }
 
-// buildSingleton 提交构建结果前核对绑定代际，阻止删除或重绑定后的旧结果复活；
-// 构建退出后自动退役本次单例帧与构建上下文，并剥离调用方的临时请求作用域。
+// buildSingleton 向已加入本次构建的调用交付同一结果，只有仍被索引的构建可以发布单例。
 func (c *Container) buildSingleton(abstract string, registered binding, scope *resolution, active *buildState, params ...interface{}) (instance interface{}, err error) {
 	state := c.sharedState()
 	frameDone := &atomic.Bool{}
@@ -461,16 +459,11 @@ func (c *Container) buildSingleton(abstract string, registered binding, scope *r
 		}
 		state.lock.Lock()
 		defer state.lock.Unlock()
-		currentBinding, exists := state.bindings[abstract]
-		if err == nil && (!exists || currentBinding.generation != active.generation) {
-			err = bindingChangedError(abstract)
-		}
-		active.err = err
-		if err == nil {
-			active.instance = instance
-			state.instances[abstract] = instance
-		}
-		if current, ok := state.building[abstract]; ok && current == active {
+		active.instance, active.err = instance, err
+		if state.building[abstract] == active {
+			if err == nil {
+				state.instances[abstract] = instance
+			}
 			delete(state.building, abstract)
 		}
 		close(active.done)
@@ -481,10 +474,6 @@ func (c *Container) buildSingleton(abstract string, registered binding, scope *r
 		err = fmt.Errorf("build singleton %s failed: %w", abstract, err)
 	}
 	return instance, err
-}
-
-func bindingChangedError(abstract string) error {
-	return fmt.Errorf("binding changed while building: %s", abstract)
 }
 
 func (c *Container) sharedState() *containerState {
