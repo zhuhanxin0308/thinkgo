@@ -1,11 +1,18 @@
 package cache
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
+	"strings"
 	"testing"
 
+	_ "github.com/mattn/go-sqlite3"
 	cacheDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver"
+	cacheDatabase "github.com/zhuhanxin0308/thinkgo/v3/cache/driver/database"
+	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/builder"
 )
 
 // TestCacheJSONIntegerRoundTrip 验证内存与 JSON 持久化后端对显式 json.Number 使用相同精度合同。
@@ -19,19 +26,24 @@ func TestCacheJSONIntegerRoundTrip(t *testing.T) {
 			}
 			return backend
 		},
-		"redis": atomicOrderRedis,
+		"redis":    atomicOrderRedis,
+		"database": preciseIntegerDatabase,
 	}
 	for name, backend := range backends {
 		t.Run(name, func(t *testing.T) {
 			manager := NewCache(nil, backend(t))
-			for _, text := range []string{"9223372036854775807", "9223372036854775808", "18446744073709551615", "-9223372036854775809", "123456789012345678901234567890"} {
-				value := json.Number(text)
+			for _, value := range []interface{}{
+				int64(math.MaxInt64), int64(math.MinInt64), uint64(math.MaxUint64), int64(42), uint64(42),
+				json.Number("9223372036854775807"), json.Number("9223372036854775808"),
+				json.Number("18446744073709551615"), json.Number("-9223372036854775809"),
+				json.Number("123456789012345678901234567890"),
+			} {
 				if err := manager.Set("number", value); err != nil {
 					t.Fatal(err)
 				}
 				got, found, err := manager.Get("number")
 				if err != nil || !found || got != value {
-					t.Errorf("整数往返失真: input=%s got=%#v found=%v err=%v", text, got, found, err)
+					t.Errorf("整数往返失真: input=%#v (%T) got=%#v (%T) found=%v err=%v", value, value, got, got, found, err)
 				}
 			}
 			for _, invalid := range []json.Number{"", "invalid", "01", "+1", "NaN", "1e"} {
@@ -44,7 +56,7 @@ func TestCacheJSONIntegerRoundTrip(t *testing.T) {
 			}
 			decimal, found, err := manager.Get("decimal")
 			var expectedDecimal interface{} = 1.5
-			if name == "memory" {
+			if name == "memory" || name == "database" {
 				expectedDecimal = json.Number("1.5")
 			}
 			if err != nil || !found || decimal != expectedDecimal {
@@ -64,6 +76,31 @@ func TestCacheJSONIntegerRoundTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 数据库后端通过真实 SQLite 参加同一组公开合同测试，未启用 CGO 时明确跳过。
+func preciseIntegerDatabase(t *testing.T) Driver {
+	t.Helper()
+	pool, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	pool.SetMaxOpenConns(1)
+	if err := pool.Ping(); err != nil {
+		if strings.Contains(err.Error(), "CGO_ENABLED=0") || strings.Contains(err.Error(), "requires cgo") {
+			t.Skipf("真实数据库缓存需要 CGO：%v", err)
+		}
+		t.Fatal(err)
+	}
+	store, err := cacheDatabase.NewDB(db.NewSQLConnection(pool, &builder.Sqlite{}), "precise_values")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureTable(); err != nil {
+		t.Fatal(err)
+	}
+	return store
 }
 
 // TestCacheWideIntegerEnvelopeRejectsCorruption 验证扩展编码不接受非法文本或非整数。
