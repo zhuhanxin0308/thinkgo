@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
@@ -64,5 +65,83 @@ func TestTerminalDigestBeforeHTTPExchangeEnds(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// 未完成的终结阶段可以继续使用业务之前保存的映射，网络只能读取业务阶段已发布的深拷贝。
+func TestTerminalTimeoutKeepsPublishedTrailers(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": 1})
+			if err := mustHTTPConfig(t, app).Set("app.server.request_end_timeout_ms", int(requestEndBoundaryTestTimeout.Milliseconds())); err != nil {
+				t.Fatal(err)
+			}
+			var saved http.Header
+			release, done := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			mustHTTPMiddleware(t, app).PipeLifecycle(func(req *fwcontext.Request, next func(*fwcontext.Request) *fwcontext.Response) *fwcontext.Response {
+				return next(req)
+			}, func(*fwcontext.Request, *fwcontext.Response) {
+				defer close(done)
+				saved["X-Known"][0] = "incomplete"
+				saved.Set(http.TrailerPrefix+"X-Late", "incomplete")
+				saved.Set(http.TrailerPrefix+"Repr-Digest", "sha-256=:wrong:")
+				<-release
+				saved.Set(http.TrailerPrefix+"Content-Digest", "sha-256=:after:")
+			})
+			_, err := mustHTTPRoute(t, app).Get("/timeout", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				saved = w.Header()
+				saved.Set("Trailer", "X-Known")
+				if _, err := io.WriteString(w, "原表示"); err != nil {
+					t.Error(err)
+				}
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+				}
+				saved.Set("X-Known", "published")
+				saved.Set(http.TrailerPrefix+"X-Late", "published")
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+			server.EnableHTTP2 = h2
+			server.StartTLS()
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/timeout", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, readErr := io.ReadAll(resp.Body)
+			unblock()
+			waitHTTPBoundarySignal(t, done, "超时的终结回调未退出")
+			if (resp.ProtoMajor == 2) != h2 || readErr != nil || len(body) == 0 || resp.Header.Get("Content-Encoding") != "gzip" ||
+				resp.Trailer.Get("Repr-Digest") != "" || resp.Trailer.Get("Content-Digest") != "" ||
+				resp.Trailer.Get("X-Known") != "published" || resp.Trailer.Get("X-Late") != "published" {
+				t.Fatalf("未完成的终结阶段污染了已提交响应：协议=%s，尾字段=%v，读取=%v", resp.Proto, resp.Trailer, readErr)
+			}
+		})
+	}
+}
+
+// 底层也可以添加自己的尾字段，业务删除旧尾字段不应同时删除宿主添加的值。
+func TestPublishedTrailersKeepUnderlyingFields(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	const appKey, hostKey = http.TrailerPrefix + "X-App", http.TrailerPrefix + "X-Host"
+	tracker.Header().Set(appKey, "old")
+	tracker.WriteHeader(http.StatusOK)
+	rec.Header().Set(hostKey, "host")
+	delete(tracker.Header(), appKey)
+	tracker.publishTrailers()
+	if rec.Header().Get(appKey) != "" || rec.Header().Get(hostKey) != "host" {
+		t.Fatalf("尾字段归属错误：%v", rec.Header())
 	}
 }
