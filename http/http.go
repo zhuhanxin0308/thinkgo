@@ -19,7 +19,6 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
-	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
@@ -400,8 +399,8 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 	if err = state.response.Send(state.writer); err != nil {
 		state.transmissionErr = err
 		h.logHTTPError("发送 HTTP 响应失败", err)
-		// 提交钩子失败时已提交完整的失败响应，无需中断其传输。
-		if context.IsResponseTransmissionError(err) && !errors.Is(err, state.statusWriter.CommitError()) {
+		// 构建告警留在原错误与日志中；宿主只据实际发送结果决定是否中止。
+		if cause := context.ResponseTransmissionCause(err); cause != nil && !state.statusWriter.handledTransmissionError(cause) {
 			if state.statusWriter.Written() {
 				state.abortResponse = true
 			} else {
@@ -724,8 +723,7 @@ func safeCloseCompressionWriter(writer *CompressionResponseWriter) (err error) {
 		}
 	}()
 	err = writer.Close()
-	// 有效响应不因已拒绝的缓冲写入而中止；定长实体尚不完整或有独立传输错误时仍须中止。
-	if writer.bodyPolicy != nil && writer.bodyPolicy.remainingLength <= 0 && httpwriter.IsOnlyWriteRefusal(err) {
+	if writer.bodyPolicy.handledTransmissionError(err) {
 		return nil
 	}
 	return err

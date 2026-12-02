@@ -86,6 +86,13 @@ func IsResponseTransmissionError(err error) bool {
 	return errors.As(err, &transmissionErr)
 }
 
+// ResponseTransmissionCause 返回一次 Send 结果中的实际发送错误，跳过并列的构建告警。
+// 流回调和底层写入同时失败时，返回的原因保留两者。
+func ResponseTransmissionCause(err error) error {
+	transmissionErr, _ := errors.AsType[*responseTransmissionError](err)
+	return transmissionErr.Unwrap()
+}
+
 func markResponseTransmissionError(err error) error {
 	if err == nil {
 		return nil

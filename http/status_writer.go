@@ -169,6 +169,11 @@ func responseAllowsBody(status int) bool {
 	return status >= http.StatusOK && status != http.StatusNoContent && status != http.StatusNotModified
 }
 
+// 已提交的有效实体可在局部拒写或替代页送达后正常结束，漏发的定长字节和独立 I/O 错误仍须中止。
+func (w *statusTrackingResponseWriter) handledTransmissionError(err error) bool {
+	return w != nil && w.state == responseStateFinalCommitted && w.remainingLength <= 0 && httpwriter.IsHandledCommit(err, false)
+}
+
 // prepareFinal 在最终提交时冻结有效方法，让压缩协商使用所有提交钩子写完的响应头。
 func (w *statusTrackingResponseWriter) prepareFinal() error {
 	w.suppressBody = w.BodySuppressed()
