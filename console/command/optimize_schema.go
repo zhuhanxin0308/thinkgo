@@ -80,7 +80,12 @@ func optimizeApplicationSchema(input *console.Input, project, application *frame
 	tables := []string{table}
 	switch table {
 	case "*":
-		tables, err = database.SchemaTables(input.Context(), "")
+		namespace := ""
+		if database.DialectName() == "sqlite" {
+			// 通配符枚举主库，保留模式名以免导出时被同名临时表遮蔽。
+			namespace = "main"
+		}
+		tables, err = database.SchemaTables(input.Context(), namespace)
 	case "":
 		tables = nil
 		for _, modelType := range types {

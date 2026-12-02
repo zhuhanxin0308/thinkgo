@@ -65,6 +65,10 @@ func SchemaCacheIdentity(configuration Config) string {
 
 // GetSchemaInfo 读取关系型结构信息；refresh 明确要求重新访问数据库系统表。
 func (database *DB) GetSchemaInfo(ctx context.Context, table string, refresh bool) (TableSchema, error) {
+	return database.getSchemaInfo(ctx, table, refresh, false)
+}
+
+func (database *DB) getSchemaInfo(ctx context.Context, table string, refresh, persistent bool) (TableSchema, error) {
 	var result TableSchema
 	if ctx == nil {
 		return result, ErrInvalidDatabaseContext
@@ -77,37 +81,47 @@ func (database *DB) GetSchemaInfo(ctx context.Context, table string, refresh boo
 			return fmt.Errorf("%w: 当前连接不支持关系型结构信息", ErrInvalidQuery)
 		}
 		var err error
-		result, err = sqlConnection.getSchemaInfo(ctx, table, refresh)
+		result, err = sqlConnection.getSchemaInfo(ctx, table, refresh, persistent)
 		return err
 	})
 	return result, err
 }
 
-func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string, refresh bool) (TableSchema, error) {
+func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string, refresh, persistent bool) (TableSchema, error) {
+	if err := connection.validateContext(ctx); err != nil {
+		return TableSchema{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return TableSchema{}, err
 	}
-	if _, _, err := splitSchemaTable(table); err != nil {
-		return TableSchema{}, err
-	}
-	if !refresh {
-		connection.schemaMu.RLock()
-		cached, found := connection.schemaCache[table]
-		connection.schemaMu.RUnlock()
-		if found {
-			return cloneTableSchema(cached.schema), nil
-		}
-	}
-	query, args, err := schemaCatalogQuery(connection.Builder.DialectName(), table)
+	namespace, name, err := splitSchemaTable(table)
 	if err != nil {
 		return TableSchema{}, err
 	}
+	if connection.Builder.DialectName() == "sqlite" {
+		return connection.getSQLiteSchemaInfo(ctx, table, namespace, name, refresh, persistent)
+	}
+	return connection.readSchemaInfo(ctx, table, table, refresh, 0, func() ([]map[string]interface{}, error) {
+		query, args, err := schemaCatalogQuery(connection.Builder.DialectName(), table)
+		if err != nil {
+			return nil, err
+		}
+		return connection.QueryContext(ctx, query, args...)
+	})
+}
+
+// readSchemaInfo 统一解析和发布字段；空缓存键表示连接局部关系，不能跨连接复用。
+func (connection *SQLConnection) readSchemaInfo(ctx context.Context, table, cacheKey string, refresh bool, version uint64, read func() ([]map[string]interface{}, error)) (TableSchema, error) {
+	if !refresh && cacheKey != "" {
+		if result, found := connection.cachedSchemaInfo(table, cacheKey); found {
+			return result, nil
+		}
+	}
 	// 在访问目录前登记读取顺序，数据库 I/O 在锁外执行，允许不同表及同表并发刷新。
-	connection.schemaMu.Lock()
-	connection.schemaIssued++
-	version := connection.schemaIssued
-	connection.schemaMu.Unlock()
-	rows, err := connection.QueryContext(ctx, query, args...)
+	if cacheKey != "" && version == 0 {
+		version = connection.reserveSchemaRead()
+	}
+	rows, err := read()
 	if err != nil {
 		return TableSchema{}, err
 	}
@@ -134,15 +148,36 @@ func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string
 	if err := ctx.Err(); err != nil {
 		return TableSchema{}, err
 	}
-	connection.schemaMu.Lock()
-	if version > connection.schemaInstalled && version > connection.schemaCache[table].version {
-		if connection.schemaCache == nil {
-			connection.schemaCache = make(map[string]cachedTableSchema)
+	if cacheKey != "" {
+		connection.schemaMu.Lock()
+		if version > connection.schemaInstalled && version > connection.schemaCache[cacheKey].version {
+			if connection.schemaCache == nil {
+				connection.schemaCache = make(map[string]cachedTableSchema)
+			}
+			connection.schemaCache[cacheKey] = cachedTableSchema{schema: cloneTableSchema(result), version: version}
 		}
-		connection.schemaCache[table] = cachedTableSchema{schema: cloneTableSchema(result), version: version}
+		connection.schemaMu.Unlock()
 	}
-	connection.schemaMu.Unlock()
 	return result, nil
+}
+
+func (connection *SQLConnection) reserveSchemaRead() uint64 {
+	connection.schemaMu.Lock()
+	defer connection.schemaMu.Unlock()
+	connection.schemaIssued++
+	return connection.schemaIssued
+}
+
+func (connection *SQLConnection) cachedSchemaInfo(table, cacheKey string) (TableSchema, bool) {
+	connection.schemaMu.RLock()
+	cached, found := connection.schemaCache[cacheKey]
+	connection.schemaMu.RUnlock()
+	if !found {
+		return TableSchema{}, false
+	}
+	result := cloneTableSchema(cached.schema)
+	result.Table = table
+	return result, true
 }
 
 // SchemaTables 枚举指定数据库或模式的数据表，供 optimize:schema --table=* 使用。
@@ -178,14 +213,19 @@ func (database *DB) ExportSchemaCache(ctx context.Context, identity string, tabl
 	cache := schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: database.DialectName(), Tables: make([]TableSchema, 0, len(tables))}
 	seen := make(map[string]bool)
 	for _, table := range tables {
-		if seen[table] {
-			continue
-		}
-		seen[table] = true
-		info, err := database.GetSchemaInfo(ctx, table, true)
+		key, err := persistentSchemaTableKey(cache.Dialect, table)
 		if err != nil {
 			return nil, err
 		}
+		info, err := database.getSchemaInfo(ctx, table, true, true)
+		if err != nil {
+			return nil, err
+		}
+		// 未限定名称可能被临时表遮蔽，先核验真实关系，再按持久身份去重。
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		cache.Tables = append(cache.Tables, info)
 	}
 	sort.Slice(cache.Tables, func(left, right int) bool { return cache.Tables[left].Table < cache.Tables[right].Table })
@@ -218,13 +258,17 @@ func (database *DB) LoadSchemaCache(content []byte, identity string) error {
 	}
 	tables := make(map[string]cachedTableSchema, len(cache.Tables))
 	for _, table := range cache.Tables {
-		if _, exists := tables[table.Table]; exists {
+		key, err := persistentSchemaTableKey(cache.Dialect, table.Table)
+		if err != nil {
+			return err
+		}
+		if _, exists := tables[key]; exists {
 			return fmt.Errorf("数据库结构缓存包含重复表")
 		}
 		if err := validateTableSchema(table); err != nil {
 			return err
 		}
-		tables[table.Table] = cachedTableSchema{schema: cloneTableSchema(table)}
+		tables[key] = cachedTableSchema{schema: cloneTableSchema(table)}
 	}
 	return database.WithConnection(func(connection Connection) error {
 		sqlConnection, ok := connection.(*SQLConnection)
