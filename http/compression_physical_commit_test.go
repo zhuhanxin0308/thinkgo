@@ -84,6 +84,10 @@ func TestNestedCompressionSharesPhysicalCommit(t *testing.T) {
 				}); err != nil {
 					t.Error(err)
 				}
+				if rollback {
+					// 直接写 map 保留非规范拼写，回滚时仍应清除原表示摘要。
+					w.Header()["content-digest"] = []string{"sha-256=:old:"}
+				}
 				outer := NewCompressionResponseWriter(reviewTransparentWriter{w}, r, 1, nil)
 				if _, err := io.WriteString(outer, payload); err != nil {
 					t.Error(err)
@@ -115,8 +119,8 @@ func TestNestedCompressionSharesPhysicalCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			if rollback {
-				if calls.Load() != 0 || response.StatusCode != http.StatusInternalServerError {
-					t.Fatalf("可回滚缓冲提前产生提交副作用：调用=%d，状态=%d", calls.Load(), response.StatusCode)
+				if calls.Load() != 0 || response.StatusCode != http.StatusInternalServerError || response.Header.Get("Content-Digest") != "" {
+					t.Fatalf("回滚没有还原提交状态：调用=%d，状态=%d，头=%v", calls.Load(), response.StatusCode, response.Header)
 				}
 			} else if calls.Load() != 1 || response.StatusCode != http.StatusNotAcceptable || len(body) != 0 || response.Header.Get("Content-Encoding") != "" {
 				t.Fatalf("嵌套协商未保留空 406：调用=%d，状态=%d，实体长度=%d", calls.Load(), response.StatusCode, len(body))
