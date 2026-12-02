@@ -33,9 +33,19 @@ func (capture *lockSQLCapture) ExecContext(_ context.Context, statement string, 
 	return driver.RowsAffected(1), nil
 }
 
-// TestLockOwnerSQLUsesDialectComparison 验证续租与释放共享参数化的 LOB 比较，且保留过期和键条件。
+// TestLockOwnerSQLUsesDialectComparison 验证续租与释放按方言精确比较已编码值，并保留参数绑定和到期条件。
 func TestLockOwnerSQLUsesDialectComparison(t *testing.T) {
-	for _, dialect := range []db.Builder{&oracleCacheBuilder{}, &builder.Pgsql{}, &builder.Mysql{}} {
+	for _, tc := range []struct {
+		dialect     db.Builder
+		expressions []string
+	}{
+		{&oracleCacheBuilder{}, []string{"DBMS_LOB.COMPARE(", "TO_CLOB("}},
+		{&builder.Pgsql{}, []string{`COLLATE "C"`}},
+		{&builder.Sqlite{}, []string{"COLLATE BINARY"}},
+		{&builder.Mysql{}, []string{"USING utf8mb4", "AS BINARY"}},
+		{&builder.Sqlsrv{}, []string{"VARBINARY(MAX)", "NVARCHAR(MAX)", "DATALENGTH("}},
+	} {
+		dialect := tc.dialect
 		t.Run(dialect.DialectName(), func(t *testing.T) {
 			capture := &lockSQLCapture{}
 			pool := sql.OpenDB(capture)
@@ -57,9 +67,10 @@ func TestLockOwnerSQLUsesDialectComparison(t *testing.T) {
 				if matched, err := operation(); err != nil || !matched {
 					t.Fatalf("锁操作失败: matched=%v err=%v", matched, err)
 				}
-				usesLOB := strings.Contains(capture.statement, "DBMS_LOB.COMPARE(") && strings.Contains(capture.statement, "TO_CLOB(")
-				if usesLOB != (dialect.DialectName() == "oracle") {
-					t.Errorf("锁持有者比较不符合方言: %s", capture.statement)
+				for _, expression := range tc.expressions {
+					if !strings.Contains(capture.statement, expression) {
+						t.Errorf("锁持有者比较缺少方言条件 %q：%s", expression, capture.statement)
+					}
 				}
 				if strings.Contains(capture.statement, owner) || !strings.Contains(capture.statement, "expiry") {
 					t.Errorf("锁条件丢失或 owner 未绑定: %s", capture.statement)

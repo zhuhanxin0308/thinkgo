@@ -84,6 +84,23 @@ const (
 	serviceKeyExceptionHandle = string(ServiceExceptionHandle)
 )
 
+// missingServiceBinding 记录本次调用查找的名称，保留原有生命周期错误分类。
+type missingServiceBinding struct {
+	name string
+	error
+}
+
+func (err *missingServiceBinding) Unwrap() error { return err.error }
+
+// IsServiceBindingMissing 判断当前名称是否直接缺少绑定，可据此尝试另一个服务名。
+// 第三方解析器可直接返回 ErrServiceNotBound；工厂内部的缺失和包裹错误不会触发名称回退。
+func IsServiceBindingMissing(err error, name string) bool {
+	if missing, ok := err.(*missingServiceBinding); ok {
+		return missing != nil && missing.name == name
+	}
+	return err == ErrServiceNotBound
+}
+
 // ResolveService 通过应用容器解析服务，并把未就绪、未绑定和解析失败统一转换为状态错误。
 //
 // 基础服务在构造阶段即可解析；缓存、Session、数据库等依赖配置的服务，
@@ -111,10 +128,11 @@ func (app *App) resolveService(name ServiceName, ctx context.Context, params ...
 
 	key := string(name)
 	if !app.Has(key) {
+		reason := ErrServiceNotBound
 		if state == ApplicationStateConstructed || state == ApplicationStateInitializing || state == ApplicationStateFailed {
-			return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotReady, name, state)
+			reason = ErrServiceNotReady
 		}
-		return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotBound, name, state)
+		return nil, &missingServiceBinding{name: key, error: fmt.Errorf("%w: 服务 %q 当前状态为 %s", reason, name, state)}
 	}
 
 	var instance interface{}

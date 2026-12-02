@@ -130,7 +130,7 @@ func (c *Config) ReplaceWithSnapshot(snapshot *Config) {
 	c.lock.Unlock()
 }
 
-// Load 加载一个 JSON 配置文件到命名空间。
+// Load 加载一个 JSON 配置文件到命名空间；名称空白按字面保留，空字符串表示根。
 func (c *Config) Load(file string, name string) error {
 	name, err := normalizeConfigNamespace(name)
 	if err != nil {
@@ -220,7 +220,8 @@ func decodeConfigJSON(content []byte) (map[string]interface{}, error) {
 	return configjson.ReadFile(content)
 }
 
-// Get 使用点路径读取配置；可变值始终在锁内生成递归快照。
+// Get 使用大小写不敏感的点路径读取配置，路径空白按字面保留。
+// 空字符串读取根，可变值始终在锁内生成递归快照。
 func (c *Config) Get(name string, def ...interface{}) interface{} {
 	value, found := c.lookupValue(name)
 	// 空根即使没有键也返回根快照，只有缺失的普通路径使用默认值。
@@ -232,7 +233,7 @@ func (c *Config) Get(name string, def ...interface{}) interface{} {
 
 // lookupValue 在同一快照中读取值和存在性，区分缺失、显式 nil 及空配置根。
 func (c *Config) lookupValue(name string) (interface{}, bool) {
-	if strings.TrimSpace(name) == "" {
+	if name == "" {
 		c.lock.RLock()
 		defer c.lock.RUnlock()
 		return deepCopyValue(c.config), len(c.config) > 0
@@ -466,7 +467,7 @@ func deepCopyValue(value interface{}) interface{} {
 	}
 }
 
-// Set 设置一个点路径配置值，并返回路径或输入值校验错误。
+// Set 使用与 Get 相同的字面点路径写入配置，返回路径或输入值校验错误。
 // 对无法隔离的锁、资源状态和重叠存储视图，返回 ErrConfigUnsupportedValue。
 func (c *Config) Set(name string, value interface{}) error {
 	name, ok := normalizeConfigPath(name)
@@ -512,13 +513,12 @@ func (c *Config) Set(name string, value interface{}) error {
 
 // Has 检查配置路径是否存在，即使该路径显式配置为 nil 也返回 true。
 func (c *Config) Has(name string) bool {
-	rawName := strings.TrimSpace(name)
-	if rawName == "" {
+	if name == "" {
 		c.lock.RLock()
 		defer c.lock.RUnlock()
 		return len(c.config) > 0
 	}
-	name, ok := normalizeConfigPath(rawName)
+	name, ok := normalizeConfigPath(name)
 	if !ok {
 		return false
 	}
@@ -578,7 +578,7 @@ func (c *Config) LoadAll(dir string) error {
 
 		filename := filepath.Base(path)
 		rawName := strings.TrimSuffix(filename, filepath.Ext(filename))
-		if strings.TrimSpace(rawName) == "" {
+		if rawName == "" {
 			return fmt.Errorf("%w: %q", ErrConfigInvalidNamespace, filename)
 		}
 		name, namespaceErr := normalizeConfigNamespace(rawName)
@@ -638,26 +638,17 @@ func configDirectoryDepth(root, path string) int {
 	return depth
 }
 
-// normalizeConfigPath 统一点路径大小写并拒绝空路径段。
+// normalizeConfigPath 只统一大小写，保留字面空白，并拒绝点号分隔出的空段。
 func normalizeConfigPath(name string) (string, bool) {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
 		return "", false
 	}
-	parts := strings.Split(name, ".")
-	for index, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return "", false
-		}
-		parts[index] = part
-	}
-	return strings.Join(parts, "."), true
+	return strings.ToLower(name), true
 }
 
-// normalizeConfigNamespace 统一命名空间大小写，并拒绝会破坏点路径语义的字符。
+// normalizeConfigNamespace 保留字面空白并统一大小写，拒绝破坏命名空间的字符。
 func normalizeConfigNamespace(name string) (string, error) {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = strings.ToLower(name)
 	if name == "" {
 		return "", nil
 	}

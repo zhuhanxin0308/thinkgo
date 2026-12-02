@@ -104,10 +104,26 @@ func (c *DB) compareValue(key string, encoded string) *db.Query {
 	return c.whereEncodedValue(query, encoded)
 }
 
-// whereEncodedValue 在原查询上追加值匹配条件，保留事务、上下文和其他谓词。
+// whereEncodedValue 按编码精确匹配原值，保留事务、上下文和主键谓词。
 func (c *DB) whereEncodedValue(query *db.Query, encoded string) *db.Query {
-	if connection, ok := c.conn.(*db.SQLConnection); ok && connection.Builder != nil && connection.Builder.DialectName() == "oracle" {
-		return query.WhereRaw(fmt.Sprintf("DBMS_LOB.COMPARE(%s, TO_CLOB(?)) = 0", c.quoteIdentifier("value")), encoded)
+	if connection, ok := c.conn.(*db.SQLConnection); ok && connection.Builder != nil {
+		column := c.quoteIdentifier("value")
+		switch connection.Builder.DialectName() {
+		case "sqlite":
+			return query.WhereRaw(column+" COLLATE BINARY = ?", encoded)
+		case "postgres":
+			return query.WhereRaw(column+` COLLATE "C" = ?`, encoded)
+		case "mysql":
+			// 列与连接可以采用不同字符集，先统一编码再比较字节，保留尾随空格。
+			return query.WhereRaw("CAST(CONVERT("+column+" USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)", encoded)
+		case "sqlserver":
+			// 统一为可变长 Unicode 编码，同时验证长度，避免等长填充掩盖差异。
+			stored := "CAST(" + column + " AS NVARCHAR(MAX))"
+			const bound = "CAST(? AS NVARCHAR(MAX))"
+			return query.WhereRaw("CAST("+stored+" AS VARBINARY(MAX)) = CAST("+bound+" AS VARBINARY(MAX)) AND DATALENGTH("+stored+") = DATALENGTH("+bound+")", encoded, encoded)
+		case "oracle":
+			return query.WhereRaw("DBMS_LOB.COMPARE("+column+", TO_CLOB(?)) = 0", encoded)
+		}
 	}
 	return query.Where("value", encoded)
 }

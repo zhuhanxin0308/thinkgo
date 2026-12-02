@@ -13,6 +13,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/binding"
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
+	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
@@ -342,7 +343,7 @@ func studlyRouteIdentifier(value string) string {
 
 func (h *Http) resolveController(req *context.Request, name string, params ...interface{}) (interface{}, error) {
 	instance, err := req.Make(name, params...)
-	if !errors.Is(err, context.ErrRequestServiceScopeUnavailable) {
+	if err != context.ErrRequestServiceScopeUnavailable {
 		return instance, err
 	}
 	// dispatch 的包内测试与自定义内核可能直接构造 Request；保持该低层入口兼容，标准 HTTP 路径始终使用请求作用域。
@@ -568,6 +569,7 @@ func (h *Http) resolveControllerActionService(req *context.Request, parameterTyp
 		}
 	}
 	seen := make(map[string]bool, len(candidates))
+	var cause error
 	for _, candidate := range candidates {
 		candidate = strings.TrimSpace(candidate)
 		if candidate == "" || seen[candidate] {
@@ -575,15 +577,24 @@ func (h *Http) resolveControllerActionService(req *context.Request, parameterTyp
 		}
 		seen[candidate] = true
 		service, err := h.resolveController(req, candidate)
-		if err != nil || service == nil {
-			continue
+		if err == nil {
+			value := reflect.ValueOf(service)
+			switch {
+			case !value.IsValid() || isNilReflectValue(value):
+				err = fmt.Errorf("%w: 服务 %q 返回空实例", framework.ErrServiceUnavailable, candidate)
+			case !value.Type().AssignableTo(parameterType):
+				err = fmt.Errorf("%w: 服务 %q 期望 %s，实际为 %T", framework.ErrServiceTypeMismatch, candidate, parameterType, service)
+			default:
+				return value, nil
+			}
 		}
-		value := reflect.ValueOf(service)
-		if value.IsValid() && value.Type().AssignableTo(parameterType) {
-			return value, nil
+		cause = errors.Join(cause, err)
+		if !framework.IsServiceBindingMissing(err, candidate) {
+			break
 		}
 	}
-	return reflect.Value{}, fmt.Errorf("无法从容器解析动作依赖 %s", parameterType)
+	message := fmt.Sprintf("无法从容器解析动作依赖 %s", parameterType)
+	return reflect.Value{}, exception.NewHttpException(http.StatusInternalServerError, message).WithCause(cause)
 }
 
 func convertControllerActionValue(raw interface{}, target reflect.Type) (reflect.Value, error) {

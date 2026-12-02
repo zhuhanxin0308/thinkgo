@@ -1,259 +1,34 @@
 package context
 
 import (
-	"reflect"
+	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"time"
 )
 
-var (
-	jsonTimeType        = reflect.TypeOf(time.Time{})
-	jsonTimePointerType = reflect.TypeOf((*time.Time)(nil))
-	jsonTimeBytesType   = reflect.TypeFor[[]byte]()
-)
+var responseTimeMarshalers = jsonv2.MarshalToFunc(marshalResponseTime)
 
-type jsonTimeVisit struct {
-	typ      reflect.Type
-	pointer  uintptr
-	length   int
-	capacity int
+// MarshalJSON 将标准时间值写为 UTC，保留时间映射键并使用原生 JSON 字段与方法规则。
+// 可传入标准库选项调整输出；业务编码器与框架的时间编码器共同生效。
+func MarshalJSON(data any, options ...json.Options) ([]byte, error) {
+	if len(options) == 0 {
+		return jsonv2.Marshal(data, json.DefaultOptionsV1(), jsonv2.WithMarshalers(responseTimeMarshalers))
+	}
+	config := jsonv2.JoinOptions(options...)
+	marshalers := responseTimeMarshalers
+	if custom, ok := jsonv2.GetOption(config, jsonv2.WithMarshalers); ok && custom != nil {
+		marshalers = jsonv2.JoinMarshalers(marshalers, custom)
+	}
+	return jsonv2.Marshal(data, json.DefaultOptionsV1(), config, jsonv2.WithMarshalers(marshalers))
 }
 
-// NormalizeJSONTimes 将标准 time.Time 递归转换为 UTC，统一 HTTP JSON 时间协议。
-func NormalizeJSONTimes(value interface{}) interface{} {
-	if !containsJSONTime(reflect.ValueOf(value), make(map[jsonTimeVisit]struct{}), false) {
-		return value
+// 对象中的偶数位置等待成员名。时间键保留原偏移，避免两个同刻的键变成同一个名称。
+func marshalResponseTime(out *jsontext.Encoder, value time.Time) error {
+	kind, length := out.StackIndex(out.StackDepth())
+	if kind != jsontext.KindBeginObject || length%2 != 0 {
+		value = value.UTC()
 	}
-	normalized := normalizeJSONTimeValue(reflect.ValueOf(value), make(map[jsonTimeVisit]reflect.Value), false)
-	if !normalized.IsValid() {
-		return nil
-	}
-	return normalized.Interface()
-}
-
-// containsJSONTime 先用只读反射探测时间值，避免普通 JSON 结果被无条件深拷贝。
-func containsJSONTime(value reflect.Value, visited map[jsonTimeVisit]struct{}, expanded bool) bool {
-	if !value.IsValid() {
-		return false
-	}
-	if value.Type() == jsonTimeType {
-		return true
-	}
-	if value.Type() == jsonTimePointerType {
-		return !value.IsNil()
-	}
-	if value.Type() == jsonTimeBytesType || !expanded && usesJSONTimeEncoder(value) {
-		return false
-	}
-
-	switch value.Kind() {
-	case reflect.Interface:
-		return !value.IsNil() && containsJSONTime(value.Elem(), visited, false)
-	case reflect.Pointer:
-		if value.IsNil() {
-			return false
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if _, exists := visited[visit]; exists {
-			return false
-		}
-		visited[visit] = struct{}{}
-		return containsJSONTime(value.Elem(), visited, expanded)
-	case reflect.Map:
-		if value.IsNil() {
-			return false
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if _, exists := visited[visit]; exists {
-			return false
-		}
-		visited[visit] = struct{}{}
-		iter := value.MapRange()
-		for iter.Next() {
-			if containsJSONTime(iter.Value(), visited, false) {
-				return true
-			}
-		}
-	case reflect.Slice:
-		if value.IsNil() {
-			return false
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer(), length: value.Len(), capacity: value.Cap()}
-		if _, exists := visited[visit]; exists {
-			return false
-		}
-		visited[visit] = struct{}{}
-		for index := 0; index < value.Len(); index++ {
-			if containsJSONTime(value.Index(index), visited, false) {
-				return true
-			}
-		}
-	case reflect.Array:
-		for index := 0; index < value.Len(); index++ {
-			if containsJSONTime(value.Index(index), visited, false) {
-				return true
-			}
-		}
-	case reflect.Struct:
-		return visitJSONTimeFields(value, reflect.Value{}, func(source, _ reflect.Value, expanded bool) bool {
-			return containsJSONTime(source, visited, expanded)
-		})
-	}
-	return false
-}
-
-func normalizeJSONTimeValue(value reflect.Value, visited map[jsonTimeVisit]reflect.Value, expanded bool) reflect.Value {
-	if !value.IsValid() {
-		return value
-	}
-	if value.Type() == jsonTimeType {
-		return reflect.ValueOf(value.Interface().(time.Time).UTC())
-	}
-	if value.Type() == jsonTimePointerType {
-		if value.IsNil() {
-			return value
-		}
-		utc := value.Interface().(*time.Time).UTC()
-		return reflect.ValueOf(&utc)
-	}
-	if !expanded && usesJSONTimeEncoder(value) {
-		return value
-	}
-
-	switch value.Kind() {
-	case reflect.Interface:
-		if value.IsNil() {
-			return value
-		}
-		return normalizeJSONTimeValue(value.Elem(), visited, false)
-	case reflect.Pointer:
-		if value.IsNil() {
-			return value
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if cloned, exists := visited[visit]; exists {
-			return cloned
-		}
-		clone := reflect.New(value.Type().Elem())
-		visited[visit] = clone
-		setNormalizedValue(clone.Elem(), normalizeJSONTimeValue(value.Elem(), visited, expanded), value.Elem())
-		return clone
-	case reflect.Map:
-		if value.IsNil() {
-			return value
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer()}
-		if cloned, exists := visited[visit]; exists {
-			return cloned
-		}
-		clone := reflect.MakeMapWithSize(value.Type(), value.Len())
-		visited[visit] = clone
-		for _, key := range value.MapKeys() {
-			original := value.MapIndex(key)
-			normalized := normalizeJSONTimeValue(original, visited, false)
-			if !normalized.IsValid() || !normalized.Type().AssignableTo(value.Type().Elem()) {
-				normalized = original
-			}
-			clone.SetMapIndex(key, normalized)
-		}
-		return clone
-	case reflect.Slice:
-		if value.IsNil() {
-			return value
-		}
-		visit := jsonTimeVisit{typ: value.Type(), pointer: value.Pointer(), length: value.Len(), capacity: value.Cap()}
-		if cloned, exists := visited[visit]; exists {
-			return cloned
-		}
-		clone := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
-		visited[visit] = clone
-		if value.Type() == jsonTimeBytesType {
-			reflect.Copy(clone, value)
-			return clone
-		}
-		for index := 0; index < value.Len(); index++ {
-			setNormalizedValue(clone.Index(index), normalizeJSONTimeValue(value.Index(index), visited, false), value.Index(index))
-		}
-		return clone
-	case reflect.Array:
-		clone := reflect.New(value.Type()).Elem()
-		for index := 0; index < value.Len(); index++ {
-			setNormalizedValue(clone.Index(index), normalizeJSONTimeValue(value.Index(index), visited, false), value.Index(index))
-		}
-		return clone
-	case reflect.Struct:
-		clone := reflect.New(value.Type()).Elem()
-		clone.Set(value)
-		visitJSONTimeFields(value, clone, func(source, target reflect.Value, expanded bool) bool {
-			setNormalizedValue(target, normalizeJSONTimeValue(source, visited, expanded), source)
-			return false
-		})
-		return clone
-	default:
-		return value
-	}
-}
-
-// usesJSONTimeEncoder 按原始值的位置判断编码器；映射和接口中的按值元素不可寻址。
-func usesJSONTimeEncoder(value reflect.Value) bool {
-	typ := value.Type()
-	if typ.Kind() == reflect.Interface {
-		return false
-	}
-	if value.CanAddr() && typ.Kind() != reflect.Pointer {
-		typ = reflect.PointerTo(typ)
-	}
-	if typ.NumMethod() == 0 {
-		return false
-	}
-	for _, encoder := range jsonTimeEncoderTypes {
-		if typ.Implements(encoder) {
-			return true
-		}
-	}
-	return false
-}
-
-// visitJSONTimeFields 在两阶段使用同一组字段；探测时没有目标，找到时间后即可返回。
-func visitJSONTimeFields(source, target reflect.Value, visit func(source, target reflect.Value, expanded bool) bool) bool {
-	for i := 0; i < source.NumField(); i++ {
-		field := source.Type().Field(i)
-		value := source.Field(i)
-		var dst reflect.Value
-		if target.IsValid() {
-			dst = target.Field(i)
-		}
-		if field.IsExported() {
-			if visit(value, dst, expandsJSONTimeField(field)) {
-				return true
-			}
-			continue
-		}
-		// 私有匿名值结构已随外层整体复制，可直接访问其导出后代。私有指针则仍指向原对象。
-		if !field.Anonymous || field.Type.Kind() != reflect.Struct {
-			continue
-		}
-		if field.Tag.Get("json") == "-" || !expandsJSONTimeField(field) && usesJSONTimeEncoder(value) {
-			continue
-		}
-		if visitJSONTimeFields(value, dst, visit) {
-			return true
-		}
-	}
-	return false
-}
-
-// setNormalizedValue 将递归结果安全写回原始容器，保留无法转换的原值。
-func setNormalizedValue(target, normalized, fallback reflect.Value) {
-	if !target.CanSet() {
-		return
-	}
-	if normalized.IsValid() && normalized.Type().AssignableTo(target.Type()) {
-		target.Set(normalized)
-		return
-	}
-	if fallback.IsValid() && fallback.Type().AssignableTo(target.Type()) {
-		target.Set(fallback)
-		return
-	}
-	target.Set(reflect.Zero(target.Type()))
+	// 只关闭这一层的类型覆盖，让标准库继续处理当前字段的格式、转义和错误。
+	return jsonv2.MarshalEncode(out, value, jsonv2.WithMarshalers(nil))
 }
