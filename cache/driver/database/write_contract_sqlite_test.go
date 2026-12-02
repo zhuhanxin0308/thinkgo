@@ -16,6 +16,38 @@ func TestSQLiteFirstWriteUpsertInterleaving(t *testing.T) {
 	checkDBUpsertInterleaving(t, writer.conn, other)
 }
 
+// 旧表可能给 value 配置文本排序规则；并发检查只应匹配读取时的原始编码。
+func TestSQLiteCacheComparesStoredEncodingExactly(t *testing.T) {
+	base, _, _ := newGenerationInterleavingDrivers(t, "")
+	for _, tc := range []struct {
+		collation, other string
+	}{
+		{"NOCASE", `"café"`},
+		{"RTRIM", `"Café" `},
+	} {
+		t.Run(tc.collation, func(t *testing.T) {
+			store, err := NewDB(base.conn, "cache_"+tc.collation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			create := fmt.Sprintf("CREATE TABLE %s (key TEXT PRIMARY KEY, value TEXT COLLATE %s NOT NULL, expiry INTEGER NOT NULL)", store.table, tc.collation)
+			if _, err := store.conn.(*db.SQLConnection).Execute(create); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set("item", "Café", 0); err != nil {
+				t.Fatal(err)
+			}
+			key := mustStorageKey(t, store, "item")
+			for _, encoded := range []string{tc.other, `"Café"`} {
+				row, err := store.compareValue(key, encoded).Find()
+				if err != nil || (row != nil) != (encoded == `"Café"`) {
+					t.Errorf("存储编码与比较值 %q 的字节匹配结果错误：行=%v 错误=%v", encoded, row, err)
+				}
+			}
+		})
+	}
+}
+
 // SQLite 的 IGNORE 触发器使写操作正常返回零行，用真实驱动检查各条提交路径。
 func ignoreSQLiteCacheWrite(t *testing.T, store *DB, event, condition string) {
 	t.Helper()

@@ -38,7 +38,7 @@ func Chunk[T any](query *ModelQuery, count int, callback func([]T) (bool, error)
 		if hasMore {
 			rows = rows[:count]
 		}
-		rows, raw, err := data.prepareRecordRows(rows)
+		rows, raw, err := data.prepareRecordRows(rows, scanner.metadata.modelPath != nil)
 		if err != nil {
 			return err
 		}
