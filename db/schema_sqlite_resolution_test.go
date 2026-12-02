@@ -134,7 +134,7 @@ func TestSQLiteSchemaRejectsLocalPersistentCache(t *testing.T) {
 	if err := database.LoadSchemaCache(content, identity); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"temp.items", "archive.old_items"} {
+	for _, table := range []string{"temp.items", "archive.old_items", "sqlite_temp_schema", "sqlite_temp_master", "main.SQLITE_TEMP_MASTER"} {
 		cache := schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: "sqlite", Tables: []TableSchema{{Table: table, Columns: []SchemaColumn{{Name: "wrong"}}}}}
 		invalid, err := json.Marshal(cache)
 		if err != nil {
