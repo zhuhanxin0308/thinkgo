@@ -71,22 +71,25 @@ func TestContainerSingletonWaitersStayWithTheirBinding(t *testing.T) {
 // 普通工厂成功后向本次调用移交资源，删除和各种替换都不改变资源所有权。
 func TestContainerFactoryTransfersResourceAcrossMutation(t *testing.T) {
 	for _, replacement := range []struct {
-		name string
-		bind func(*Container, string, any)
+		name   string
+		bind   func(*Container, string, any)
+		shared bool
 	}{
-		{"删除", nil},
-		{"新工厂", (*Container).BindFactory},
-		{"新单例", (*Container).Bind},
-		{"新作用域", (*Container).BindScoped},
-		{"显式实例", (*Container).Instance},
+		{"删除", nil, false},
+		{"新工厂", (*Container).BindFactory, false},
+		{"新单例", (*Container).Bind, false},
+		{"新作用域", (*Container).BindScoped, false},
+		{"同一资源也绑定为显式实例", (*Container).Instance, true},
 	} {
 		t.Run(replacement.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				container := NewContainer()
 				scope := container.NewScope()
-				resource := &reboundScopedResource{}
+				created := make(chan *reboundScopedResource)
 				release := make(chan struct{})
 				container.BindFactory("resource", func() any {
+					resource := &reboundScopedResource{}
+					created <- resource
 					<-release
 					return resource
 				})
@@ -95,11 +98,15 @@ func TestContainerFactoryTransfersResourceAcrossMutation(t *testing.T) {
 					value, err := scope.MakeContext(t.Context(), "resource")
 					finished <- containerResolutionResult{value, err}
 				}()
-				synctest.Wait()
+				resource := <-created
+				var next any = "new"
+				if replacement.shared {
+					next = resource
+				}
 				if replacement.bind == nil {
 					container.Delete("resource")
 				} else {
-					replacement.bind(container, "resource", "new")
+					replacement.bind(container, "resource", next)
 				}
 				close(release)
 				result := <-finished
@@ -111,7 +118,7 @@ func TestContainerFactoryTransfersResourceAcrossMutation(t *testing.T) {
 					if current != nil || !errors.Is(err, ErrServiceNotBound) {
 						t.Fatalf("已删除的工厂被重新发布：%v，%v", current, err)
 					}
-				} else if err != nil || current != "new" {
+				} else if err != nil || current != next {
 					t.Fatalf("新调用无法解析替换后的服务：%v，%v", current, err)
 				}
 				if err := scope.Close(); err != nil || resource.closed.Load() != 0 {
