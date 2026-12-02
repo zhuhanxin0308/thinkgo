@@ -1,12 +1,15 @@
 package exception
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
 
 // 模拟仅向已公开的具体异常类型提供 As 的第三方适配器。
@@ -22,11 +25,7 @@ func (adapter concreteBusinessAdapter) As(target any) bool {
 func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 	business := NewBusinessException(101, "业务冲突").WithStatus(http.StatusConflict)
 	internal := NewHttpException(http.StatusInternalServerError, "动作依赖不可用")
-	withCause, ok := any(internal).(interface{ WithCause(error) *HttpException })
-	if !ok {
-		t.Fatal("HTTP 异常无法保留内部构造错误")
-	}
-	failure := withCause.WithCause(business)
+	failure := internal.WithCause(business)
 	if !errors.Is(failure, business) {
 		t.Fatal("HTTP 异常未传播原始业务原因")
 	}
@@ -64,5 +63,20 @@ func TestNestedExceptionsHonorOutermostClassification(t *testing.T) {
 				t.Fatalf("公开异常响应或日志级别错误: %s %#v", writer.Body, logger)
 			}
 		})
+	}
+}
+
+// TestHTTPExceptionPublicJSONFields 验证附加服务端诊断前后，普通 JSON 响应均只编码公开字段。
+func TestHTTPExceptionPublicJSONFields(t *testing.T) {
+	for _, cause := range []error{nil, errors.New("装配失败")} {
+		failure := NewHttpException(http.StatusInternalServerError, "动作依赖不可用").WithCause(cause)
+		response := fwcontext.NewResponse().Json(failure)
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(response.GetBody(), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if len(fields) != 3 || fields["StatusCode"] == nil || fields["Message"] == nil || fields["Data"] == nil {
+			t.Errorf("HTTP 异常公开 JSON 结构改变: %s", response.GetBody())
+		}
 	}
 }
