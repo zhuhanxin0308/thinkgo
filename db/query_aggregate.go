@@ -9,22 +9,22 @@ import (
 	"strings"
 )
 
-// Sum 计算字段求和。
+// Sum 对筛选后的全部记录求和。Group 不分割标量统计，Having 可过滤聚合结果。
 func (q *Query) Sum(field string) (float64, error) {
 	return q.aggregate("SUM", field)
 }
 
-// Avg 计算字段平均值。
+// Avg 计算筛选后全部记录的字段平均值，各条记录等权。
 func (q *Query) Avg(field string) (float64, error) {
 	return q.aggregate("AVG", field)
 }
 
-// Max 计算字段最大值。
+// Max 计算筛选后全部记录的字段最大值。
 func (q *Query) Max(field string) (float64, error) {
 	return q.aggregate("MAX", field)
 }
 
-// Min 计算字段最小值。
+// Min 计算筛选后全部记录的字段最小值。
 func (q *Query) Min(field string) (float64, error) {
 	return q.aggregate("MIN", field)
 }
@@ -39,6 +39,11 @@ func (q *Query) aggregate(fn, field string) (float64, error) {
 	}
 
 	cloned := q.clone()
+	if cloned.group != "" {
+		// ThinkORM 的标量统计临时移除分组。排序原分组字段对唯一结果无意义，且严格方言会拒绝它。
+		cloned.group = ""
+		cloned.order = ""
+	}
 	cloned.aggregateExpression = &AggregateExpression{Function: fn, Field: field, Alias: "tp_aggregate"}
 
 	rows, err := cloned.Select()
