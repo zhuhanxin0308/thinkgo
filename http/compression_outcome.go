@@ -112,7 +112,8 @@ func expireResponseWrites(writer http.ResponseWriter) error {
 	for range maxWriterObservationLayers {
 		switch current := writer.(type) {
 		case interface{ SetWriteDeadline(time.Time) error }:
-			return current.SetWriteDeadline(time.Now())
+			// HTTP/2 只在截止时间严格早于当前时钟时同步重置流；零值会解除截止时间。
+			return current.SetWriteDeadline(time.Unix(0, 0))
 		case interface{ Unwrap() http.ResponseWriter }:
 			writer = current.Unwrap()
 		default:
