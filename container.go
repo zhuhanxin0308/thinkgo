@@ -73,7 +73,7 @@ type containerState struct {
 	bindings  map[string]binding
 	instances map[string]interface{}
 	building  map[string]*buildState
-	waiting   map[string]map[string]struct{}
+	waiting   buildWaitGraph
 	sequence  uint64
 }
 
@@ -264,7 +264,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 
 	if active, ok := state.building[abstract]; ok {
-		addedNodes, err := state.addWaitEdgesLocked(scope, active.node, abstract)
+		addedNodes, err := state.waiting.addEdgesLocked(scope, active.node, abstract, Singleton)
 		if err != nil {
 			state.lock.Unlock()
 			return nil, err
@@ -272,7 +272,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 		state.lock.Unlock()
 		<-active.done
 		state.lock.Lock()
-		state.removeWaitEdgesLocked(addedNodes, active.node)
+		state.waiting.removeEdgesLocked(addedNodes, active.node)
 		state.lock.Unlock()
 		return active.instance, active.err
 	}
@@ -677,47 +677,60 @@ func (s *containerState) nextSequenceLocked() uint64 {
 	return s.sequence
 }
 
-// addWaitEdgesLocked 将当前解析链上所有未完成单例节点记为等待源，
-// 防止同协程嵌套构建或经由 Factory 中转时丢失持有边导致跨协程死锁。
-func (s *containerState) addWaitEdgesLocked(scope *resolution, toNode string, toName string) ([]string, error) {
+// buildWaitGraph 保存同一生命周期在途构建之间的等待边，由对应的容器或作用域锁保护。
+type buildWaitGraph map[string]map[string]struct{}
+
+// addEdgesLocked 只检查并返回本次新增的边。已有边保持其原有归属，重复等待无需分配或重新查环。
+func (waiting *buildWaitGraph) addEdgesLocked(scope *resolution, toNode, toName string, lifecycle LifecycleType) ([]string, error) {
 	if scope == nil || toNode == "" {
 		return nil, nil
 	}
+	graph := *waiting
 	targets := make(map[string]struct{})
-	var sourceNodes []string
+	var source string
 	for frame := scope.stack; frame != nil; frame = frame.parent {
-		if frame.isActive() && frame.lifecycle == Singleton && frame.node != "" {
-			if _, seen := targets[frame.node]; !seen {
-				targets[frame.node] = struct{}{}
-				sourceNodes = append(sourceNodes, frame.node)
-			}
+		if !frame.isActive() || frame.lifecycle != lifecycle || frame.node == "" {
+			continue
 		}
+		if _, exists := graph[frame.node][toNode]; exists {
+			continue
+		}
+		source = frame.node
+		targets[source] = struct{}{}
 	}
-	if len(sourceNodes) == 0 {
+	if len(targets) == 0 {
 		return nil, nil
 	}
-	slices.Reverse(sourceNodes)
-	if hitNode, found := findReachableWaitTarget(s.waiting, toNode, targets, make(map[string]bool)); found {
-		return nil, scope.circularWaitError(hitNode, toName, false)
+	if hitNode, found := findReachableWaitTarget(graph, toNode, targets, make(map[string]bool)); found {
+		return nil, scope.circularWaitError(hitNode, toName, lifecycle == Scoped)
 	}
-	added := make([]string, 0, len(sourceNodes))
+	if graph == nil {
+		graph = make(buildWaitGraph)
+		*waiting = graph
+	}
+	// 这些边在同一把锁内一起生效和撤销，诊断中的依赖顺序由解析栈提供。
+	sourceNodes := make([]string, 0, len(targets))
+	if len(targets) == 1 {
+		sourceNodes = append(sourceNodes, source)
+	} else {
+		for fromNode := range targets {
+			sourceNodes = append(sourceNodes, fromNode)
+		}
+	}
 	for _, fromNode := range sourceNodes {
-		if s.waiting[fromNode] == nil {
-			s.waiting[fromNode] = make(map[string]struct{})
+		if graph[fromNode] == nil {
+			graph[fromNode] = make(map[string]struct{})
 		}
-		if _, exists := s.waiting[fromNode][toNode]; !exists {
-			s.waiting[fromNode][toNode] = struct{}{}
-			added = append(added, fromNode)
-		}
+		graph[fromNode][toNode] = struct{}{}
 	}
-	return added, nil
+	return sourceNodes, nil
 }
 
-func (s *containerState) removeWaitEdgesLocked(fromNodes []string, toNode string) {
+func (graph buildWaitGraph) removeEdgesLocked(fromNodes []string, toNode string) {
 	for _, from := range fromNodes {
-		delete(s.waiting[from], toNode)
-		if len(s.waiting[from]) == 0 {
-			delete(s.waiting, from)
+		delete(graph[from], toNode)
+		if len(graph[from]) == 0 {
+			delete(graph, from)
 		}
 	}
 }
