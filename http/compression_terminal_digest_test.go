@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -199,5 +200,88 @@ func TestPublishedTrailersKeepUnderlyingFields(t *testing.T) {
 	tracker.publishTrailers()
 	if rec.Header().Get(appKey) != "" || rec.Header().Get(hostKey) != "host" {
 		t.Fatalf("尾字段归属错误：%v", rec.Header())
+	}
+}
+
+type timingCallbackKey struct{}
+
+type nativeTrailerWriter struct{ http.ResponseWriter }
+
+func (w nativeTrailerWriter) Write(body []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(body)
+	w.Header().Set("X-Host", "finished")
+	return n, err
+}
+
+// 外层先预告尾字段，业务拿到自己的头后再调用外层计时器；两者的输出都属于同一响应。
+func TestNativeMiddlewareFieldsSurviveResponseCommit(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+			_, err := mustHTTPRoute(t, app).Get("/fields", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				r.Context().Value(timingCallbackKey{}).(func())()
+				if _, err := io.WriteString(w, "OK"); err != nil {
+					t.Error(err)
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			appHandler := newTestHTTPHandler(t, app)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Trailer", "X-Host")
+				timing := func() { w.Header().Add("Server-Timing", "db;dur=7") }
+				appHandler.ServeHTTP(nativeTrailerWriter{w}, r.WithContext(context.WithValue(r.Context(), timingCallbackKey{}, timing)))
+			}))
+			server.EnableHTTP2 = h2
+			server.StartTLS()
+			defer server.Close()
+			resp, err := server.Client().Get(server.URL + "/fields")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != "OK" || (resp.ProtoMajor == 2) != h2 || resp.Header.Get("Server-Timing") != "db;dur=7" || resp.Trailer.Get("X-Host") != "finished" {
+				t.Fatalf("底层头或预告尾字段丢失：协议=%s，正文=%q，响应头=%v，尾字段=%v，错误=%v", resp.Proto, body, resp.Header, resp.Trailer, err)
+			}
+		})
+	}
+}
+
+// 底层可在业务取得映射后、或在实际编码提交后写摘要，两者必须分别回退原表示或中止传输。
+func TestNativeDigestUsesPhysicalCommitBoundary(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "early", true: "late"}[late], func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tracker := newStatusTrackingResponseWriter(rec)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			writer := NewCompressionResponseWriter(tracker, req, 1, nil)
+			writer.Header().Set("Content-Type", "text/plain")
+			if !late {
+				rec.Header().Set("Content-Digest", "sha-256=:original:")
+			}
+			if _, err := io.WriteString(writer, "OK"); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if late {
+				rec.Header().Set(http.TrailerPrefix+"Repr-Digest", "sha-256=:late:")
+			}
+			tracker.beginTerminal(false)
+			state := &requestServeState{statusWriter: tracker}
+			err := state.publishResponseTrailers()
+			if late {
+				if !errors.Is(err, ErrLateResponseDigest) || !state.abortResponse {
+					t.Fatalf("未检测到底层加入的晚到摘要：%v", err)
+				}
+			} else if err != nil || rec.Body.String() != "OK" || rec.Result().Header.Get("Content-Digest") == "" || rec.Result().Header.Get("Content-Encoding") != "" {
+				t.Fatalf("提交前的底层摘要没有参与协商：头=%v，正文=%q，错误=%v", rec.Result().Header, rec.Body.String(), err)
+			}
+		})
 	}
 }
