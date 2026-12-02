@@ -209,8 +209,13 @@ func TestCommittedLengthTracksNegotiatedBytes(t *testing.T) {
 			if err := errors.Join(writer.Close(), tracker.finalTransportError()); err != nil {
 				t.Fatal(err)
 			}
-			if coding == "gzip" && (len(rec.Result().Header["content-length"]) != 0 || rec.Result().Header.Get("Content-Length") != "" || rec.Result().Header.Get("Content-Encoding") != "gzip") {
-				t.Fatalf("动态编码仍使用原实体的长度：%v", rec.Result().Header)
+			if coding == "gzip" {
+				for range responseFieldValues(rec.Result().Header, "Content-Length") {
+					t.Fatalf("动态编码仍使用原实体的长度：%v", rec.Result().Header)
+				}
+				if rec.Result().Header.Get("Content-Encoding") != "gzip" {
+					t.Fatal("缺少已协商的 gzip 编码")
+				}
 			}
 		})
 	}
@@ -237,6 +242,53 @@ func TestStreamJoinedLengthRefusalAndIO(t *testing.T) {
 		}
 	}()
 	newTestHTTPHandler(t, app).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/mixed", nil))
+}
+
+// 流回调先交付一个超额缓冲块，刷新时收到拒写后仍可补交符合原长度的正文。
+func TestStreamMayRecoverFromBufferedFlushRefusal(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": 16})
+			_, err := mustHTTPRoute(t, app).Get("/recover", func(*fwcontext.Request) *fwcontext.Response {
+				return fwcontext.NewResponse().Stream(func(w io.Writer) error {
+					raw := w.(http.ResponseWriter)
+					raw.Header().Set("Content-Length", "2")
+					if _, err := io.WriteString(w, "ABC"); err != nil {
+						return err
+					}
+					if err := http.NewResponseController(raw).Flush(); !errors.Is(err, http.ErrContentLength) {
+						t.Errorf("刷新没有报告缓冲块越界：%v", err)
+					}
+					n, err := io.WriteString(w, "OK")
+					if n != 2 || err != nil {
+						t.Errorf("被拒绝的缓冲块妨碍了重新写入：%d %v", n, err)
+					}
+					return err
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewUnstartedServer(newTestHTTPHandler(t, app))
+			server.EnableHTTP2 = h2
+			server.StartTLS()
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/recover", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Accept-Encoding", "identity")
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != "OK" || resp.ContentLength != 2 || (resp.ProtoMajor == 2) != h2 {
+				t.Fatalf("客户端收到的修正实体不完整：%q，协议=%s，错误=%v", body, resp.Proto, err)
+			}
+		})
+	}
 }
 
 func TestFixedLengthKeepsIndependentTransportError(t *testing.T) {
