@@ -299,10 +299,10 @@ func (w *CompressionResponseWriter) Close() error {
 		return w.compressionErr
 	}
 	w.closed = true
-	if w.hasForeignEncoding() {
+	if err := w.forwardingError(); err != nil {
 		if w.buffer.Len() > 0 {
 			w.buffer.Reset()
-			w.compressionErr = errors.Join(w.compressionErr, ErrResponseBoundaryCrossed)
+			w.compressionErr = errors.Join(w.compressionErr, err)
 		}
 		return w.compressionErr
 	}

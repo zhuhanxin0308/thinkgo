@@ -62,7 +62,7 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 func (w *CompressionResponseWriter) recordTransportError(err error) {
 	w.compressionErr = errors.Join(w.compressionErr, err)
 	tracker := w.bodyPolicy
-	if w.inner == nil && tracker != nil && tracker.state == responseStateFinalCommitted && tracker.transportErr == nil && !w.hasForeignEncoding() {
+	if tracker != nil && tracker.state == responseStateFinalCommitted && tracker.transportErr == nil {
 		tracker.transportErr = err
 	}
 }
@@ -72,8 +72,18 @@ func (w *CompressionResponseWriter) commitInProgress() bool {
 }
 
 // 同级包装器找不到已实际提交的编码器，不能把普通实体插入同一传输。
-func (w *CompressionResponseWriter) hasForeignEncoding() bool {
-	return w.inner == nil && w.bodyPolicy != nil && w.bodyPolicy.representation != nil && w.bodyPolicy.representation != w
+func (w *CompressionResponseWriter) forwardingError() error {
+	owner := w
+	for owner.inner != nil {
+		owner = owner.inner
+		if owner.closed {
+			return errors.Join(io.ErrClosedPipe, owner.compressionErr)
+		}
+	}
+	if tracker := owner.bodyPolicy; tracker != nil && tracker.representation != nil && tracker.representation != owner {
+		return ErrResponseBoundaryCrossed
+	}
+	return nil
 }
 
 func (w *CompressionResponseWriter) checkWritable() error {
@@ -86,8 +96,8 @@ func (w *CompressionResponseWriter) checkWritable() error {
 		}
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
 	}
-	if w.hasForeignEncoding() {
-		return ErrResponseBoundaryCrossed
+	if err := w.forwardingError(); err != nil {
+		return err
 	}
 	return w.checkLateDigest()
 }
