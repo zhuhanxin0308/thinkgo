@@ -1,6 +1,7 @@
 package http
 
 import (
+	"compress/gzip"
 	"errors"
 	"io"
 	"net/http"
@@ -119,5 +120,39 @@ func TestPublicCompressionRespectsAlreadyCommittedIdentity(t *testing.T) {
 	}
 	if got := recorder.Body.String(); got != prefix+suffix || recorder.Result().Header.Get("Content-Encoding") != "" {
 		t.Fatalf("已提交的原表示被改变：实体=%q，头=%v", got, recorder.Result().Header)
+	}
+}
+
+// 在运行提交钩子时，业务调用 Abort 不能截断外部仍在写入的同一条 gzip 流。
+func TestCommitHookCannotAbortOwningCompressor(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(recorder)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	writer := NewCompressionResponseWriter(tracker, req, 1, nil)
+	if err := tracker.BeforeCommit(func(http.Header) error {
+		writer.Abort()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const first, last = "首块", "末块"
+	if _, err := io.WriteString(writer, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(writer, last); err != nil {
+		t.Fatalf("钩子中止了尚未完成的响应：%v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := gzip.NewReader(recorder.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	if err != nil || string(body) != first+last {
+		t.Fatalf("gzip 正文或尾部损坏：正文=%q，错误=%v", body, err)
 	}
 }
