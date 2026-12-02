@@ -10,9 +10,10 @@ import (
 
 func TestJSONTimeBinaryOwnership(t *testing.T) {
 	for _, data := range [][]byte{nil, {}, {0, 255}} {
-		bare := NormalizeJSONTimes(data).([]byte)
-		if (bare == nil) != (data == nil) || !bytes.Equal(bare, data) || len(data) != 0 && &bare[0] != &data[0] {
-			t.Fatal("无时间的字节切片应保留原值")
+		bare, err := MarshalJSON(data)
+		wantBare, nativeErr := json.Marshal(data)
+		if err != nil || nativeErr != nil || !bytes.Equal(bare, wantBare) {
+			t.Fatalf("字节切片的空值或 Base64 编码变化：%s，%s，%v，%v", bare, wantBare, err, nativeErr)
 		}
 		type document struct {
 			Created time.Time       `json:"created"`
@@ -20,24 +21,21 @@ func TestJSONTimeBinaryOwnership(t *testing.T) {
 			Raw     json.RawMessage `json:"raw"`
 		}
 		source := document{time.Now(), data, json.RawMessage(`{"ok":true}`)}
-		normalized := NormalizeJSONTimes(source).(document)
-		if normalized.Created.Location() != time.UTC || (normalized.Data == nil) != (data == nil) || !bytes.Equal(normalized.Data, data) {
-			t.Fatal("混合文档丢失时间、字节或空值语义")
-		}
-		want, err := json.Marshal(document{source.Created.UTC(), data, source.Raw})
-		if err != nil || !bytes.Equal(NewResponse().Json(source).GetBody(), want) {
-			t.Fatal("混合文档的 Base64 或原始 JSON 表示变化", err)
+		normalized, err := MarshalJSON(source)
+		want, nativeErr := json.Marshal(document{source.Created.UTC(), data, source.Raw})
+		if err != nil || nativeErr != nil || !bytes.Equal(normalized, want) || !bytes.Equal(NewResponse().Json(source).GetBody(), want) {
+			t.Fatalf("混合文档的时间、Base64 或原始 JSON 表示变化：%s，%s，%v，%v", normalized, want, err, nativeErr)
 		}
 		if len(data) > 0 {
-			normalized.Data[0]++
-			if data[0] != 0 {
-				t.Fatal("规范化后的字节仍与输入共享")
+			data[0]++
+			if !bytes.Equal(normalized, want) {
+				t.Fatal("已编码的字节仍与输入共享")
 			}
 		}
 	}
 }
 
-// BenchmarkJSONTimeBinary 对比只有二进制时的探测，以及有时间时必须保留的独立缓冲区复制。
+// BenchmarkJSONTimeBinary 对比纯字节与混合时间文档的完整编码成本。
 func BenchmarkJSONTimeBinary(b *testing.B) {
 	for _, size := range []int{1 << 10, 1 << 20} {
 		data := make([]byte, size)
@@ -54,7 +52,9 @@ func BenchmarkJSONTimeBinary(b *testing.B) {
 			b.Run(name+"/"+strconv.Itoa(size), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					_ = NormalizeJSONTimes(value)
+					if _, err := MarshalJSON(value); err != nil {
+						b.Fatal(err)
+					}
 				}
 			})
 		}

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestSchemaCacheLoadsIntoFreshConnection 验证连接重新创建后可以消费字段结构缓存，无需再查询系统表。
+// TestSchemaCacheLoadsIntoFreshConnection 验证限定 main 后可以直接消费持久缓存，无需解析局部关系。
 func TestSchemaCacheLoadsIntoFreshConnection(t *testing.T) {
 	connection, recorder := newRecordingHardeningSQLConnection(t)
 	database := NewDB(connection)
@@ -19,7 +19,7 @@ func TestSchemaCacheLoadsIntoFreshConnection(t *testing.T) {
 	if err := database.LoadSchemaCache(content, "tenant-a"); err != nil {
 		t.Fatal(err)
 	}
-	info, err := database.GetSchemaInfo(context.Background(), "users", false)
+	info, err := database.GetSchemaInfo(context.Background(), "main.users", false)
 	if err != nil || len(info.Columns) != 2 || !info.Columns[0].PrimaryKey {
 		t.Fatalf("结构缓存读取错误: %#v %v", info, err)
 	}
@@ -27,7 +27,7 @@ func TestSchemaCacheLoadsIntoFreshConnection(t *testing.T) {
 		t.Fatalf("命中结构缓存后仍访问系统表: %s", recorder.recordedQuery())
 	}
 	info.Columns[0].Name = "changed"
-	again, err := database.GetSchemaInfo(context.Background(), "users", false)
+	again, err := database.GetSchemaInfo(context.Background(), "main.users", false)
 	if err != nil || again.Columns[0].Name != "id" {
 		t.Fatalf("调用方修改污染了共享缓存: %#v %v", again, err)
 	}
@@ -39,7 +39,11 @@ func TestSchemaCacheLoadsIntoFreshConnection(t *testing.T) {
 // TestSchemaCatalogQueriesRejectUnsafeIdentifiers 验证各 SQL 方言使用受检标识符或绑定参数。
 func TestSchemaCatalogQueriesRejectUnsafeIdentifiers(t *testing.T) {
 	for _, dialect := range []string{"mysql", "postgres", "sqlite", "sqlserver", "oracle"} {
-		query, _, err := schemaCatalogQuery(dialect, "users")
+		table := "users"
+		if dialect == "sqlite" {
+			table = "main.users"
+		}
+		query, _, err := schemaCatalogQuery(dialect, table)
 		if err != nil || query == "" {
 			t.Fatalf("方言 %s 缺少真实结构查询: %v", dialect, err)
 		}

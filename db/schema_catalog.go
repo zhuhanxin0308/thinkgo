@@ -51,7 +51,7 @@ WHERE t.oid = pg_catalog.to_regclass(pg_catalog.concat_ws('.', pg_catalog.quote_
 ORDER BY a.attnum`, []interface{}{namespace, name}, nil
 	case "sqlite":
 		if namespace == "" {
-			namespace = "main"
+			return "", nil, fmt.Errorf("%w: SQLite 未限定表名必须在物理连接内解析", ErrInvalidQuery)
 		}
 		query, args := sqliteSchemaCatalogQuery(namespace, name)
 		return query, args, nil

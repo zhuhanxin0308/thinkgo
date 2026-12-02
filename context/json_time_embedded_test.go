@@ -21,7 +21,7 @@ type auditRecord struct {
 	Updated time.Time `json:"updated"`
 }
 
-// TestJSONTimeEmbeddedValues 验证在具体类型的副本中处理 JSON 可见的嵌入字段。
+// TestJSONTimeEmbeddedValues 验证仅在编码时转换 JSON 可见的嵌入字段。
 func TestJSONTimeEmbeddedValues(t *testing.T) {
 	at := time.Date(2026, 7, 25, 0, 30, 0, 0, time.FixedZone("local", 8*60*60))
 	local := auditEnvelope{auditTimestamps{at, at}}
@@ -57,8 +57,7 @@ func TestJSONTimeEmbeddedValues(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { assertJSONTimeResponses(t, tc.in, tc.want) })
 	}
-	got := NormalizeJSONTimes(&local).(*auditEnvelope)
-	if got == &local || got.Created.Location() != time.UTC || got.hidden != at || local.Created != at {
-		t.Fatal("嵌入公开时间需要转换于副本中并保留私有字段")
+	if local.Created != at || local.hidden != at {
+		t.Fatal("编码改变了公开或私有的原始字段")
 	}
 }

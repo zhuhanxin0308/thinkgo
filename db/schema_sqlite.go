@@ -7,12 +7,12 @@ import (
 )
 
 // sqliteSchemaCatalogQuery 在同一语句、同一物理连接中读取字段和建表声明。
-// namespace 已经过 splitSchemaTable 校验，表名始终绑定；DDL 仅返回一次，避免按字段数放大数据量。
+// 模式来自受检输入或同一连接的目录，标识符仍须引用；表名绑定，DDL 仅返回一次。
 func sqliteSchemaCatalogQuery(namespace, name string) (string, []interface{}) {
 	// table_xinfo 的 hidden=1 是虚拟表隐藏列，生成列仍属于可见字段。
 	// 普通表中，只有行号别名主键没有独立的 pk 索引；列级 DESC 和复合主键均有该索引。
 	query := `WITH columns AS (SELECT * FROM pragma_table_xinfo(?, ?) WHERE hidden <> 1),
-     table_def AS (SELECT sql, rootpage FROM "` + namespace + `".sqlite_master
+     table_def AS (SELECT sql, rootpage FROM "` + strings.ReplaceAll(namespace, `"`, `""`) + `".sqlite_master
                    WHERE type = 'table' AND name = ? COLLATE NOCASE)
 SELECT name, type AS data_type,
        CASE WHEN pk = 1 AND type = 'INTEGER' COLLATE NOCASE AND (SELECT rootpage FROM table_def) > 0
