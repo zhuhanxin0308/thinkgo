@@ -505,6 +505,65 @@ func TestContainerDeletePreventsInFlightResurrection(t *testing.T) {
 	}
 }
 
+func TestContainerDeleteKeepsInFlightGenerationsDistinct(t *testing.T) {
+	for _, lifecycle := range []struct {
+		name string
+		bind func(*Container, string, any)
+	}{
+		{"factory", (*Container).BindFactory},
+		{"singleton", (*Container).Bind},
+		{"scoped", (*Container).BindScoped},
+	} {
+		for _, replacement := range []struct {
+			name string
+			bind func(*Container, string, any)
+		}{
+			{"保持删除", nil},
+			{"重新绑定", lifecycle.bind},
+			{"显式实例", (*Container).Instance},
+		} {
+			t.Run(lifecycle.name+"/"+replacement.name, func(t *testing.T) {
+				container := NewContainer()
+				scope := container.NewScope()
+				t.Cleanup(func() {
+					if err := scope.Close(); err != nil {
+						t.Errorf("关闭作用域失败：%v", err)
+					}
+				})
+				started, release := make(chan struct{}), make(chan struct{})
+				lifecycle.bind(container, "service", func() any {
+					close(started)
+					<-release
+					return "stale"
+				})
+				finished := make(chan error, 1)
+				go func() {
+					_, err := scope.Make("service")
+					finished <- err
+				}()
+				<-started
+				// 让旧工厂跨过删除与可能的同名注册后再完成。
+				container.Delete("service")
+				if replacement.bind != nil {
+					replacement.bind(container, "service", "fresh")
+				}
+				close(release)
+				if err := <-finished; err == nil || err.Error() != "binding changed while building: service" {
+					t.Fatalf("旧构建未报告代际失效：%v", err)
+				}
+				value, err := scope.Make("service")
+				if replacement.bind == nil {
+					if value != nil || !errors.Is(err, ErrServiceNotBound) {
+						t.Fatalf("删除后应保持未绑定：%v，%v", value, err)
+					}
+				} else if err != nil || value != "fresh" {
+					t.Fatalf("解析新绑定失败：%v，%v", value, err)
+				}
+			})
+		}
+	}
+}
+
 // TestContainerFactoryFailuresReturnErrors 验证无效参数、无返回值和工厂 panic 均转换为 Make 错误。
 func TestContainerFactoryFailuresReturnErrors(t *testing.T) {
 	tests := []struct {
