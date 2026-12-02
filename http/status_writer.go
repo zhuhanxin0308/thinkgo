@@ -127,6 +127,10 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 	if w.suppressBody {
 		return len(body), nil
 	}
+	if !responseAllowsBody(w.status) && len(body) > 0 {
+		// 在掌握最终状态的边界标记拒写，业务包装器添加上下文后仍可区分独立网络错误。
+		return 0, httpwriter.CommitOutcome(http.ErrBodyNotAllowed, nil)
+	}
 	if w.remainingLength == unknownResponseLength {
 		return w.ResponseWriter.Write(body)
 	}
