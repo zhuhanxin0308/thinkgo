@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachekey"
 )
@@ -88,8 +90,11 @@ func NewNamespaceDriver(driver Driver, prefix string, tagPrefix string) (*Namesp
 	if tagPrefix == "" {
 		tagPrefix = "tag:"
 	}
-	if _, err := validateStoreOptions(StoreOptions{Prefix: prefix, TagPrefix: tagPrefix}); err != nil {
-		return nil, err
+	if len(prefix) > maxCacheKeyBytes || !utf8.ValidString(prefix) || hasControlCharacter(prefix) {
+		return nil, fmt.Errorf("%w: store 前缀非法", ErrInvalidCacheKey)
+	}
+	if len(tagPrefix) > maxCacheTagBytes || !utf8.ValidString(tagPrefix) || hasControlCharacter(tagPrefix) {
+		return nil, fmt.Errorf("%w: store 标签前缀非法", ErrInvalidCacheTag)
 	}
 	// Length framing makes every configured namespace a distinct key prefix,
 	// including empty and nested prefixes. Do not fall back to legacy keys:

@@ -1,11 +1,10 @@
 # Cache store prefix ownership
 
 Issue #39 concerned a low-level option that was accepted without changing any
-backend key. `Cache.ConfigureStore` configures expiration and tag-prefix options;
-it cannot rename or isolate an already registered driver. A nonempty
-`StoreOptions.Prefix` now returns an error wrapping `ErrInvalidCacheStore` before
-publishing any options. The error directs callers to `NewNamespaceDriver`.
-Existing key/TTL/tag validation and error identities remain in effect.
+backend key. `Cache.ConfigureStore` sets the default TTL for a registered view.
+A nonempty `StoreOptions.Prefix` or `StoreOptions.TagPrefix` returns an error
+wrapping `ErrInvalidCacheStore` before the TTL changes. The error directs callers
+to `NewNamespaceDriver`, which assigns the storage keys for data and tag indexes.
 
 For direct Go construction, wrap the backend with `NewNamespaceDriver` before
 registering it as a store. Use distinct, application-controlled prefixes for
@@ -28,12 +27,9 @@ Direct `redis.NewRedis` callers retain its literal low-level prefix behavior; fo
 shared Redis storage, keep that prefix empty and provide the logical namespace to
 `NewNamespaceDriver` instead. The injective mapping below applies to wrappers over
 the same backend scope, not arbitrary concatenated low-level Redis prefixes.
-The namespace constructor shares pure option validation with `ConfigureStore`,
-not its rejection of a runtime prefix change; valid explicit wrappers still work.
-
-The `Prefix` field remains in `StoreOptions` so old source can compile and receive
-an actionable error instead of falsely claiming isolation. This is an intentional
-fail-closed change for direct callers that supplied a previously ignored prefix.
+The namespace constructor validates the length and characters of both prefixes.
+The `Prefix` and `TagPrefix` fields remain in `StoreOptions` so callers receive
+an actionable error when they try to set either prefix after registration.
 It does not automatically wrap active drivers. Namespaces are not authentication
 or tenant-authorization boundaries. Callers must handle errors and protect backend
 access independently.
