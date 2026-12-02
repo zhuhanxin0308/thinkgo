@@ -139,7 +139,7 @@ func TestSQLiteSchemaAutoIncrementNamespaces(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for table, expected := range map[string]bool{"items": false, "main.items": false, "temp.items": true, "auxiliary.items": true} {
+	for table, expected := range map[string]bool{"items": true, "main.items": false, "temp.items": true, "auxiliary.items": true} {
 		info, err := database.GetSchemaInfo(t.Context(), table, true)
 		if err != nil {
 			t.Fatal(err)

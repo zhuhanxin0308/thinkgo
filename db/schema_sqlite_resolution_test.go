@@ -28,6 +28,7 @@ func TestSQLiteSchemaResolvesConnectionNamespaces(t *testing.T) {
 		auto, nullable bool
 	}{
 		{"archived", []string{"id", "archived_at"}, true, false},
+		{"ArChIvEd", []string{"id", "archived_at"}, true, false},
 		{"a_second.archived", []string{"id", "later_value"}, false, true},
 		{"orders", []string{"id", "staged_amount"}, false, true},
 		{"temp.orders", []string{"id", "staged_amount"}, false, true},
@@ -121,9 +122,9 @@ func TestSQLiteSchemaRejectsLocalPersistentCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	const identity = "sqlite-local-identity"
-	for _, table := range []string{"items", "temp.items", "archive.old_items", "old_items"} {
-		if content, err := database.ExportSchemaCache(t.Context(), identity, []string{table}); !errors.Is(err, ErrInvalidQuery) || content != nil {
-			t.Errorf("局部关系 %s 被导出：%s，%v", table, content, err)
+	for _, tables := range [][]string{{"items"}, {"temp.items"}, {"archive.old_items"}, {"old_items"}, {"main.items", "items"}} {
+		if content, err := database.ExportSchemaCache(t.Context(), identity, tables); !errors.Is(err, ErrInvalidQuery) || content != nil {
+			t.Errorf("局部关系 %v 被导出：%s，%v", tables, content, err)
 		}
 	}
 	content, err := database.ExportSchemaCache(t.Context(), identity, []string{"main.items"})
