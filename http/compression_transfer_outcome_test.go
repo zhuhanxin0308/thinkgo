@@ -1,7 +1,10 @@
 package http
 
 import (
+	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -154,5 +157,67 @@ func TestCommitHookCannotAbortOwningCompressor(t *testing.T) {
 	body, err := io.ReadAll(reader)
 	if err != nil || string(body) != first+last {
 		t.Fatalf("gzip 正文或尾部损坏：正文=%q，错误=%v", body, err)
+	}
+}
+
+// 原编码和验证信息可以通过 Header 映射直接设置，字段名大小写不能改变协商。
+func TestCompressionNegotiatesNoncanonicalVerifiedCoding(t *testing.T) {
+	var encoded bytes.Buffer
+	compressor := gzip.NewWriter(&encoded)
+	if _, err := io.WriteString(compressor, "已编码的原表示"); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(encoded.Bytes())
+	digest := "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
+	for _, accept := range []string{"gzip, identity;q=0", "br, identity;q=0"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", accept)
+		writer := NewCompressionResponseWriter(rec, req, 1, nil)
+		writer.Header()["content-encoding"] = []string{"gzip"}
+		writer.Header()["content-digest"] = []string{digest}
+		writer.Header()["trailer"] = []string{"Repr-Digest"}
+		if _, err := writer.Write(encoded.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if accept == "gzip, identity;q=0" {
+			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), encoded.Bytes()) {
+				t.Fatalf("客户端接受的原表示被替换：状态=%d，长度=%d", rec.Code, rec.Body.Len())
+			}
+		} else if rec.Code != http.StatusNotAcceptable || rec.Body.Len() != 0 || len(rec.Result().Header["trailer"]) != 0 || len(rec.Result().Header["content-encoding"]) != 0 {
+			t.Fatalf("空 406 仍携带原表示字段：%v", rec.Result().Header)
+		}
+	}
+}
+
+// 内层仍在缓冲时，对公开外层的重置也应撤销整条链的状态和实体。
+func TestNestedCompressionResetUsesPhysicalBoundary(t *testing.T) {
+	const original, replacement = "初稿", "定稿"
+	rec := httptest.NewRecorder()
+	tracker := newStatusTrackingResponseWriter(rec)
+	inner := NewCompressionResponseWriter(tracker, nil, len(original)+len(replacement)+1, nil)
+	outer := NewCompressionResponseWriter(reviewSliceWriter{ResponseWriter: reviewSliceWriter{ResponseWriter: inner}}, nil, 1, nil)
+	outer.WriteHeader(http.StatusCreated)
+	if _, err := io.WriteString(outer, original); err != nil {
+		t.Fatal(err)
+	}
+	if tracker.Written() || !outer.ResetUncommitted() {
+		t.Fatal("尚未物理提交的初稿无法撤回")
+	}
+	outer.WriteHeader(http.StatusAccepted)
+	if _, err := io.WriteString(outer, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(outer.Close(), inner.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusAccepted || rec.Body.String() != replacement || outer.ResetUncommitted() {
+		t.Fatalf("重置后的最终响应错误：%d %q", rec.Code, rec.Body.String())
 	}
 }
