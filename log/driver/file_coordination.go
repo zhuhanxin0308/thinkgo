@@ -11,7 +11,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
-func withLogDirectoryLock(path string, expected os.FileInfo, operation func() error) (result error) {
+func withLogDirectoryLock(path string, expected os.FileInfo, operation func(*os.File) error) (result error) {
 	directory, err := openLogDirectory(path)
 	if err != nil {
 		return err
@@ -29,7 +29,7 @@ func withLogDirectoryLock(path string, expected os.FileInfo, operation func() er
 		if _, err := verifyLogDirectory(path, directory, expected); err != nil {
 			return err
 		}
-		return operation()
+		return operation(directory)
 	})
 }
 

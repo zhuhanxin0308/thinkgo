@@ -62,7 +62,7 @@ func TestSharedLogPeer(t *testing.T) {
 			t.Fatal(err)
 		}
 		if write.HoldDirectory {
-			err := withLogDirectoryLock(directory, nil, func() error {
+			err := withLogDirectoryLock(directory, nil, func(*os.File) error {
 				if err := out.Encode("持有目录锁"); err != nil {
 					return err
 				}

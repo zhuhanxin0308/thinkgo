@@ -13,6 +13,121 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
+func TestFileTotalSizeReclaimsIdleSegmentAfterSameFileBatch(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	entry := &log.LogEntry{Time: now, Level: "info", Message: "累计容量"}
+	line := entry.FormatEntry() + "\n"
+	const linesAtLimit = 4
+	old := writeTestLogFile(t, dir, now.AddDate(0, 0, -1), "", 2*len(line))
+	file, err := NewFileWithOptions(dir, FileOptions{MaxTotalSize: int64(linesAtLimit * len(line))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	for range 2 {
+		if err := file.WriteEntry(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("目录恰好达到总额时应保留旧段: %v", err)
+	}
+	if err := file.SaveEntries([]*log.LogEntry{entry, entry}); err != nil {
+		t.Fatalf("回收旧段足以容纳完整批次: %v", err)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("目录合计超额后应立即回收旧段: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, now.Format(time.DateOnly)+".log"))
+	if err != nil || string(data) != strings.Repeat(line, linesAtLimit) {
+		t.Fatalf("应保留活动段完整批次，实际 %q，错误 %v", data, err)
+	}
+}
+
+func TestFileTotalSizeAccountsForPeerAppendsToAnotherDate(t *testing.T) {
+	dir := t.TempDir()
+	fresh := sharedLogWrite{Time: time.Now().UTC(), Message: "跨进程追加"}
+	old := fresh
+	old.Time = old.Time.AddDate(0, 0, -1)
+	line := fresh.entry().FormatEntry() + "\n"
+	const linesAtLimit = 3
+	options := FileOptions{MaxTotalSize: int64(linesAtLimit * len(line))}
+	file, err := NewFileWithOptions(dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	if err := fresh.appendTo(file); err != nil {
+		t.Fatal(err)
+	}
+	peer := startSharedLogPeer(t, dir, options)
+	if message := peer.write(t, old); message != "" {
+		t.Fatal(message)
+	}
+	// 两个进程各追加一条。目录锁内先写的进程恰好达到上限，后写的进程必须报告容量错误。
+	localResult := make(chan error, 1)
+	go func() { localResult <- fresh.appendTo(file) }()
+	peerMessage := peer.write(t, old)
+	localErr := <-localResult
+	if (localErr == nil) == (peerMessage == "") {
+		t.Fatalf("应有且仅有一次写入报告超额，本进程 %v，子进程 %q", localErr, peerMessage)
+	}
+	message := peerMessage
+	if localErr != nil {
+		message = localErr.Error()
+	}
+	if !strings.Contains(message, "当前日志总容量") || !strings.Contains(message, "无可清理文件") {
+		t.Fatalf("两段均在使用时应明确报告容量错误: %s", message)
+	}
+	oldPath := filepath.Join(dir, old.Time.Format(time.DateOnly)+".log")
+	freshPath := filepath.Join(dir, fresh.Time.Format(time.DateOnly)+".log")
+	for name, want := range map[string]string{oldPath: old.entry().FormatEntry() + "\n", freshPath: line} {
+		data, err := os.ReadFile(name)
+		if err != nil || string(data) != strings.Repeat(want, 2) {
+			t.Fatalf("活动段 %s 中应保留两条完整记录，实际 %q，错误 %v", name, data, err)
+		}
+	}
+	peer.kill(t)
+	if err := fresh.appendTo(file); err != nil {
+		t.Fatalf("另一个活动段已释放后应重试并恢复写入: %v", err)
+	}
+	if _, err := os.Stat(oldPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("进程退出后应回收旧段: %v", err)
+	}
+	data, err := os.ReadFile(freshPath)
+	if err != nil || string(data) != strings.Repeat(line, linesAtLimit) {
+		t.Fatalf("恢复后应保留全部三条当前日志，实际 %q，错误 %v", data, err)
+	}
+}
+
+func TestFileTotalSizeIncludesSegmentsBeyondFirstDirectoryRead(t *testing.T) {
+	const oldSegments = 80
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -1)
+	for index := 1; index <= oldSegments; index++ {
+		writeTestLogFile(t, dir, old, "_"+strconv.Itoa(index), 1)
+	}
+	entry := &log.LogEntry{Time: now, Level: "info", Message: "目录分页"}
+	lineSize := len(entry.FormatEntry()) + 1
+	// 第二次追加使总额恰好超过一字节，必须遍历足够多的段才会发现。
+	file, err := NewFileWithOptions(dir, FileOptions{MaxTotalSize: int64(2*lineSize + oldSegments - 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	for range 2 {
+		if err := file.WriteEntry(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := file.managedLogFilesLocked(time.UTC)
+	if err != nil || len(files) != oldSegments {
+		t.Fatalf("应只回收一个占用一字节的旧段，剩余 %d 个文件，错误 %v", len(files), err)
+	}
+}
+
 func TestFileActiveSegmentOverTotalSizeDuringCleanupInterval(t *testing.T) {
 	for _, test := range []struct {
 		name    string

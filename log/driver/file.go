@@ -209,7 +209,7 @@ func (d *File) withDirectoryWrite(write func() error) error {
 	if err := d.ensureDir(); err != nil {
 		return err
 	}
-	return withLogDirectoryLock(d.path, d.directoryIdentity, func() error {
+	return withLogDirectoryLock(d.path, d.directoryIdentity, func(directory *os.File) error {
 		if err := d.refreshCurrentLocked(); err != nil {
 			return err
 		}
@@ -219,7 +219,7 @@ func (d *File) withDirectoryWrite(write func() error) error {
 		if err := d.currentFile.Sync(); err != nil {
 			return errors.Join(err, d.closeCurrentLocked())
 		}
-		return d.maybeCleanupLocked(d.now())
+		return d.maybeCleanupLocked(directory, d.now())
 	})
 }
 
@@ -255,7 +255,7 @@ func (d *File) Close() error {
 		return d.closeCurrentLocked()
 	}
 	closed := false
-	err := withLogDirectoryLock(d.path, d.directoryIdentity, func() error {
+	err := withLogDirectoryLock(d.path, d.directoryIdentity, func(*os.File) error {
 		closed = true
 		return d.closeCurrentLocked()
 	})
@@ -447,11 +447,17 @@ func isLogFileForDate(filename string, date string) bool {
 	return base == date || strings.HasPrefix(base, date+"_")
 }
 
-func (d *File) maybeCleanupLocked(now time.Time) error {
-	// 目录锁内已同步的活动文件若单独超过总上限，本次就必须执行容量治理。
+func (d *File) maybeCleanupLocked(directory *os.File, now time.Time) error {
 	if d.currentSize <= d.maxTotalSize && !d.lastCleanupTime.IsZero() &&
 		!now.Before(d.lastCleanupTime) && now.Sub(d.lastCleanupTime) < fileCleanupInterval {
-		return nil
+		over, err := d.exceedsTotalSizeLocked(directory, now.Location())
+		if err != nil {
+			d.lastCleanupTime = time.Time{}
+			return err
+		}
+		if !over {
+			return nil
+		}
 	}
 	d.lastCleanupTime = now
 	if err := d.cleanupLocked(now); err != nil {
@@ -459,6 +465,38 @@ func (d *File) maybeCleanupLocked(now time.Time) error {
 		return err
 	}
 	return nil
+}
+
+// 周期清理的间隔内只核算容量。其他进程也能追加不同的活动段，须在目录锁内读取其实际大小。
+func (d *File) exceedsTotalSizeLocked(directory *os.File, location *time.Location) (bool, error) {
+	current := filepath.Base(d.currentName)
+	remaining := d.maxTotalSize - d.currentSize
+	const entriesPerRead = 64
+	for {
+		entries, err := directory.ReadDir(entriesPerRead)
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		for _, entry := range entries {
+			if entry.Name() == current {
+				continue
+			}
+			_, info, err := d.managedLogEntryInfo(entry, location)
+			if err != nil {
+				return false, err
+			}
+			if info == nil {
+				continue
+			}
+			if info.Size() > remaining {
+				return true, nil
+			}
+			remaining -= info.Size()
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+	}
 }
 
 func (d *File) cleanupLocked(now time.Time) error {
@@ -544,27 +582,15 @@ func (d *File) managedLogFilesLocked(location *time.Location) ([]managedLogFile,
 	}
 	files := make([]managedLogFile, 0, len(entries))
 	for _, entry := range entries {
-		date, managed := parseManagedLogName(entry.Name(), location)
-		if entry.IsDir() || !managed {
-			continue
-		}
-		info, err := entry.Info()
+		date, info, err := d.managedLogEntryInfo(entry, location)
 		if err != nil {
 			return nil, err
 		}
-		if !info.Mode().IsRegular() {
+		if info == nil {
 			continue
 		}
-		path := filepath.Join(d.path, entry.Name())
-		if runtime.GOOS == "windows" {
-			// 部分 Windows 卷的目录项会按路径延迟获取文件编号，清理快照须当场保存句柄身份。
-			info, err = logFileSnapshot(path)
-			if err != nil {
-				return nil, err
-			}
-		}
 		files = append(files, managedLogFile{
-			path: path, name: entry.Name(), date: date, info: info,
+			path: filepath.Join(d.path, entry.Name()), name: entry.Name(), date: date, info: info,
 		})
 	}
 	sort.Slice(files, func(left, right int) bool {
@@ -577,6 +603,22 @@ func (d *File) managedLogFilesLocked(location *time.Location) ([]managedLogFile,
 		return files[left].date.Before(files[right].date)
 	})
 	return files, nil
+}
+
+func (d *File) managedLogEntryInfo(entry os.DirEntry, location *time.Location) (time.Time, os.FileInfo, error) {
+	date, managed := parseManagedLogName(entry.Name(), location)
+	if !managed || !entry.Type().IsRegular() {
+		return time.Time{}, nil, nil
+	}
+	info, err := entry.Info()
+	if err != nil || !info.Mode().IsRegular() {
+		return time.Time{}, nil, err
+	}
+	if runtime.GOOS == "windows" {
+		// 用实际句柄同时确认活动段的当前大小和可供后续安全清理的文件身份。
+		info, err = logFileSnapshot(filepath.Join(d.path, entry.Name()))
+	}
+	return date, info, err
 }
 
 func logFileSnapshot(path string) (info os.FileInfo, result error) {

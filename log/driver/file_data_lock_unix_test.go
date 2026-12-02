@@ -31,7 +31,7 @@ func TestActiveLogDoesNotLockDataOrDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	err = withLogDirectoryLock(directory, nil, func() error {
+	err = withLogDirectoryLock(directory, nil, func(*os.File) error {
 		for _, candidate := range []*os.File{data, dir} {
 			if err := winfile.Flock(candidate, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 				t.Errorf("协调协议占用了日志或目录的内核锁: %s: %v", candidate.Name(), err)
