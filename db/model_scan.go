@@ -18,7 +18,7 @@ func (mq *ModelQuery) Find(target any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	row, raw, err := mq.findRecordRow()
+	row, raw, err := mq.findRecordRow(metadata.modelPath != nil)
 	if err != nil {
 		return false, err
 	}
@@ -56,7 +56,7 @@ func (mq *ModelQuery) Select(target any) error {
 	if err != nil {
 		return err
 	}
-	rows, rawRows, err := mq.selectRecordRows()
+	rows, rawRows, err := mq.selectRecordRows(metadata.modelPath != nil)
 	if err != nil {
 		return err
 	}
