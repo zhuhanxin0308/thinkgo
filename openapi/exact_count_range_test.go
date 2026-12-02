@@ -158,3 +158,46 @@ func TestExactCountDynamicScopeSelectsOuterUnsignedLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 共享组件在不同样本位置可以有不同的适用性；扩展、未引用的定义与缺失的属性不触发交接。
+func TestCountDispatchFollowsSampleAndReferences(t *testing.T) {
+	const limit = `{"maxLength":9223372036854775808}`
+	const ref = `{"$ref":"#/components/schemas/Label"}`
+	for _, tc := range []struct {
+		name, schema, sample string
+		want                 bool
+	}{
+		{"扩展数据", `{"x-example":` + limit + `}`, `"字"`, false},
+		{"闲置资源", `{"$defs":{"note":` + limit + `}}`, `"字"`, false},
+		{"普通集合上限不适用于字符串", `{"maxItems":9223372036854775808}`, `"字"`, false},
+		{"无匹配规则", `{"minContains":9223372036854775808}`, `["字"]`, false},
+		{"缺少可选引用", `{"properties":{"note":` + ref + `}}`, `{"id":"甲"}`, false},
+		{"引用另一个属性", `{"properties":{"first":` + ref + `,"last":` + ref + `}}`, `{"first":null,"last":"字"}`, true},
+		{"数组前缀", `{"prefixItems":[` + ref + `]}`, `["字"]`, true},
+		{"数组后项", `{"items":` + ref + `}`, `["字"]`, true},
+		{"旧方言元组", `{"items":[true],"additionalItems":` + ref + `}`, `[true,"字"]`, true},
+		{"未求值项", `{"unevaluatedItems":` + ref + `}`, `["字"]`, true},
+		{"匹配项", `{"contains":` + ref + `}`, `["字"]`, true},
+		{"属性名", `{"propertyNames":` + ref + `}`, `{"字":null}`, true},
+		{"匹配属性", `{"patternProperties":{"^注":` + ref + `}}`, `{"注释":"字"}`, true},
+		{"未匹配属性", `{"patternProperties":{"^注":` + ref + `}}`, `{"其他":"字"}`, false},
+		{"附加属性", `{"additionalProperties":` + ref + `}`, `{"其他":"字"}`, true},
+		{"求值属性", `{"unevaluatedProperties":` + ref + `}`, `{"其他":"字"}`, true},
+		{"依赖条件", `{"dependentSchemas":{"note":{"propertyNames":` + ref + `}}}`, `{"note":false}`, true},
+		{"组合分支", `{"allOf":[{"anyOf":[{"not":` + ref + `}]}]}`, `"字"`, true},
+		{"条件分支", `{"if":true,"then":` + ref + `}`, `"字"`, true},
+		{"动态引用", `{"$defs":{"note":` + limit + `},"$dynamicRef":"#/$defs/note"}`, `"字"`, true},
+		{"引用扩展中的实体", `{"x-note":` + limit + `,"$dynamicRef":"#/x-note"}`, `"字"`, true},
+		{"动态引用未访问的扩展", `{"x-note":` + limit + `,"$defs":{"used":true},"$dynamicRef":"#/$defs/used"}`, `"字"`, false},
+		{"循环组件的有限样本", `{"$ref":"#/components/schemas/Node"}`, `{"next":{"note":"字"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := exactBridgeTestValue(t, `{"components":{"schemas":{"Label":`+limit+`,"Node":{"properties":{"note":`+ref+`,"next":{"$ref":"#/components/schemas/Node"}}},"Root":`+tc.schema+`}}}`).(map[string]any)
+			p := exactDocumentPlan{source: source, compilers: make(map[exactSchemaMode]*exactSchemaCompiler)}
+			root := (wireLocation{value: source}).atPointer("/components/schemas/Root")
+			if got := p.hasApplicableCount(root, exactBridgeTestValue(t, tc.sample)); got != tc.want {
+				t.Fatalf("分派结果为 %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -40,11 +41,13 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 	if err != nil {
 		return err
 	}
-	if !needsExact {
+	// 64 位上仅当已有浮点预筛命中时才可能发生计数损失；32 位还须识别能被浮点精确表示的宽计数。
+	counts := (needsExact || strconv.IntSize == 32) && containsExactCount(source)
+	if !needsExact && !counts {
 		return document.Validate(ctx, openapi3.EnableMultiError())
 	}
 	plan := exactDocumentPlan{
-		ctx: ctx, source: source, seen: make(map[exactDocumentVisit]bool),
+		ctx: ctx, source: source, seen: make(map[exactDocumentVisit]bool), counts: counts,
 		compilers: make(map[exactSchemaMode]*exactSchemaCompiler), schemaRisk: make(map[*openapi3.Schema]bool),
 	}
 	if err := plan.collect(document); err != nil {
@@ -153,6 +156,7 @@ type exactDocumentPlan struct {
 	seen         map[exactDocumentVisit]bool
 	muteSamples  []func(bool)
 	precise      bool
+	counts       bool
 	groups       []*exactSampleGroup
 	group        *exactSampleGroup
 	path         string
@@ -281,13 +285,16 @@ func (p *exactDocumentPlan) needsExactInstance(schema *openapi3.Schema, loc wire
 	if needsExactOpenAPINumbers(value) {
 		return true
 	}
+	if p.counts && p.hasApplicableCount(loc, value) {
+		return true
+	}
 	if !hasInstanceNumber(value) {
 		return false
 	}
 	if known, ok := p.schemaRisk[schema]; ok {
 		return known
 	}
-	risk := p.hasRiskySchemaNumber(schemaObject(loc.value), make(map[string]bool))
+	risk := p.anySchema(schemaObject(loc.value), make(map[string]bool), hasRiskyNumberKeyword)
 	p.schemaRisk[schema] = risk
 	return risk
 }
@@ -312,10 +319,7 @@ func hasInstanceNumber(value any) bool {
 	return false
 }
 
-func (p *exactDocumentPlan) hasRiskySchemaNumber(schema map[string]any, seen map[string]bool) bool {
-	if schema == nil {
-		return false
-	}
+func hasRiskyNumberKeyword(schema map[string]any) bool {
 	if schema["$dynamicRef"] != nil || schema["$recursiveRef"] != nil {
 		// 动态目标由编译器根据资源作用域选择，不能仅凭当前静态位置排除数值断言。
 		return true
@@ -325,16 +329,26 @@ func (p *exactDocumentPlan) hasRiskySchemaNumber(schema map[string]any, seen map
 			return true
 		}
 	}
+	return false
+}
+
+func (p *exactDocumentPlan) anySchema(schema map[string]any, seen map[string]bool, match func(map[string]any) bool) bool {
+	if schema == nil {
+		return false
+	}
+	if match(schema) {
+		return true
+	}
 	if ref, ok := schema["$ref"].(string); ok && !seen[ref] {
 		seen[ref] = true
-		if target, err := p.dereference(wireLocation{value: schema}); err == nil && p.hasRiskySchemaNumber(schemaObject(target.value), seen) {
+		if target, err := p.dereference(wireLocation{value: schema}); err == nil && p.anySchema(schemaObject(target.value), seen, match) {
 			return true
 		}
 	}
 	found := false
 	visitSchemaChildren(schema, func(child any) {
 		if !found {
-			found = p.hasRiskySchemaNumber(schemaObject(child), seen)
+			found = p.anySchema(schemaObject(child), seen, match)
 		}
 	})
 	return found

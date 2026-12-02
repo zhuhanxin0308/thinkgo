@@ -44,18 +44,31 @@ func wideSchemaCount(value any) bool {
 	return len(digits) > width || len(digits) == width && digits > limit[:width]
 }
 
+// int 范围内的计数也可能在原生校验器转换成 float64 再写回十进制时发生舍入。
+func needsExactCount(value any) bool {
+	n, ok := value.(json.Number)
+	if !ok {
+		return false
+	}
+	if wideSchemaCount(n) {
+		return true
+	}
+	f, err := n.Float64()
+	return err == nil && f >= firstFloat64IntegerWithGaps && !numberRoundTrips(n, f)
+}
+
 // 预筛只决定是否需要观察编译队列；注解、默认值或属性名不会因此成为断言。
-func containsWideSchemaCount(value any) bool {
+func containsExactCount(value any) bool {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
-			if schemaCountFields[key] != nil && wideSchemaCount(child) || containsWideSchemaCount(child) {
+			if schemaCountFields[key] != nil && needsExactCount(child) || containsExactCount(child) {
 				return true
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if containsWideSchemaCount(child) {
+			if containsExactCount(child) {
 				return true
 			}
 		}
@@ -66,7 +79,7 @@ func containsWideSchemaCount(value any) bool {
 type exactCountLocation struct{ resource, keyword string }
 
 func (c *exactSchemaCompiler) countVocabulary(sources exactCompilerSources) *jsonschema.Vocabulary {
-	if !containsWideSchemaCount(c.document) {
+	if !containsExactCount(c.document) {
 		return nil
 	}
 	return &jsonschema.Vocabulary{
@@ -75,7 +88,7 @@ func (c *exactSchemaCompiler) countVocabulary(sources exactCompilerSources) *jso
 			for key, value := range sources.original(object) {
 				field := schemaCountFields[key]
 				original, ok := value.(json.Number)
-				if field == nil || !ok || !wideSchemaCount(original) {
+				if field == nil || !ok || !needsExactCount(original) {
 					continue
 				}
 				schema := ctx.Enqueue(nil)
@@ -83,9 +96,12 @@ func (c *exactSchemaCompiler) countVocabulary(sources exactCompilerSources) *jso
 				if limit == nil {
 					continue
 				}
+				c.hasCount = true
 				// 样本来自一份已编码的 JSON 文档，扣除引号或括号后，实际计数严格小于 MaxInt。
 				// 保留原比较位置，contains 仍只执行一次，并照常记录每个匹配项。
-				*limit = math.MaxInt
+				if wideSchemaCount(original) {
+					*limit = math.MaxInt
+				}
 				if strings.HasPrefix(key, "min") {
 					if c.countMinima == nil {
 						c.countMinima = make(map[exactCountLocation]json.Number)
@@ -101,6 +117,7 @@ func (c *exactSchemaCompiler) countVocabulary(sources exactCompilerSources) *jso
 type exactCompiledSchema struct {
 	*jsonschema.Schema
 	countMinima map[exactCountLocation]json.Number
+	hasCount    bool
 }
 
 func (s *exactCompiledSchema) Validate(value any) error {

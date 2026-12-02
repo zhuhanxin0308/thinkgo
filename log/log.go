@@ -522,8 +522,8 @@ func (l *Log) asyncFlushLoop() {
 	for {
 		select {
 		case flushed := <-l.flushCh:
-			channelClosed := l.flushPending(buffer, bufferSize)
-			buffer = make([]*LogEntry, 0, bufferSize)
+			var channelClosed bool
+			buffer, channelClosed = l.flushPending(buffer, bufferSize)
 			flushed <- struct{}{}
 			if channelClosed {
 				return
@@ -553,7 +553,7 @@ func (l *Log) asyncFlushLoop() {
 }
 
 // flushPending 固定接收屏障时的队列长度；后续生产者不会扩大本次排空窗口。
-func (l *Log) flushPending(buffer []*LogEntry, bufferSize int) bool {
+func (l *Log) flushPending(buffer []*LogEntry, bufferSize int) ([]*LogEntry, bool) {
 	channelClosed := false
 	for remaining := len(l.asyncCh); remaining > 0; remaining-- {
 		entry, ok := <-l.asyncCh
@@ -569,8 +569,10 @@ func (l *Log) flushPending(buffer []*LogEntry, bufferSize int) bool {
 	}
 	if len(buffer) > 0 {
 		l.flushToDrivers(buffer)
+		buffer = make([]*LogEntry, 0, bufferSize)
 	}
-	return channelClosed
+	// 只返回尚未交给驱动的空切片；空闲屏障继续使用同一缓冲区。
+	return buffer, channelClosed
 }
 
 func (l *Log) getBufferSize() int {

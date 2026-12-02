@@ -1,10 +1,35 @@
 package log
 
 import (
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestIdleFlushWorkerAllocations(t *testing.T) {
+	const largeBatch = 4096
+	const runs = 100
+	for _, size := range []int{NewLog().getBufferSize(), largeBatch} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			logger := NewLog()
+			defer closeTestLogger(t, logger)
+			if err := logger.SetBufferSize(size); err != nil {
+				t.Fatal(err)
+			}
+			logger.ensureAsyncStarted()
+			// 复用屏障确认通道，将公开 Flush 的通道分配排除在后台缓冲区测量之外。
+			ack := make(chan struct{}, 1)
+			allocations := testing.AllocsPerRun(runs, func() {
+				logger.flushCh <- ack
+				<-ack
+			})
+			if allocations != 0 {
+				t.Fatalf("空闲刷盘每次分配 %g 次，期望复用空批次", allocations)
+			}
+		})
+	}
+}
 
 // TestLogAsyncFlush 检查未满批次的日志只在第一个刷盘周期到达时交给驱动。
 func TestLogAsyncFlush(t *testing.T) {
@@ -92,7 +117,7 @@ func TestFlushPendingHasFiniteWindowAndBatches(t *testing.T) {
 	for index := 0; index < accepted; index++ {
 		logger.asyncCh <- &LogEntry{Message: "屏障前日志"}
 	}
-	if logger.flushPending(nil, batchSize) {
+	if _, closed := logger.flushPending(nil, batchSize); closed {
 		t.Fatal("正常队列误判为已关闭")
 	}
 	if len(driver.counts) != 2 || driver.counts[0] != batchSize || driver.counts[1] != batchSize {
