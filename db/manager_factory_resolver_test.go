@@ -266,3 +266,69 @@ func TestFactoryResolverGoexitAndClose(t *testing.T) {
 		})
 	}
 }
+
+// 即使唯一等待者已离开，管理器也要回收随后才连同错误返回的候选，并保留真实关闭错误。
+func TestCanceledFactoryDependencyDiscardsFailedCandidate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewManager("parent")
+		closeErr := errors.New("驱动关闭失败")
+		backend := &lifecycleConnection{closeErr: closeErr}
+		factoryErr := errors.New("候选验证失败")
+		started, release := make(chan struct{}), make(chan struct{})
+		if err := manager.RegisterFactory("leaf", func() (*DB, error) {
+			close(started)
+			<-release
+			return NewDB(backend), factoryErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := manager.RegisterFactoryWithResolver("parent", func(resolve ConnectionResolver) (*DB, error) {
+			return resolve(ctx, "leaf")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		parent := make(chan error, 1)
+		go func() { _, err := manager.Default(); parent <- err }()
+		<-started
+		cancel()
+		if err := <-parent; !errors.Is(err, context.Canceled) {
+			t.Fatalf("冷依赖的首次请求无法取消：%v", err)
+		}
+		close(release)
+		synctest.Wait()
+		if got := backend.closedTimes(); got != 1 {
+			t.Errorf("无人继续等待时，失败候选关闭了 %d 次", got)
+		}
+		if err := manager.Close(); !errors.Is(err, closeErr) {
+			t.Fatalf("关闭阶段丢失了候选清理错误：%v", err)
+		}
+	})
+}
+
+func TestFactoryErrorLeavesManagedDependencyUsable(t *testing.T) {
+	manager := NewManager("broken")
+	backend := &identityCountingConnection{id: NewConnectionID("managed")}
+	dependency := NewDB(backend)
+	if err := manager.Add("healthy", dependency); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("上层工厂失败")
+	if err := manager.RegisterFactoryWithResolver("broken", func(resolve ConnectionResolver) (*DB, error) {
+		existing, err := resolve(context.Background(), "healthy")
+		return existing, errors.Join(err, failure)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := manager.Default()
+	if got != nil || !errors.Is(err, failure) {
+		t.Fatalf("失败的工厂发布了连接：%p %v", got, err)
+	}
+	if err := dependency.WithConnection(func(Connection) error { return nil }); err != nil || backend.closeCalls.Load() != 0 {
+		t.Fatalf("失败工厂提前关闭了托管依赖：%v", err)
+	}
+	if err := manager.Close(); err != nil || backend.closeCalls.Load() != 1 {
+		t.Fatalf("托管连接未正确关闭：%v", err)
+	}
+}
