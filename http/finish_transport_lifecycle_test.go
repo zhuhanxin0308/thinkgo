@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ func TestFinishTransportAfterTermination(t *testing.T) {
 						panic("终结回调失败")
 					}
 					writer.Header().Set("ETag", tag)
+					if test.wantStatus == http.StatusNotAcceptable {
+						panic("终结回调失败")
+					}
 				},
 			)
 			_, err := mustHTTPRoute(t, app).Get("/result", func() *fwcontext.Response {
@@ -82,6 +86,8 @@ func TestFinishTransportWithPendingTermination(t *testing.T) {
 		t.Run(encoding, func(t *testing.T) {
 			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": 1})
 			release := make(chan struct{})
+			writer := &pendingTerminationWriter{ResponseRecorder: httptest.NewRecorder()}
+			started := make(chan struct{})
 			t.Cleanup(func() {
 				close(release)
 				wait, cancel := context.WithTimeout(context.Background(), protocolTestTimeout)
@@ -94,7 +100,11 @@ func TestFinishTransportWithPendingTermination(t *testing.T) {
 				func(request *fwcontext.Request, next func(*fwcontext.Request) *fwcontext.Response) *fwcontext.Response {
 					return next(request)
 				},
-				func(*fwcontext.Request, *fwcontext.Response) { <-release },
+				func(*fwcontext.Request, *fwcontext.Response) {
+					writer.pending.Store(true)
+					close(started)
+					<-release
+				},
 			)
 			if _, err := mustHTTPRoute(t, app).Get("/result", func() string { return "response" }); err != nil {
 				t.Fatal(err)
@@ -106,13 +116,33 @@ func TestFinishTransportWithPendingTermination(t *testing.T) {
 			host.srvConf.RequestEndTimeout = 20 * time.Millisecond
 			request := httptest.NewRequest(http.MethodGet, "/result", nil)
 			request.Header.Set("Accept-Encoding", encoding)
-			response := httptest.NewRecorder()
-			recovered := serveTerminalTransport(host, response, request)
+			recovered := serveTerminalTransport(host, writer, request)
+			select {
+			case <-started:
+			case <-time.After(protocolTestTimeout):
+				t.Fatal("终结回调没有进入等待")
+			}
 			if encoding == "gzip" && recovered != http.ErrAbortHandler || encoding == "identity" && recovered != nil {
 				t.Fatalf("监督超时后的传输决定错误：%v", recovered)
 			}
+			if writer.reads.Load() != 0 {
+				t.Fatal("终结回调尚未完成，宿主已读取底层 Header")
+			}
 		})
 	}
+}
+
+type pendingTerminationWriter struct {
+	*httptest.ResponseRecorder
+	pending atomic.Bool
+	reads   atomic.Int32
+}
+
+func (writer *pendingTerminationWriter) Header() http.Header {
+	if writer.pending.Load() {
+		writer.reads.Add(1)
+	}
+	return writer.ResponseRecorder.Header()
 }
 
 func serveTerminalTransport(handler *Http, writer http.ResponseWriter, request *http.Request) (recovered any) {
