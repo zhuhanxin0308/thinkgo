@@ -597,6 +597,11 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	if !state.statusWriter.Hijacked() && !state.abortResponse {
 		state.statusWriter.CommitEmpty()
 	}
+	if err := state.statusWriter.finalTransportError(); err != nil {
+		// 已物理提交的失败页短写或完整性错误都必须让宿主中止本次传输。
+		state.abortResponse = true
+		requestErr = errors.Join(requestErr, err)
+	}
 	if commitErr := state.statusWriter.CommitError(); commitErr != nil && !errors.Is(requestErr, commitErr) {
 		// 压缩层可能到关闭时才提交响应头，此时才会看到钩子错误。
 		requestErr = errors.Join(requestErr, commitErr)

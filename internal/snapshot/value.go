@@ -116,6 +116,9 @@ func (copier *valueCopier) copyValue(value reflect.Value, depth int, deepest *in
 	}
 	*deepest = max(*deepest, depth)
 	typ := value.Type()
+	if valueHasIdentity(value) {
+		return reflect.Value{}, fmt.Errorf("%w: %s 含有锁或资源状态", ErrUnsupportedValue, typ)
+	}
 	switch value.Kind() {
 	case reflect.Interface:
 		if value.IsNil() {
@@ -239,9 +242,6 @@ func (copier *valueCopier) copyStruct(value reflect.Value, depth int, deepest *i
 	if typ == reflect.TypeFor[time.Time]() {
 		return value, nil
 	}
-	if structHasIdentity(typ) {
-		return reflect.Value{}, fmt.Errorf("%w: %s 含有锁或资源状态", ErrUnsupportedValue, typ)
-	}
 	result := reflect.New(typ).Elem()
 	hasPrivateFields := false
 	for index := range value.NumField() {
@@ -285,6 +285,9 @@ func (copier *valueCopier) checkImmutable(value reflect.Value, depth int, deepes
 		return fmt.Errorf("%w: 值嵌套过深", ErrUnsupportedValue)
 	}
 	*deepest = max(*deepest, depth)
+	if valueHasIdentity(value) {
+		return fmt.Errorf("%w: %s 含有锁或资源状态", ErrUnsupportedValue, value.Type())
+	}
 	switch value.Kind() {
 	case reflect.Bool, reflect.String,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -298,9 +301,6 @@ func (copier *valueCopier) checkImmutable(value reflect.Value, depth int, deepes
 	case reflect.Struct:
 		if value.Type() == reflect.TypeFor[time.Time]() {
 			return nil
-		}
-		if structHasIdentity(value.Type()) {
-			return fmt.Errorf("%w: %s 含有锁或资源状态", ErrUnsupportedValue, value.Type())
 		}
 		for index := range value.NumField() {
 			if err := copier.checkImmutableChild(value.Field(index), depth+1, deepest); err != nil {
@@ -322,9 +322,18 @@ func (copier *valueCopier) checkImmutable(value reflect.Value, depth int, deepes
 	return nil
 }
 
-func structHasIdentity(typ reflect.Type) bool {
+func valueHasIdentity(value reflect.Value) bool {
+	typ := value.Type()
+	// 非命名基础类型不能声明方法；匿名结构体仍可能通过嵌入字段取得资源方法。
+	if typ.PkgPath() == "" && typ.Kind() != reflect.Struct {
+		return false
+	}
+	// 保留公开 typed nil 的空值语义；指针与接口仍沿原路径递归检查实际内容。
+	if (value.Kind() == reflect.Map || value.Kind() == reflect.Slice) && value.IsNil() {
+		return false
+	}
 	pointer := reflect.PointerTo(typ)
-	// 原子类型的 noCopy 标记也实现 Locker 接口，锁和资源对象不能复制。
+	// *T 的方法集包含 T 的方法；命名标量、数组和容器也可能代表外部资源。
 	return pointer.Implements(reflect.TypeFor[sync.Locker]()) || pointer.Implements(reflect.TypeFor[io.Closer]())
 }
 

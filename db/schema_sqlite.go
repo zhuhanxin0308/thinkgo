@@ -11,14 +11,10 @@ import (
 
 // readSQLiteSchemaRows 在同一事务快照读取列、主键索引和建表声明，避免元数据跨迁移拼接。
 // 直接 PRAGMA 不会被同名业务表遮蔽；生成列仍可见，虚拟表隐藏参数列不进入结果。
-// nil 表示原始目录确实没有字段；存在但全部隐藏的字段返回非 nil 空切片。
 func (connection *SQLConnection) readSQLiteSchemaRows(ctx context.Context, transaction *sql.Tx, namespace, name string) ([]map[string]interface{}, error) {
 	columns, err := connection.querySQLiteSchemaRows(ctx, transaction, sqliteSchemaPragma(namespace, "table_xinfo", name))
 	if err != nil {
 		return nil, err
-	}
-	if len(columns) == 0 {
-		return nil, nil
 	}
 	var ddl sql.NullString
 	var rootPage int64

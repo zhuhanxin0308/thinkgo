@@ -430,6 +430,7 @@ func (c *Cache) Remember(key string, ttl time.Duration, callback func() (interfa
 
 // RememberContext 合并并发加载。只要仍有调用方等待，框架的二次读取和写回就继续。
 // 回调在首个调用者的协程运行，其返回的错误会传给仍在等待的调用方。
+// 成功结果与回调原值、存储值及其他调用者隔离；无法安全复制的值在写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Duration, callback func() (interface{}, error)) (interface{}, error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
@@ -447,15 +448,15 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	c.state.storesMu.RLock()
 	rememberNamespace := c.state.rememberNamespaces[c.storeName]
 	c.state.storesMu.RUnlock()
 	callKey := rememberNamespace + "\x00" + key
-	return c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
+	value, err := c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
 		if value, found, err := c.GetContext(call.activeContext(), key); err != nil || found {
-			return value, err
+			return copyRememberResult(value, err)
 		}
 		if err := call.activeContext().Err(); err != nil {
 			return nil, err
@@ -465,11 +466,16 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 			call.callbackFailed = true
 			return nil, err
 		}
-		if err = c.SetContext(call.activeContext(), key, value, ttl); err != nil {
+		private, stored, err := prepareRememberValue(value)
+		if err != nil {
 			return nil, err
 		}
-		return value, nil
+		if err = c.SetContext(call.activeContext(), key, stored, ttl); err != nil {
+			return nil, err
+		}
+		return private, nil
 	})
+	return copyRememberResult(value, err)
 }
 
 // RememberWithLock 在缓存未命中时使用驱动锁跨管理器合并加载；不支持锁的驱动会明确失败。
@@ -480,6 +486,7 @@ func (c *Cache) RememberWithLock(key string, ttl, lockTTL time.Duration, callbac
 }
 
 // RememberWithLockContext 在缓存未命中时支持可取消的分布式锁等待与写回。
+// 成功结果同样使用独立快照，不支持的值在租约保护写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lockTTL time.Duration, callback func() (interface{}, error)) (value interface{}, resultErr error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
@@ -494,7 +501,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	driver, releaseDriver, driverErr := c.driver()
 	if driverErr != nil {
@@ -564,7 +571,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	value, resultErr = callback()
 	if resultErr != nil {
@@ -573,6 +580,11 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if err := ctx.Err(); err != nil {
 		return value, err
 	}
+	private, stored, err := prepareRememberValue(value)
+	if err != nil {
+		return nil, err
+	}
+	value = private
 	if renewed, renewErr := lock.RenewContext(ctx, renewTTL); renewErr != nil || !renewed {
 		if renewErr != nil {
 			resultErr = renewErr
@@ -581,7 +593,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		}
 		return value, resultErr
 	}
-	if resultErr = c.commitRememberValue(ctx, key, value, ttl, lock); resultErr != nil {
+	if resultErr = c.commitRememberValue(ctx, key, stored, ttl, lock); resultErr != nil {
 		return nil, resultErr
 	}
 	return value, nil

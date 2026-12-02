@@ -62,43 +62,24 @@ func (connection *SQLConnection) getSQLiteSchemaInfo(ctx context.Context, table,
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	resolved, catalog, err := connection.resolveSQLiteSchema(ctx, transaction, namespace, name)
+	namespace, catalog, err := connection.resolveSQLiteSchema(ctx, transaction, namespace, name)
 	if err != nil {
 		return TableSchema{}, err
 	}
 	cacheKey := ""
-	if catalog && strings.EqualFold(resolved, "main") {
+	if catalog && strings.EqualFold(namespace, "main") {
 		cacheKey = sqliteSchemaCacheKey(name)
 	} else if persistent {
 		return TableSchema{}, fmt.Errorf("%w: SQLite 表 %q 未解析为 main 目录成员，不能导出结构缓存", ErrInvalidQuery, table)
 	}
-	read := func() ([]map[string]interface{}, error) {
-		rows, err := connection.readSQLiteSchemaRows(ctx, transaction, resolved, name)
+	return connection.readSchemaInfo(ctx, table, cacheKey, refresh, version, func() ([]map[string]interface{}, error) {
+		rows, err := connection.readSQLiteSchemaRows(ctx, transaction, namespace, name)
 		if err != nil {
 			return nil, err
 		}
 		// 快照正常结束后才能发布缓存，事务失败不能留下看似成功的新结构。
 		return rows, transaction.Commit()
-	}
-	if namespace == "" && !refresh && !catalog {
-		rows, err := read()
-		if err != nil {
-			return TableSchema{}, err
-		}
-		if err := ctx.Err(); err != nil {
-			return TableSchema{}, err
-		}
-		// 先排除连接局部虚拟关系，再保留重启后的离线缓存读取契约；此路径不发布结构。
-		if rows == nil {
-			if cached, found := connection.cachedSchemaInfo(table, sqliteSchemaCacheKey(name)); found {
-				return cached, nil
-			}
-		}
-		return connection.readSchemaInfo(ctx, table, "", refresh, version, func() ([]map[string]interface{}, error) {
-			return rows, nil
-		})
-	}
-	return connection.readSchemaInfo(ctx, table, cacheKey, refresh, version, read)
+	})
 }
 
 // 直接 PRAGMA 不会被同名业务表遮蔽；原生名称匹配也保留 sqlite_temp_master 等目录别名。

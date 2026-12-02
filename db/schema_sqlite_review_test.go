@@ -112,6 +112,7 @@ func TestSQLiteSchemaSyntheticRelationsRemainLocal(t *testing.T) {
 	const identity = "sqlite-synthetic-relations"
 	cache := schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: "sqlite", Tables: []TableSchema{
 		{Table: "main.pragma_table_info", Columns: []SchemaColumn{{Name: "wrong"}}},
+		{Table: "main.absent", Columns: []SchemaColumn{{Name: "stale"}}},
 	}}
 	content, err := json.Marshal(cache)
 	if err != nil {
@@ -131,6 +132,9 @@ func TestSQLiteSchemaSyntheticRelationsRemainLocal(t *testing.T) {
 	if !slices.Equal(names, []string{"cid", "name", "type", "notnull", "dflt_value", "pk"}) {
 		t.Fatalf("虚拟关系错误地消费了持久缓存：%+v", info)
 	}
+	if _, err := database.GetSchemaInfo(t.Context(), "absent", false); err == nil {
+		t.Fatal("真实关系不存在时仍从旧 main 缓存伪造结构")
+	}
 	for _, table := range []string{"pragma_table_info", "main.pragma_table_info"} {
 		if content, err := database.ExportSchemaCache(t.Context(), identity, []string{table}); !errors.Is(err, ErrInvalidQuery) || content != nil {
 			t.Errorf("连接局部虚拟关系 %s 被持久化：%s，%v", table, content, err)
@@ -144,54 +148,5 @@ func TestSQLiteSchemaSyntheticRelationsRemainLocal(t *testing.T) {
 		if content, err := database.ExportSchemaCache(t.Context(), identity, []string{table}); !errors.Is(err, ErrInvalidQuery) || content != nil {
 			t.Errorf("临时目录别名 %s 被持久化：%s，%v", table, content, err)
 		}
-	}
-}
-
-// 重启后允许读取已保存的主库结构，但真实局部关系、强制刷新和导出不能借用该缓存。
-func TestSQLiteSchemaOfflineCachePreservesScope(t *testing.T) {
-	database, raw := newModelScanSQLite(t)
-	const identity = "sqlite-offline-cache"
-	content, err := json.Marshal(schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: "sqlite", Tables: []TableSchema{
-		{Table: "main.absent", Columns: []SchemaColumn{{Name: "saved_value"}}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := database.LoadSchemaCache(content, identity); err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range []string{"absent", "ABSENT", "main.absent"} {
-		info, err := database.GetSchemaInfo(t.Context(), table, false)
-		if err != nil || info.Table != table || len(info.Columns) != 1 || info.Columns[0].Name != "saved_value" {
-			t.Errorf("未限定名称没有保留重启缓存契约：%s，%+v，%v", table, info, err)
-		}
-	}
-	if _, err := raw.Exec("ATTACH DATABASE ':memory:' AS archive"); err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range []string{"absent", "main.absent", "temp.absent", "archive.absent"} {
-		if _, err := database.GetSchemaInfo(t.Context(), table, true); err == nil {
-			t.Errorf("强制刷新 %s 隐藏了真实关系不存在的错误", table)
-		}
-		if _, err := database.ExportSchemaCache(t.Context(), identity, []string{table}); err == nil {
-			t.Errorf("不存在的关系 %s 借用旧缓存重新导出", table)
-		}
-	}
-	for _, table := range []string{"temp.absent", "archive.absent", "unknown.absent"} {
-		if _, err := database.GetSchemaInfo(t.Context(), table, false); err == nil {
-			t.Errorf("显式局部名称 %s 错误回退主库缓存", table)
-		}
-	}
-	if _, err := raw.Exec("CREATE TABLE archive.absent(attached_value TEXT)"); err != nil {
-		t.Fatal(err)
-	}
-	assertSQLiteResolvedColumns(t, database, raw, "absent", false, []string{"attached_value"})
-	if _, err := raw.Exec("CREATE TEMP TABLE absent(temporary_value TEXT)"); err != nil {
-		t.Fatal(err)
-	}
-	assertSQLiteResolvedColumns(t, database, raw, "absent", false, []string{"temporary_value"})
-	info, err := database.GetSchemaInfo(t.Context(), "main.absent", false)
-	if err != nil || len(info.Columns) != 1 || info.Columns[0].Name != "saved_value" {
-		t.Fatalf("读取局部关系污染了已保存的主库结构：%+v，%v", info, err)
 	}
 }
