@@ -22,11 +22,18 @@ func decodeOpenAPISnapshot[T any](data []byte, generated bool) (T, error) {
 	if err := decoder.Decode(&exact); err != nil {
 		return value, err
 	}
+	structure, counts, countErr := projectInlineCounts[T](exact)
+	if len(counts) != 0 {
+		var err error
+		if data, err = json.Marshal(structure); err != nil {
+			return value, err
+		}
+	}
 	if err := json.Unmarshal(data, &value); err != nil {
 		if !generated {
 			return value, err
 		}
-		structure, changed := loadableOpenAPINumbers(exact)
+		structure, changed := loadableOpenAPINumbers(structure)
 		if !changed {
 			return value, err
 		}
@@ -40,7 +47,10 @@ func decodeOpenAPISnapshot[T any](data []byte, generated bool) (T, error) {
 		}
 		value = fresh
 	}
-	restoreExactOpenAPILiterals(reflect.ValueOf(&value).Elem(), exact)
+	if countErr != nil {
+		return value, countErr
+	}
+	snapshotRestorer{counts: counts, literals: true}.restore(reflect.ValueOf(&value).Elem(), exact)
 	return value, nil
 }
 
@@ -56,13 +66,26 @@ func loadableOpenAPINumbers(value any) (any, bool) {
 
 // projectOpenAPINumbers 仅复制被改动的路径，保留来源 JSON 供输出和实例校验。
 func projectOpenAPINumbers(value any, number func(json.Number) (any, bool), object func(map[string]any, map[string]any)) (any, bool) {
-	switch v := value.(type) {
-	case json.Number:
+	if v, ok := value.(json.Number); ok {
 		return number(v)
+	}
+	projected, changed := projectJSONChildren(value, func(_ string, child any) (any, bool) {
+		return projectOpenAPINumbers(child, number, object)
+	})
+	if changed && object != nil {
+		if original, ok := value.(map[string]any); ok {
+			object(schemaObject(projected), original)
+		}
+	}
+	return projected, changed
+}
+
+func projectJSONChildren(value any, visit func(string, any) (any, bool)) (any, bool) {
+	switch v := value.(type) {
 	case map[string]any:
 		var replacement map[string]any
 		for key, child := range v {
-			if next, changed := projectOpenAPINumbers(child, number, object); changed {
+			if next, changed := visit(key, child); changed {
 				if replacement == nil {
 					replacement = maps.Clone(v)
 				}
@@ -70,15 +93,12 @@ func projectOpenAPINumbers(value any, number func(json.Number) (any, bool), obje
 			}
 		}
 		if replacement != nil {
-			if object != nil {
-				object(replacement, v)
-			}
 			return replacement, true
 		}
 	case []any:
 		var replacement []any
 		for i, child := range v {
-			if next, changed := projectOpenAPINumbers(child, number, object); changed {
+			if next, changed := visit("", child); changed {
 				if replacement == nil {
 					replacement = slices.Clone(v)
 				}
@@ -92,14 +112,19 @@ func projectOpenAPINumbers(value any, number func(json.Number) (any, bool), obje
 	return value, false
 }
 
-// restoreExactOpenAPILiterals 用精确 JSON 值恢复扩展、默认值和示例等非结构化字段。
-func restoreExactOpenAPILiterals(target reflect.Value, exact any) {
+// 注册时恢复扩展、默认值和示例；冻结时仅恢复经过投影的计数，保留文档库原生的样本类型。
+type snapshotRestorer struct {
+	counts   inlineCountFields
+	literals bool
+}
+
+func (r snapshotRestorer) restore(target reflect.Value, exact any) {
 	if exact == nil {
 		return
 	}
 	switch target.Kind() {
 	case reflect.Interface:
-		if target.Type().NumMethod() == 0 {
+		if r.literals && target.Type().NumMethod() == 0 {
 			target.Set(reflect.ValueOf(exact))
 		}
 	case reflect.Pointer:
@@ -109,29 +134,34 @@ func restoreExactOpenAPILiterals(target reflect.Value, exact any) {
 		// 这些类型以私有映射保留条目，Map 暴露可访问的条目值。
 		switch object := target.Interface().(type) {
 		case *openapi3.Responses:
-			restoreOpenAPILiteralMap(reflect.ValueOf(object.Map()), schemaObject(exact))
+			r.restoreMap(reflect.ValueOf(object.Map()), schemaObject(exact))
 		case interface {
 			Map() map[string]*openapi3.PathItem
 		}:
-			restoreOpenAPILiteralMap(reflect.ValueOf(object.Map()), schemaObject(exact))
+			r.restoreMap(reflect.ValueOf(object.Map()), schemaObject(exact))
 		}
-		restoreExactOpenAPILiterals(target.Elem(), exact)
+		r.restore(target.Elem(), exact)
 	case reflect.Struct:
 		if target.Type() == reflect.TypeFor[openapi3.BoolSchema]() {
 			// schema 与布尔值共用同一 JSON 位置，内联时没有额外的字段名。
-			restoreExactOpenAPILiterals(target.FieldByName("Schema"), exact)
+			r.restore(target.FieldByName("Schema"), exact)
 			return
 		}
-		restoreOpenAPILiteralFields(target, schemaObject(exact))
+		r.restoreFields(target, schemaObject(exact))
 		if target.Type() == reflect.TypeFor[openapi3.Schema]() {
-			restoreSchemaBounds(target.Addr().Interface().(*openapi3.Schema), schemaObject(exact))
+			for index, count := range r.counts[reflect.ValueOf(schemaObject(exact)).Pointer()] {
+				reflect.Indirect(target.Field(index)).SetUint(count)
+			}
+			if r.literals {
+				restoreSchemaBounds(target.Addr().Interface().(*openapi3.Schema), schemaObject(exact))
+			}
 		}
 	case reflect.Map:
-		restoreOpenAPILiteralMap(target, schemaObject(exact))
+		r.restoreMap(target, schemaObject(exact))
 	case reflect.Slice, reflect.Array:
 		if list, ok := exact.([]any); ok && target.Len() == len(list) {
 			for index, value := range list {
-				restoreExactOpenAPILiterals(target.Index(index), value)
+				r.restore(target.Index(index), value)
 			}
 		}
 	}
@@ -258,7 +288,7 @@ func normalizeDefaultNumbers(value any) any {
 	return value
 }
 
-func restoreOpenAPILiteralFields(target reflect.Value, exact map[string]any) {
+func (r snapshotRestorer) restoreFields(target reflect.Value, exact map[string]any) {
 	if exact == nil {
 		return
 	}
@@ -273,22 +303,24 @@ func restoreOpenAPILiteralFields(target reflect.Value, exact map[string]any) {
 		switch {
 		case definition.Name == "Extensions" && field.Kind() == reflect.Map:
 			// 扩展在对象层平铺，保持解码器已选出的扩展名。
-			restoreOpenAPILiteralMap(field, exact)
+			if r.literals {
+				r.restoreMap(field, exact)
+			}
 		case definition.Name == "Value" && strings.HasSuffix(typ.Name(), "Ref"):
 			// 内联引用的 Value 直接使用引用对象的 JSON 数据。
-			restoreExactOpenAPILiterals(field, exact)
+			r.restore(field, exact)
 		case name == "" && definition.Anonymous:
-			restoreExactOpenAPILiterals(field, exact)
+			r.restore(field, exact)
 		case name != "-":
 			if name == "" {
 				name = definition.Name
 			}
-			restoreExactOpenAPILiterals(field, exact[name])
+			r.restore(field, exact[name])
 		}
 	}
 }
 
-func restoreOpenAPILiteralMap(target reflect.Value, exact map[string]any) {
+func (r snapshotRestorer) restoreMap(target reflect.Value, exact map[string]any) {
 	if exact == nil || target.Type().Key().Kind() != reflect.String {
 		return
 	}
@@ -300,13 +332,13 @@ func restoreOpenAPILiteralMap(target reflect.Value, exact map[string]any) {
 		}
 		entry := entries.Value()
 		if entry.Kind() == reflect.Pointer {
-			restoreExactOpenAPILiterals(entry, value)
+			r.restore(entry, value)
 			continue
 		}
 		// 映射中的结构体和接口值不可寻址，恢复到副本后写回。
 		copied := reflect.New(entry.Type()).Elem()
 		copied.Set(entry)
-		restoreExactOpenAPILiterals(copied, value)
+		r.restore(copied, value)
 		target.SetMapIndex(entries.Key(), copied)
 	}
 }

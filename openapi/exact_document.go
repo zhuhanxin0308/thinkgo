@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/oasdiff/yaml"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -25,19 +27,8 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 	if err := decoder.Decode(&source); err != nil {
 		return err
 	}
-	loader := openapi3.NewLoader()
-	loader.Context = ctx
 	needsExact := needsExactOpenAPINumbers(source)
-	if needsExact {
-		if projection, changed := loadableOpenAPINumbers(source); changed {
-			data, err := json.Marshal(projection)
-			if err != nil {
-				return err
-			}
-			encoded = data
-		}
-	}
-	document, err := loader.LoadFromData(encoded)
+	document, err := loadValidationDocument(ctx, encoded, source, needsExact)
 	if err != nil {
 		return err
 	}
@@ -99,6 +90,41 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 		attachSampleReports(structure, reports)
 	}
 	return structure
+}
+
+func loadValidationDocument(ctx context.Context, encoded []byte, source map[string]any, needsExact bool) (*openapi3.T, error) {
+	loader := openapi3.NewLoader()
+	loader.Context = ctx
+	if !needsExact {
+		return loader.LoadFromData(encoded)
+	}
+	projection, counts, err := projectInlineCounts[openapi3.T](source)
+	if err != nil {
+		return nil, err
+	}
+	projection, changed := loadableOpenAPINumbers(projection)
+	if changed || len(counts) != 0 {
+		if encoded, err = json.Marshal(projection); err != nil {
+			return nil, err
+		}
+	}
+	if len(counts) == 0 {
+		return loader.LoadFromData(encoded)
+	}
+	// 注册表输出 JSON。先恢复被投影的计数，再让同一加载器解析引用，引用到的子树也能读到原值。
+	var document openapi3.T
+	if jsonErr := json.Unmarshal(encoded, &document); jsonErr != nil {
+		// 复用加载器的 YAML 兼容解码与默认的无来源设置。两条路径都须先恢复计数，
+		// 否则引用的同级关键字触发浅复制时，会把临时下限写入独立的 Schema。
+		if _, err := yaml.Unmarshal(encoded, &document, yaml.DecodeOpts{DisableTimestamps: true}); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal data: json error: %v, yaml error: %v", jsonErr, err)
+		}
+	}
+	snapshotRestorer{counts: counts}.restore(reflect.ValueOf(&document).Elem(), source)
+	if err := loader.ResolveRefsIn(&document, nil); err != nil {
+		return nil, err
+	}
+	return &document, nil
 }
 
 // 高位整数既要保留导出文本，也要交给整数格式回调；float64 的最短文本可能掩盖实际整数舍入。

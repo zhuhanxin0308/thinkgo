@@ -87,14 +87,20 @@ func (mq *ModelQuery) scanModelRows(ctx context.Context, sliceType reflect.Type,
 			record.Set(reflect.New(record.Type().Elem()))
 			record = record.Elem()
 		}
-		candidate := &modelScanCandidate{value: reflect.New(record.Type()).Elem()}
+		candidate := &modelScanCandidate{value: record}
+		if metadata.modelPath != nil {
+			// 可保存记录的取值器能保留内联字段地址，快照回调应继续使用独立暂存。
+			candidate.value = reflect.New(record.Type()).Elem()
+		}
 		if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
 			return reflect.Value{}, fmt.Errorf("第 %d 条模型结果映射失败: %w", index+1, err)
 		}
 		if err := mq.bindScannedRecord(candidate, record, normalizeOracleModelRecordRow(mq, metadata, rawRows[index])); err != nil {
 			return reflect.Value{}, fmt.Errorf("第 %d 条模型记录绑定失败: %w", index+1, err)
 		}
-		record.Set(candidate.value)
+		if metadata.modelPath != nil {
+			record.Set(candidate.value)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return reflect.Value{}, err
