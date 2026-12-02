@@ -255,7 +255,7 @@ func TestRequestEndGoexitCompletesRemainingStages(t *testing.T) {
 			})
 			handler := newTestHTTPHandler(t, app)
 			response := handler.Run()
-			err := handler.endRequestContext(t.Context(), response, handler.takeRequestEndState(response), handler.requestEndPlan())
+			_, err := handler.endRequestContext(t.Context(), response, handler.takeRequestEndState(response), handler.requestEndPlan())
 			for _, want := range []error{firstEventErr, cleanup.ErrAborted, lastEventErr, closeErr} {
 				if !errors.Is(err, want) {
 					t.Errorf("收尾结果遗漏 %v：%v", want, err)

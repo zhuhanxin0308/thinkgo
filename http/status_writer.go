@@ -27,6 +27,7 @@ const (
 	responseStateOpen responseCommitState = iota
 	responseStatePreparing
 	responseStateFinalCommitted
+	responseStateTerminal
 	responseStateHijacked
 )
 
@@ -53,6 +54,7 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
+	header         http.Header
 	status         int
 	state          responseCommitState
 	hooks          []beforeCommitHook
@@ -91,6 +93,7 @@ func (w *statusTrackingResponseWriter) WriteHeader(statusCode int) {
 		return
 	}
 	if isInterimHTTPStatus(statusCode) {
+		w.publishHeaders()
 		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
@@ -104,7 +107,7 @@ func isInterimHTTPStatus(statusCode int) bool {
 
 // Write 在隐式最终提交 200 后写出实体；提交钩子失败时拒绝泄漏业务实体。
 func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
-	if w == nil || w.state == responseStatePreparing {
+	if w == nil || w.state == responseStatePreparing || w.state == responseStateTerminal {
 		return 0, ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -132,6 +135,7 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 	}
 	w.status = statusCode
 	w.state = responseStateFinalCommitted
+	w.publishHeaders()
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -187,6 +191,7 @@ func (w *statusTrackingResponseWriter) commitFailure(err error) {
 	w.state = responseStateFinalCommitted
 	w.commitErr = err
 	w.aborted = true
+	w.publishHeaders()
 	w.ResponseWriter.WriteHeader(status)
 	if !w.suppressBody {
 		_, w.transportErr = checkedBodyWriter{w.ResponseWriter}.Write([]byte(http.StatusText(status)))
@@ -235,7 +240,7 @@ func (w *statusTrackingResponseWriter) Status() int {
 
 // Written 判断最终响应是否已经提交或连接是否已经被成功劫持。
 func (w *statusTrackingResponseWriter) Written() bool {
-	return w != nil && (w.state == responseStateFinalCommitted || w.state == responseStateHijacked)
+	return w != nil && w.state >= responseStateFinalCommitted
 }
 
 // Hijacked 判断底层连接所有权是否已经转移。
@@ -269,7 +274,7 @@ func (w *statusTrackingResponseWriter) Flush() {
 func (w *statusTrackingResponseWriter) FlushError() error { return w.flushResponse() }
 
 func (w *statusTrackingResponseWriter) flushResponse() error {
-	if w == nil || w.state == responseStatePreparing {
+	if w == nil || w.state == responseStatePreparing || w.state == responseStateTerminal {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.state == responseStateHijacked {
@@ -305,6 +310,7 @@ func (w *statusTrackingResponseWriter) hijackResponse() (net.Conn, *bufio.ReadWr
 		w.commitFailure(err)
 		return nil, nil, err
 	}
+	w.publishHeaders()
 	connection, readWriter, err := hijacker.Hijack()
 	if err != nil {
 		return nil, nil, err
@@ -320,7 +326,7 @@ func (w *statusTrackingResponseWriter) Push(target string, opts *http.PushOption
 }
 
 func (w *statusTrackingResponseWriter) pushResponse(target string, opts *http.PushOptions) error {
-	if w == nil || w.state == responseStateHijacked {
+	if w == nil || w.state == responseStateHijacked || w.state == responseStateTerminal {
 		return ErrResponseBoundaryCrossed
 	}
 	pusher, ok := w.ResponseWriter.(http.Pusher)

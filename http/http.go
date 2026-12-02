@@ -543,7 +543,19 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}()
 	// 异常渲染、响应提交和访问日志都可能调用扩展；先登记收尾，再执行这些步骤。
 	defer func() {
-		requestErr = errors.Join(requestErr, h.endServedRequest(endContext, state, boundedEnd, endPlan))
+		if state.statusWriter.state == responseStateFinalCommitted {
+			state.statusWriter.state = responseStateTerminal
+			if boundedEnd {
+				// 超时后监督任务仍可继续，提前断开它与传输层头映射的联系。
+				state.statusWriter.Header()
+			}
+		}
+		requestErr = errors.Join(requestErr, state.publishResponseTrailers())
+		finished, err := h.endServedRequest(endContext, state, boundedEnd, endPlan)
+		requestErr = errors.Join(requestErr, err)
+		if boundedEnd && finished && !state.abortResponse {
+			requestErr = errors.Join(requestErr, state.publishResponseTrailers())
+		}
 	}()
 	if recovered != nil && recovered != http.ErrAbortHandler {
 		requestErr = fmt.Errorf("HTTP 请求 panic: %v", recovered)
@@ -597,11 +609,6 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	if !state.statusWriter.Hijacked() && !state.abortResponse {
 		state.statusWriter.CommitEmpty()
 	}
-	if err := state.statusWriter.finalTransportError(); err != nil {
-		// 已物理提交的失败页短写或完整性错误都必须让宿主中止本次传输。
-		state.abortResponse = true
-		requestErr = errors.Join(requestErr, err)
-	}
 	if commitErr := state.statusWriter.CommitError(); commitErr != nil && !errors.Is(requestErr, commitErr) {
 		// 压缩层可能到关闭时才提交响应头，此时才会看到钩子错误。
 		requestErr = errors.Join(requestErr, commitErr)
@@ -623,7 +630,7 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}
 }
 
-func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestServeState, boundedEnd bool, plan event.TerminalPlan) error {
+func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestServeState, boundedEnd bool, plan event.TerminalPlan) (bool, error) {
 	terminatorResponse := state.response
 	// 文件、流和提交钩子都可能在 Send 内改变最终状态，结束阶段统一使用真实传输结果。
 	if terminatorResponse != nil && state.statusWriter.Written() {
@@ -634,17 +641,18 @@ func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestSer
 		h.rememberRequestEndState(terminatorResponse, state.req)
 	}
 	if terminatorResponse == nil {
-		return nil
+		return true, nil
 	}
 	if boundedEnd {
 		// ServeHTTP 在进入本函数前已选择实际应用，保持该宿主捕获的计划与资源归属一致。
-		if err := h.endRequestContext(endContext, terminatorResponse, h.takeRequestEndState(terminatorResponse), plan); err != nil {
-			return errors.Join(err, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err))
+		finished, err := h.endRequestContext(endContext, terminatorResponse, h.takeRequestEndState(terminatorResponse), plan)
+		if err != nil {
+			return finished, errors.Join(err, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err))
 		}
 	} else if err := h.endRequestInline(terminatorResponse, plan); err != nil {
-		return errors.Join(err, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", err))
+		return true, errors.Join(err, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", err))
 	}
-	return nil
+	return true, nil
 }
 
 // ensureRouteFrozen 在启动阶段或直接 ServeHTTP 的首个请求中冻结路由，成功后仅执行原子读。
