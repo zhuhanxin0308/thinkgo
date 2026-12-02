@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -206,5 +207,50 @@ func TestHostClosePreservesCompletedContentLength(t *testing.T) {
 	}
 	if err := writer.Close(); !errors.Is(err, http.ErrContentLength) {
 		t.Fatalf("包装器没有保留本次缓冲写入的拒绝原因：%v", err)
+	}
+}
+
+type contextualBodyWriter struct {
+	http.ResponseWriter
+	transferErr error
+}
+
+func (w contextualBodyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w contextualBodyWriter) Write(body []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(body)
+	if err != nil {
+		err = fmt.Errorf("写入业务实体：%w", err)
+	}
+	return n, errors.Join(err, w.transferErr)
+}
+
+// 业务层可以给协议错误补充上下文，或同时报告独立故障；宿主必须区分这两种结果。
+func TestPublicWrappedBodylessRefusalKeepsIndependentFailure(t *testing.T) {
+	for _, code := range []int{http.StatusNoContent, http.StatusNotModified} {
+		for _, transportErr := range []error{nil, io.ErrUnexpectedEOF} {
+			t.Run(fmt.Sprint(code, "/", transportErr), func(t *testing.T) {
+				server := serveTransportCase(t, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					tracker := newStatusTrackingResponseWriter(w)
+					inner := NewCompressionResponseWriter(tracker, r, 1, nil)
+					inner.WriteHeader(code)
+					outer := NewCompressionResponseWriter(contextualBodyWriter{inner, transportErr}, r, 1, nil)
+					n, err := io.WriteString(outer, "不能发送的实体")
+					if n != 0 || !errors.Is(err, http.ErrBodyNotAllowed) || transportErr != nil && !errors.Is(err, transportErr) {
+						t.Errorf("业务未收到正确原因：字节=%d，错误=%v", n, err)
+					}
+					_ = outer.Close()
+					_ = inner.Close()
+					if got := tracker.finalTransportError(); !errors.Is(got, transportErr) {
+						t.Errorf("宿主未区分协议拒绝与传输故障：%v", got)
+					}
+				}))
+				response := getTransportCase(t, server, "identity")
+				body, err := io.ReadAll(response.Body)
+				if err != nil || response.StatusCode != code || len(body) != 0 {
+					t.Fatalf("无正文响应无效：状态=%d，实体=%q，错误=%v", response.StatusCode, body, err)
+				}
+			})
+		}
 	}
 }
