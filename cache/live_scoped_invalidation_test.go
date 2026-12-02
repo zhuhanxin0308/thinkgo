@@ -71,6 +71,37 @@ func liveScopedRedis(tb testing.TB) (*Cache, *Cache) {
 
 // TestLiveRedisScopedInvalidation 验证实际 Redis namespace、标签失效、旧写者读取边界以及 Flush 保留活动锁。
 func TestLiveRedisScopedInvalidation(t *testing.T) {
+	t.Run("stored-ticket", func(t *testing.T) {
+		manager, _ := liveScopedRedis(t)
+		driver, release, err := manager.driver()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		assertReplacementRejectsStoredTicket(t, driver)
+	})
+	for _, stage := range []string{"commit", "rollback"} {
+		t.Run("stored-ticket-during-"+stage, func(t *testing.T) {
+			manager, _ := liveScopedRedis(t)
+			driver, release, err := manager.driver()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			assertLateStoredTicket(t, driver, stage)
+		})
+	}
+	for _, stage := range []string{"预检", "回滚", "回滚应答丢失"} {
+		t.Run("已写键同票异源/"+stage, func(t *testing.T) {
+			manager, _ := liveScopedRedis(t)
+			driver, release, err := manager.driver()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			assertBatchRollbackRejectsConflictingOrigin(t, driver, stage)
+		})
+	}
 	t.Run("equal-watermark", func(t *testing.T) {
 		manager, _ := liveScopedRedis(t)
 		assertWritesRejectEqualInvalidation(t, manager)
