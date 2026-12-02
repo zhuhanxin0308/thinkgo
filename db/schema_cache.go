@@ -207,14 +207,15 @@ func (database *DB) ExportSchemaCache(ctx context.Context, identity string, tabl
 		if err != nil {
 			return nil, err
 		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
 		info, err := database.getSchemaInfo(ctx, table, true, true)
 		if err != nil {
 			return nil, err
 		}
+		// 未限定名称可能被临时表遮蔽，先核验真实关系，再按持久身份去重。
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		cache.Tables = append(cache.Tables, info)
 	}
 	sort.Slice(cache.Tables, func(left, right int) bool { return cache.Tables[left].Table < cache.Tables[right].Table })
