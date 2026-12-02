@@ -102,6 +102,35 @@ func TestIssue39ExplicitNamespacesKeepSharedBackendIsolated(t *testing.T) {
 	}
 }
 
+// 有效期、业务前缀和标签前缀按字段顺序报告错误，已配置的有效期保持可观测的一致性。
+func TestConfigureStoreRetainsNamespaceValidationErrors(t *testing.T) {
+	backend := &thinkPHPStoreDriver{}
+	manager := NewCache(nil, backend)
+	const original = time.Minute
+	if err := manager.ConfigureStore(defaultStoreName, StoreOptions{Expire: original}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		options StoreOptions
+		want    error
+	}{
+		{StoreOptions{Expire: -time.Second, Prefix: "a\n", TagPrefix: "b\n"}, ErrInvalidCacheTTL},
+		{StoreOptions{Prefix: "a\n", TagPrefix: "b\n"}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: string([]byte{0xff})}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: strings.Repeat("a", maxCacheKeyBytes+1)}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: "租户:", TagPrefix: "b\n"}, ErrInvalidCacheTag},
+		{StoreOptions{TagPrefix: string([]byte{0xff})}, ErrInvalidCacheTag},
+		{StoreOptions{TagPrefix: strings.Repeat("b", maxCacheTagBytes+1)}, ErrInvalidCacheTag},
+	} {
+		if err := manager.ConfigureStore(defaultStoreName, test.options); !errors.Is(err, test.want) {
+			t.Errorf("配置拒绝原因错误：得到 %v，期望 %v", err, test.want)
+		}
+		if err := manager.Set("key", "value"); err != nil || backend.ttl != original {
+			t.Errorf("拒绝非法字段后有效期错误：%s，错误 %v", backend.ttl, err)
+		}
+	}
+}
+
 func TestIssue39NamespaceValidationStillRejectsInvalidValues(t *testing.T) {
 	backend := cacheDriver.NewMemory()
 	for _, tc := range []struct {
