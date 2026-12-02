@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
 
 func serveTransportCase(t *testing.T, h2 bool, handler http.Handler) *httptest.Server {
@@ -337,5 +339,74 @@ func TestBufferedBodylessRefusalReachesCloser(t *testing.T) {
 	}
 	if err := safeCloseCompressionWriter(writer); err != nil || rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
 		t.Fatalf("完整无实体响应不能结束：状态=%d，正文=%q，错误=%v", rec.Code, rec.Body.String(), err)
+	}
+}
+
+// 框架自己发送 Chunk 或 Stream 时，构建告警、局部拒写和真正的传输失败各自保留含义。
+func TestFrameworkSendPreservesCompletedLength(t *testing.T) {
+	for _, tc := range []struct {
+		name, length                        string
+		stream, warning, independent, abort bool
+	}{
+		{name: "chunks", length: "2"},
+		{name: "chunks-with-warning", length: "2", warning: true},
+		{name: "stream", length: "2", stream: true},
+		{name: "incomplete-chunks", length: "3", abort: true},
+		{name: "independent-stream-failure", length: "2", stream: true, independent: true, abort: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": 1})
+			_, err := mustHTTPRoute(t, app).Get("/response", func(req *fwcontext.Request) *fwcontext.Response {
+				w, ok := req.ResponseWriter()
+				if !ok {
+					t.Fatal("请求缺少宿主写入器")
+				}
+				err := w.(interface {
+					BeforeCommit(func(http.Header) error) error
+				}).BeforeCommit(func(header http.Header) error {
+					header.Set("Content-Length", tc.length)
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := fwcontext.NewResponse()
+				if tc.warning {
+					result.Header("X-Invalid", "a\nb")
+					if !errors.Is(result.Error(), fwcontext.ErrInvalidResponseHeader) {
+						t.Fatal("构建告警未保留")
+					}
+				}
+				if !tc.stream {
+					return result.Chunk([][]byte{[]byte("OK"), []byte("XX")})
+				}
+				return result.Stream(func(out io.Writer) error {
+					if _, err := io.WriteString(out, "OK"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := io.WriteString(out, "XX"); !errors.Is(err, http.ErrContentLength) {
+						t.Fatalf("流业务没有收到长度拒绝：%v", err)
+					}
+					if tc.independent {
+						return io.ErrUnexpectedEOF
+					}
+					return nil
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/response", nil)
+			request.Header.Set("Accept-Encoding", "identity")
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				newTestHTTPHandler(t, app).ServeHTTP(rec, request)
+			}()
+			if tc.abort && recovered != http.ErrAbortHandler || !tc.abort && recovered != nil || rec.Code != http.StatusOK || rec.Body.String() != "OK" {
+				t.Fatalf("宿主发送结果错误：中止=%v，状态=%d，正文=%q", recovered, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
