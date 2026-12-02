@@ -18,7 +18,8 @@ func BenchmarkMemStatsSamplerCachedAlloc(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			if got := sampler.CurrentAlloc(); got != reportedAlloc {
-				b.Fatalf("缓存样本错误：%d", got)
+				b.Errorf("缓存样本错误：%d", got)
+				return
 			}
 		}
 	})
