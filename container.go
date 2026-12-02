@@ -352,12 +352,15 @@ func (c *Container) build(registered binding, scope *resolution, params ...inter
 func (c *Container) callFactory(plan *factoryPlan, scope *resolution, params []interface{}) (result interface{}, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			result = nil
 			err = fmt.Errorf("工厂执行 panic: %v", recovered)
 			if cause, ok := recovered.(error); ok && factoryPanicIsMissingBinding(cause) {
 				// 仅传播缺少依赖这一分类；工厂内的其他错误不能触发外层解析器重试。
 				err = missingBindingError(err.Error())
 			}
+		}
+		// 工厂仅在成功时移交实例，失败后由工厂负责其半成品。
+		if err != nil {
+			result = nil
 		}
 	}()
 
