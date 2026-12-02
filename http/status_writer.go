@@ -62,6 +62,7 @@ type statusTrackingResponseWriter struct {
 	http.ResponseWriter
 	body           io.Writer
 	header         http.Header
+	syncedHeader   http.Header
 	trailerFields  map[string]struct{}
 	status         int
 	state          responseCommitState
@@ -158,7 +159,10 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 func (w *statusTrackingResponseWriter) prepareFinal() error {
 	w.suppressBody = w.BodySuppressed()
 	w.method = nil
-	return w.runBeforeCommitHooks()
+	w.readNativeHeaders()
+	err := w.runBeforeCommitHooks()
+	w.readNativeHeaders()
+	return err
 }
 
 func (w *statusTrackingResponseWriter) runBeforeCommitHooks() error {
