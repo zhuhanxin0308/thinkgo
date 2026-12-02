@@ -131,6 +131,48 @@ func TestPartialCommitFailureCannotFinishSuccessfully(t *testing.T) {
 	}
 }
 
+// 公开写入器的失败由调用方处理后，宿主仍须中止已部分送达的响应。
+func TestPublicWriterTransportErrorInterruptsHost(t *testing.T) {
+	for _, tc := range []struct {
+		coding string
+		h2     bool
+	}{{"identity", false}, {"gzip", false}, {"identity", true}, {"gzip", true}} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[tc.h2]+"/"+tc.coding, func(t *testing.T) {
+			reported := make(chan error, 1)
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+			_, err := mustHTTPRoute(t, app).Get("/partial", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writer := NewCompressionResponseWriter(w, r, 1, nil)
+				_, writeErr := io.WriteString(writer, "业务正文")
+				reported <- errors.Join(writeErr, writer.Close())
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := newTestHTTPHandler(t, app)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler.ServeHTTP(partialFailurePageWriter{w}, r)
+			}))
+			server.EnableHTTP2 = tc.h2
+			server.StartTLS()
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/partial", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Accept-Encoding", tc.coding)
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, readErr := io.ReadAll(resp.Body)
+			if writeErr := <-reported; !errors.Is(writeErr, io.ErrUnexpectedEOF) || readErr == nil || len(body) != 1 || (resp.ProtoMajor == 2) != tc.h2 {
+				t.Fatalf("截短的公开响应必须中止：已读=%d，业务=%v，客户端=%v", len(body), writeErr, readErr)
+			}
+		})
+	}
+}
+
 // 公开包装器即使在物理提交后才安装，也必须沿用线上已确定的 identity 编码。
 func TestPublicCompressionRespectsAlreadyCommittedIdentity(t *testing.T) {
 	recorder := httptest.NewRecorder()
