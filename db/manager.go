@@ -252,14 +252,14 @@ func (m *Manager) connection(ctx context.Context, name string, origin *factoryOr
 
 	if origin == nil {
 		if start {
-			return m.buildConnection(name, registered, attempt)
+			return m.buildConnection(name, registered, attempt, false)
 		}
 		return attempt.wait(m.factoryClosing)
 	}
 	defer origin.releaseDependency(attempt)
 	if start {
 		// 请求方可以取消等待，工厂结果由管理器发布，关闭阶段等待实际结束。
-		go m.buildConnection(name, registered, attempt)
+		go m.buildConnection(name, registered, attempt, true)
 	}
 	return attempt.waitContext(ctx, m.factoryClosing, origin.expired)
 }
@@ -288,14 +288,23 @@ func (m *Manager) lookupLocked(name string, origin *factoryOrigin) (*DB, *lazyCo
 	return nil, nil, fmt.Errorf("%w: %s", ErrConnectionNotFound, name)
 }
 
-// buildConnection 在工厂的原协程中结算结果；Goexit 继续退出，但不得遗留等待者和关闭计数。
-func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory, attempt *lazyConnectionAttempt) (connection *DB, err error) {
+// buildConnection 在工厂的原协程中结算结果；只在管理器启动的协程中接收驱动的 panic。
+func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory, attempt *lazyConnectionAttempt, worker bool) (connection *DB, err error) {
 	returned := false
 	defer func() {
 		defer m.factoryWG.Done()
 		if !returned {
 			connection = nil
-			err = fmt.Errorf("创建数据库连接 %q 失败: %w", name, ErrConnectionFactoryAborted)
+			err = errors.Join(fmt.Errorf("创建数据库连接 %q 失败: %w", name, ErrConnectionFactoryAborted), err)
+			if worker {
+				// 结果发布期间不能调用扩展对象的 Error 或 String 方法。
+				switch cause := recover().(type) {
+				case error:
+					err = errors.Join(err, cause)
+				case string:
+					err = errors.Join(err, errors.New(cause))
+				}
+			}
 		}
 		m.lock.Lock()
 		defer m.lock.Unlock()
@@ -307,23 +316,43 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 		close(attempt.done)
 	}()
 	connection, err = m.callFactory(registered, attempt)
-	if err == nil && connection == nil {
-		err = ErrDatabaseUnavailable
-	}
-	if err == nil {
-		err = m.addConnection(name, connection, true)
-	}
-	if err != nil && connection != nil {
-		// 并发等待者可能全部取消。失败候选仍须在当前构建租约内交还，已托管别名由原所有者保留。
-		err = errors.Join(err, m.DiscardUnregistered(connection))
-		connection = nil
-	}
+	connection = m.acceptFactoryConnection(name, connection, &err)
 	// 格式化错误可能调用第三方 Error/Format，必须在结果结算之前完成。
 	if err != nil {
-		err = fmt.Errorf("创建数据库连接 %q 失败: %w", name, err)
+		cause := err
+		err = nil
+		err = fmt.Errorf("创建数据库连接 %q 失败: %w", name, cause)
 	}
 	returned = true
 	return connection, err
+}
+
+// 工厂交还的候选由本次租约接收。挂载失败或驱动异常退出时，先归还未发布的候选，再唤醒等待者。
+func (m *Manager) acceptFactoryConnection(name string, candidate *DB, result *error) (published *DB) {
+	if candidate == nil {
+		if *result == nil {
+			*result = ErrDatabaseUnavailable
+		}
+		return nil
+	}
+	defer func() {
+		if published != nil {
+			return
+		}
+		err := cleanup.Call(func() error { return m.DiscardUnregistered(candidate) }, func(bool) {
+			*result = errors.Join(*result, ErrConnectionCloseAborted)
+		})
+		if err != nil {
+			*result = errors.Join(*result, err)
+		}
+	}()
+	if *result == nil {
+		*result = m.addConnection(name, candidate, true)
+	}
+	if *result != nil {
+		return nil
+	}
+	return candidate
 }
 
 func callConnectionFactorySafely(factory ConnectionFactory) (connection *DB, err error) {
