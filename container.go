@@ -67,15 +67,14 @@ type buildState struct {
 
 // containerState 是所有作用域容器共享的并发状态。
 type containerState struct {
-	ownerLock    sync.RWMutex
-	owner        *App
-	lock         sync.RWMutex
-	bindings     map[string]binding
-	instances    map[string]interface{}
-	building     map[string]*buildState
-	generations  map[string]uint64
-	waiting      map[string]map[string]struct{}
-	nodeSequence uint64
+	ownerLock sync.RWMutex
+	owner     *App
+	lock      sync.RWMutex
+	bindings  map[string]binding
+	instances map[string]interface{}
+	building  map[string]*buildState
+	waiting   map[string]map[string]struct{}
+	sequence  uint64
 }
 
 // resolution 保存当前依赖解析链；作用域副本共享不可变祖先，已完成构建帧通过原子标记退役。
@@ -113,11 +112,10 @@ func NewContainer() *Container {
 
 func newContainerState() *containerState {
 	return &containerState{
-		bindings:    make(map[string]binding),
-		instances:   make(map[string]interface{}),
-		building:    make(map[string]*buildState),
-		generations: make(map[string]uint64),
-		waiting:     make(map[string]map[string]struct{}),
+		bindings:  make(map[string]binding),
+		instances: make(map[string]interface{}),
+		building:  make(map[string]*buildState),
+		waiting:   make(map[string]map[string]struct{}),
 	}
 }
 
@@ -142,12 +140,11 @@ func (c *Container) bindDirect(abstract string, concrete interface{}, lifecycle 
 	factory := compileFactoryPlan(concrete)
 	state := c.sharedState()
 	state.lock.Lock()
-	generation := state.nextGenerationLocked(abstract)
 	state.bindings[abstract] = binding{
 		concrete:   concrete,
 		factory:    factory,
 		lifecycle:  lifecycle,
-		generation: generation,
+		generation: state.nextSequenceLocked(),
 	}
 	delete(state.instances, abstract)
 	// 将旧构建从当前索引移除，使新绑定可以立即开始构建；旧构建完成时会因代际不符返回错误。
@@ -166,11 +163,10 @@ func (c *Container) Instance(abstract string, instance interface{}) {
 func (c *Container) instanceDirect(abstract string, instance interface{}) {
 	state := c.sharedState()
 	state.lock.Lock()
-	generation := state.nextGenerationLocked(abstract)
 	state.bindings[abstract] = binding{
 		concrete:   instance,
 		lifecycle:  Singleton,
-		generation: generation,
+		generation: state.nextSequenceLocked(),
 	}
 	state.instances[abstract] = instance
 	delete(state.building, abstract)
@@ -228,7 +224,6 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 		return c.makeScoped(abstract, registered, scope, params...)
 	}
 	if registered.lifecycle == Factory {
-		generation := registered.generation
 		state.lock.RUnlock()
 		// Factory 不参与单例等待图，使用空节点即可避免为每次请求获取排他锁。
 		instance, err := c.build(registered, scope.push(abstract, "", Factory), params...)
@@ -236,9 +231,9 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 			return nil, fmt.Errorf("build factory %s failed: %w", abstract, err)
 		}
 		state.lock.RLock()
-		currentGeneration := state.generations[abstract]
+		current, exists := state.bindings[abstract]
 		state.lock.RUnlock()
-		if currentGeneration != generation {
+		if !exists || current.generation != registered.generation {
 			return nil, bindingChangedError(abstract)
 		}
 		return instance, nil
@@ -285,7 +280,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	active := &buildState{
 		done:       make(chan struct{}),
 		generation: registered.generation,
-		node:       state.nextNodeLocked(abstract),
+		node:       fmt.Sprintf("%s@%d", abstract, state.nextSequenceLocked()),
 	}
 	state.building[abstract] = active
 	state.lock.Unlock()
@@ -323,7 +318,6 @@ func (c *Container) Delete(abstract string) {
 func (c *Container) deleteDirect(abstract string) {
 	state := c.sharedState()
 	state.lock.Lock()
-	state.nextGenerationLocked(abstract)
 	delete(state.bindings, abstract)
 	delete(state.instances, abstract)
 	delete(state.building, abstract)
@@ -677,14 +671,10 @@ func (r *resolution) circularWaitError(fromNode string, toName string, scoped bo
 	return fmt.Errorf("circular %s dependency detected: %s", kind, strings.Join(chain, " -> "))
 }
 
-func (s *containerState) nextGenerationLocked(abstract string) uint64 {
-	s.generations[abstract]++
-	return s.generations[abstract]
-}
-
-func (s *containerState) nextNodeLocked(abstract string) string {
-	s.nodeSequence++
-	return fmt.Sprintf("%s@%d", abstract, s.nodeSequence)
+// 绑定代际和单例构建节点都只需要唯一身份，共用锁内序号即可在删除绑定时释放名称。
+func (s *containerState) nextSequenceLocked() uint64 {
+	s.sequence++
+	return s.sequence
 }
 
 // addWaitEdgesLocked 将当前解析链上所有未完成单例节点记为等待源，

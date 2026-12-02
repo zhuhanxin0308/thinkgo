@@ -134,7 +134,7 @@ func (app *App) publishModelBindings(keys []string, bindings map[string]reflect.
 			concrete:   factory,
 			factory:    compileFactoryPlan(factory),
 			lifecycle:  Factory,
-			generation: state.nextGenerationLocked(key),
+			generation: state.nextSequenceLocked(),
 		}
 	}
 	app.registry.lock.Lock()
