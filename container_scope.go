@@ -275,9 +275,8 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 	}
 	state.nodeSequence++
 	active := &buildState{
-		done:       make(chan struct{}),
-		generation: registered.generation,
-		node:       fmt.Sprintf("scope:%s@%d", abstract, state.nodeSequence),
+		done: make(chan struct{}),
+		node: fmt.Sprintf("scope:%s@%d", abstract, state.nodeSequence),
 	}
 	if state.building == nil {
 		state.building = make(map[scopedBuildKey]*buildState)
@@ -304,7 +303,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 			current, exists := global.bindings[abstract]
 			if !exists || current.generation != registered.generation || current.lifecycle != Scoped {
 				instance = nil
-				err = bindingChangedError(abstract)
+				err = fmt.Errorf("binding changed while building: %s", abstract)
 			}
 		}
 		active.err = err
