@@ -298,12 +298,7 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 			err = errors.Join(fmt.Errorf("创建数据库连接 %q 失败: %w", name, ErrConnectionFactoryAborted), err)
 			if worker {
 				// 结果发布期间不能调用扩展对象的 Error 或 String 方法。
-				switch cause := recover().(type) {
-				case error:
-					err = errors.Join(err, cause)
-				case string:
-					err = errors.Join(err, errors.New(cause))
-				}
+				err = errors.Join(err, driverPanicCause(recover()))
 			}
 		}
 		m.lock.Lock()
@@ -316,7 +311,7 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 		close(attempt.done)
 	}()
 	connection, err = m.callFactory(registered, attempt)
-	connection = m.acceptFactoryConnection(name, connection, &err)
+	connection = m.acceptFactoryConnection(name, connection, &err, worker)
 	// 格式化错误可能调用第三方 Error/Format，必须在结果结算之前完成。
 	if err != nil {
 		cause := err
@@ -328,7 +323,7 @@ func (m *Manager) buildConnection(name string, registered *lazyConnectionFactory
 }
 
 // 工厂交还的候选由本次租约接收。挂载失败或驱动异常退出时，先归还未发布的候选，再唤醒等待者。
-func (m *Manager) acceptFactoryConnection(name string, candidate *DB, result *error) (published *DB) {
+func (m *Manager) acceptFactoryConnection(name string, candidate *DB, result *error, worker bool) (published *DB) {
 	if candidate == nil {
 		if *result == nil {
 			*result = ErrDatabaseUnavailable
@@ -346,13 +341,29 @@ func (m *Manager) acceptFactoryConnection(name string, candidate *DB, result *er
 			*result = errors.Join(*result, err)
 		}
 	}()
-	if *result == nil {
+	if *result == nil && worker {
+		// 先记录挂载故障，避免同一候选的关闭回调异常退出时覆盖原始 panic。
+		*result = cleanup.Catch(func() error { return m.addConnection(name, candidate, true) }, func(cause any) error {
+			return errors.Join(ErrConnectionFactoryAborted, driverPanicCause(cause))
+		})
+	} else if *result == nil {
 		*result = m.addConnection(name, candidate, true)
 	}
 	if *result != nil {
 		return nil
 	}
 	return candidate
+}
+
+func driverPanicCause(value any) error {
+	switch cause := value.(type) {
+	case error:
+		return cause
+	case string:
+		return errors.New(cause)
+	default:
+		return nil
+	}
 }
 
 func callConnectionFactorySafely(factory ConnectionFactory) (connection *DB, err error) {
