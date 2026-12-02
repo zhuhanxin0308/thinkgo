@@ -1,28 +1,80 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 )
 
-// sqliteSchemaCatalogQuery 在同一语句、同一物理连接中读取字段和建表声明。
-// 模式来自受检输入或同一连接的目录，标识符仍须引用；表名绑定，DDL 仅返回一次。
-func sqliteSchemaCatalogQuery(namespace, name string) (string, []interface{}) {
-	// table_xinfo 的 hidden=1 是虚拟表隐藏列，生成列仍属于可见字段。
-	// 普通表中，只有行号别名主键没有独立的 pk 索引；列级 DESC 和复合主键均有该索引。
-	query := `WITH columns AS (SELECT * FROM pragma_table_xinfo(?, ?) WHERE hidden <> 1),
-     table_def AS (SELECT sql, rootpage FROM "` + strings.ReplaceAll(namespace, `"`, `""`) + `".sqlite_master
-                   WHERE type = 'table' AND name = ? COLLATE NOCASE)
-SELECT name, type AS data_type,
-       CASE WHEN pk = 1 AND type = 'INTEGER' COLLATE NOCASE AND (SELECT rootpage FROM table_def) > 0
-                 AND NOT EXISTS (SELECT 1 FROM pragma_index_list(?, ?) WHERE origin = 'pk')
-            THEN 1 ELSE "notnull" END AS not_null,
-       dflt_value AS default_value, pk AS primary_key,
-       CASE WHEN cid = (SELECT MIN(cid) FROM columns)
-            THEN (SELECT sql FROM table_def) END AS create_sql
-FROM columns ORDER BY cid`
-	return query, []interface{}{name, namespace, name, name, namespace}
+// readSQLiteSchemaRows 在同一事务快照读取列、主键索引和建表声明，避免元数据跨迁移拼接。
+// 直接 PRAGMA 不会被同名业务表遮蔽；生成列仍可见，虚拟表隐藏参数列不进入结果。
+func (connection *SQLConnection) readSQLiteSchemaRows(ctx context.Context, transaction *sql.Tx, namespace, name string) ([]map[string]interface{}, error) {
+	columns, err := connection.querySQLiteSchemaRows(ctx, transaction, sqliteSchemaPragma(namespace, "table_xinfo", name))
+	if err != nil {
+		return nil, err
+	}
+	var ddl sql.NullString
+	var rootPage int64
+	query := `SELECT sql, rootpage FROM "` + strings.ReplaceAll(namespace, `"`, `""`) + `".sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE`
+	if err := transaction.QueryRowContext(ctx, query, name).Scan(&ddl, &rootPage); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	result := make([]map[string]interface{}, 0, len(columns))
+	var rowIDColumn map[string]interface{}
+	for _, raw := range columns {
+		if schemaValueText(raw["hidden"]) == "1" {
+			continue
+		}
+		column := map[string]interface{}{
+			"name": raw["name"], "data_type": raw["type"], "not_null": raw["notnull"],
+			"default_value": raw["dflt_value"], "primary_key": raw["pk"],
+		}
+		result = append(result, column)
+		if schemaValueText(raw["pk"]) == "1" && strings.EqualFold(schemaValueText(raw["type"]), "INTEGER") {
+			rowIDColumn = column
+		}
+	}
+	if rowIDColumn != nil && rootPage > 0 {
+		indexes, err := connection.querySQLiteSchemaRows(ctx, transaction, sqliteSchemaPragma(namespace, "index_list", name))
+		if err != nil {
+			return nil, err
+		}
+		hasPrimaryIndex := false
+		for _, index := range indexes {
+			if schemaValueText(index["origin"]) == "pk" {
+				hasPrimaryIndex = true
+				break
+			}
+		}
+		// 普通行号别名没有独立 pk 索引；列级 DESC 和复合主键均有该索引。
+		if !hasPrimaryIndex {
+			rowIDColumn["not_null"] = true
+		}
+	}
+	if len(result) > 0 {
+		result[0]["create_sql"] = ddl.String
+	}
+	return result, nil
+}
+
+func (connection *SQLConnection) querySQLiteSchemaRows(ctx context.Context, transaction *sql.Tx, query string) ([]map[string]interface{}, error) {
+	rows, err := transaction.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return scanSQLRows(rows, connection.Builder, connection.Location())
+}
+
+// pragma 来自内部固定名称；SQLite 不接受 PRAGMA 绑定参数，受检名称仍按 SQL 字面量引用。
+func sqliteSchemaPragma(namespace, pragma, name string) string {
+	prefix := ""
+	if namespace != "" {
+		prefix = `"` + strings.ReplaceAll(namespace, `"`, `""`) + `".`
+	}
+	return "PRAGMA " + prefix + pragma + "('" + strings.ReplaceAll(name, "'", "''") + "')"
 }
 
 // applySQLiteAutoIncrement 结合 SQLite 已验证的 DDL 与 PRAGMA 主键信息确定目标列。

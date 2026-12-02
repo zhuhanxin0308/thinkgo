@@ -38,11 +38,8 @@ func TestSchemaCacheLoadsIntoFreshConnection(t *testing.T) {
 
 // TestSchemaCatalogQueriesRejectUnsafeIdentifiers 验证各 SQL 方言使用受检标识符或绑定参数。
 func TestSchemaCatalogQueriesRejectUnsafeIdentifiers(t *testing.T) {
-	for _, dialect := range []string{"mysql", "postgres", "sqlite", "sqlserver", "oracle"} {
+	for _, dialect := range []string{"mysql", "postgres", "sqlserver", "oracle"} {
 		table := "users"
-		if dialect == "sqlite" {
-			table = "main.users"
-		}
 		query, _, err := schemaCatalogQuery(dialect, table)
 		if err != nil || query == "" {
 			t.Fatalf("方言 %s 缺少真实结构查询: %v", dialect, err)
@@ -55,6 +52,9 @@ func TestSchemaCatalogQueriesRejectUnsafeIdentifiers(t *testing.T) {
 	}
 	if _, _, err := schemaCatalogQuery("mongo", "users"); err == nil {
 		t.Fatal("非 SQL 驱动不能伪装成关系型结构优化")
+	}
+	if _, _, err := schemaCatalogQuery("sqlite", "main.users"); err == nil {
+		t.Fatal("SQLite 不能绕过物理连接的目录快照")
 	}
 }
 

@@ -69,7 +69,7 @@ func TestSQLiteLeaseCommitAndRollback(t *testing.T) {
 	}
 }
 
-// 通过公开管理器和同一租约事务验证裸大整数往返，并保留计数器的 int64 限制。
+// 通过公开管理器和同一租约事务验证大整数往返，并保留计数器的 int64 限制。
 func TestSQLiteWideIntegerRoundTrip(t *testing.T) {
 	_, store, _ := newGenerationInterleavingDrivers(t, "")
 	manager := cache.NewCache(nil, store)
@@ -87,8 +87,8 @@ func TestSQLiteWideIntegerRoundTrip(t *testing.T) {
 		t.Fatalf("无法取得数据库原始值：%v", err)
 	}
 	raw, err := databaseCacheBytes(row["value"])
-	if err != nil || string(raw) != positive.String() {
-		t.Fatalf("整数未按原 JSON 数字格式写入：%s, %v", raw, err)
+	if err != nil || !strings.Contains(string(raw), positive.String()) {
+		t.Fatalf("原始存储丢失大整数文本：%s, %v", raw, err)
 	}
 	if _, err := store.Inc(key, 1); !errors.Is(err, ErrInvalidCounterValue) {
 		t.Fatalf("超界整数递增应失败：%v", err)

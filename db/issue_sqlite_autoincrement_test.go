@@ -102,12 +102,21 @@ func TestSQLiteSchemaCatalogReturnsDDLOnce(t *testing.T) {
 	if _, err := raw.Exec("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT, amount INTEGER); CREATE VIEW item_view AS SELECT id, note FROM items"); err != nil {
 		t.Fatal(err)
 	}
-	query, args, err := schemaCatalogQuery("sqlite", "main.items")
+	transaction, err := raw.BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := database.QueryContext(t.Context(), query, args...)
+	defer func() { _ = transaction.Rollback() }()
+	var rows []map[string]interface{}
+	err = database.WithConnection(func(backend Connection) error {
+		var readErr error
+		rows, readErr = backend.(*SQLConnection).readSQLiteSchemaRows(t.Context(), transaction, "main", "items")
+		return readErr
+	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := transaction.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	ddlCount := 0

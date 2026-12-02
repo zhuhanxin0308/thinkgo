@@ -101,7 +101,7 @@ func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string
 	if connection.Builder.DialectName() == "sqlite" {
 		return connection.getSQLiteSchemaInfo(ctx, table, namespace, name, refresh, persistent)
 	}
-	return connection.readSchemaInfo(ctx, table, table, refresh, func() ([]map[string]interface{}, error) {
+	return connection.readSchemaInfo(ctx, table, table, refresh, 0, func() ([]map[string]interface{}, error) {
 		query, args, err := schemaCatalogQuery(connection.Builder.DialectName(), table)
 		if err != nil {
 			return nil, err
@@ -111,24 +111,15 @@ func (connection *SQLConnection) getSchemaInfo(ctx context.Context, table string
 }
 
 // readSchemaInfo 统一解析和发布字段；空缓存键表示连接局部关系，不能跨连接复用。
-func (connection *SQLConnection) readSchemaInfo(ctx context.Context, table, cacheKey string, refresh bool, read func() ([]map[string]interface{}, error)) (TableSchema, error) {
+func (connection *SQLConnection) readSchemaInfo(ctx context.Context, table, cacheKey string, refresh bool, version uint64, read func() ([]map[string]interface{}, error)) (TableSchema, error) {
 	if !refresh && cacheKey != "" {
-		connection.schemaMu.RLock()
-		cached, found := connection.schemaCache[cacheKey]
-		connection.schemaMu.RUnlock()
-		if found {
-			result := cloneTableSchema(cached.schema)
-			result.Table = table
+		if result, found := connection.cachedSchemaInfo(table, cacheKey); found {
 			return result, nil
 		}
 	}
 	// 在访问目录前登记读取顺序，数据库 I/O 在锁外执行，允许不同表及同表并发刷新。
-	var version uint64
-	if cacheKey != "" {
-		connection.schemaMu.Lock()
-		connection.schemaIssued++
-		version = connection.schemaIssued
-		connection.schemaMu.Unlock()
+	if cacheKey != "" && version == 0 {
+		version = connection.reserveSchemaRead()
 	}
 	rows, err := read()
 	if err != nil {
@@ -168,6 +159,25 @@ func (connection *SQLConnection) readSchemaInfo(ctx context.Context, table, cach
 		connection.schemaMu.Unlock()
 	}
 	return result, nil
+}
+
+func (connection *SQLConnection) reserveSchemaRead() uint64 {
+	connection.schemaMu.Lock()
+	defer connection.schemaMu.Unlock()
+	connection.schemaIssued++
+	return connection.schemaIssued
+}
+
+func (connection *SQLConnection) cachedSchemaInfo(table, cacheKey string) (TableSchema, bool) {
+	connection.schemaMu.RLock()
+	cached, found := connection.schemaCache[cacheKey]
+	connection.schemaMu.RUnlock()
+	if !found {
+		return TableSchema{}, false
+	}
+	result := cloneTableSchema(cached.schema)
+	result.Table = table
+	return result, true
 }
 
 // SchemaTables 枚举指定数据库或模式的数据表，供 optimize:schema --table=* 使用。
