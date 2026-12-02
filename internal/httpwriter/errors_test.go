@@ -65,8 +65,10 @@ func TestCommitOutcomePreservesTransportProvenance(t *testing.T) {
 	if !IsHandledCommit(withOptionalFlush, true) || IsHandledCommit(withOptionalFlush, false) {
 		t.Fatal("必需写入和可选刷新应分别分类")
 	}
-	if IsHandledCommit(errors.Join(completed, io.ErrShortWrite), true) {
-		t.Fatal("错误树中的实际短写不得被忽略")
+	for _, transportErr := range []error{io.ErrClosedPipe, io.ErrShortWrite} {
+		if IsHandledCommit(errors.Join(completed, transportErr), true) {
+			t.Fatalf("错误树中的独立传输失败不得被忽略：%v", transportErr)
+		}
 	}
 	if CommitOutcome(nil, nil) != nil || CommitOutcome(nil, io.ErrClosedPipe) != io.ErrClosedPipe {
 		t.Fatal("未运行钩子时应保留独立传输结果")
