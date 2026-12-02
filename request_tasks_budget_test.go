@@ -54,6 +54,9 @@ func TestRequestTaskShutdownUsesActiveBudgets(t *testing.T) {
 				if err := app.Close(); err != nil {
 					t.Fatal(err)
 				}
+				if snapshot := app.RequestTaskSnapshot(); snapshot.ShutdownTimeouts != 0 || snapshot.Completed != 2 || app.State() != ApplicationStateClosed {
+					t.Fatalf("预算内排空应成功关闭且不记停机超时：%+v，状态=%s", snapshot, app.State())
+				}
 			})
 		}
 	}

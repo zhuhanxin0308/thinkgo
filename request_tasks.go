@@ -149,7 +149,17 @@ func (app *App) WaitRequestTasks(ctx context.Context) error {
 	case <-idle:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("%w: active=%d: %w", ErrRequestTasksPending, app.RequestTaskSnapshot().Active, ctx.Err())
+		// 取消与排空可能同时就绪。只复查本次等待的信号，下一代新任务不延长旧等待。
+		registry.mu.Lock()
+		select {
+		case <-idle:
+			registry.mu.Unlock()
+			return nil
+		default:
+		}
+		active := registry.snapshot.Active
+		registry.mu.Unlock()
+		return fmt.Errorf("%w: active=%d: %w", ErrRequestTasksPending, active, ctx.Err())
 	}
 }
 
