@@ -163,6 +163,10 @@ func TestRememberSnapshotCopiesCacheHits(t *testing.T) {
 
 type rememberPrivateValue struct{ values []int }
 
+type rememberScalarResource int
+
+func (rememberScalarResource) Close() error { return nil }
+
 // 统一拒绝无法安全隔离的值；即使后端本来接受该值，也不能先写入再报错。
 func TestRememberSnapshotRejectsUnsafeValuesBeforeWrite(t *testing.T) {
 	cycle := map[string]interface{}{}
@@ -176,6 +180,9 @@ func TestRememberSnapshotRejectsUnsafeValuesBeforeWrite(t *testing.T) {
 		{"重叠切片", [][]int{backing[:2], backing[1:]}},
 		{"私有可变字段", rememberPrivateValue{values: []int{1}}},
 		{"锁状态", &sync.Mutex{}},
+		{"命名资源句柄", rememberScalarResource(1)},
+		{"私有资源字段", struct{ handle rememberScalarResource }{1}},
+		{"资源映射键", map[rememberScalarResource]string{1: "item"}},
 		{"通道", make(chan int)},
 		{"函数", func() {}},
 	} {
