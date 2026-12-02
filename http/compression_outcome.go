@@ -52,10 +52,26 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 		return
 	}
 	// net/http 拒绝给 1xx、204、304 写实体时，已提交的无实体响应仍完整。
-	if err == http.ErrBodyNotAllowed && (w.statusCode < http.StatusOK || w.statusCode == http.StatusNoContent || w.statusCode == http.StatusNotModified) {
-		return
+	if err == http.ErrBodyNotAllowed {
+		status := w.statusCode
+		if tracker := w.bodyPolicy; tracker != nil && tracker.Written() {
+			status = tracker.Status()
+		}
+		if !responseAllowsBody(status) {
+			return
+		}
 	}
+	w.recordTransportError(err)
+}
+
+// 处理器可以自行关闭公开写入器，已提交响应的首次传输失败仍必须由宿主收尾时中止。
+func (w *CompressionResponseWriter) recordTransportError(err error) {
 	w.compressionErr = errors.Join(w.compressionErr, err)
+	tracker := w.bodyPolicy
+	// 内层可能尚在缓冲。除非显式回滚或改送失败页，否则该错误随本次实体到达宿主。
+	if tracker != nil && (tracker.state == responseStateOpen || tracker.state == responseStateFinalCommitted) && tracker.transportErr == nil && !w.hasForeignEncoding() {
+		tracker.transportErr = err
+	}
 }
 
 func (w *CompressionResponseWriter) commitInProgress() bool {
@@ -75,10 +91,11 @@ func (w *CompressionResponseWriter) checkWritable() error {
 		if err := w.checkLateDigest(); err != nil {
 			return errors.Join(io.ErrClosedPipe, err)
 		}
-		return errors.Join(io.ErrClosedPipe, w.compressionErr)
+		// 正常关闭仅拒绝本次操作；先前发生的真实错误仍须穿过外层包装器。
+		return errors.Join(httpwriter.RefuseWrite(io.ErrClosedPipe), w.compressionErr)
 	}
 	if w.hasForeignEncoding() {
-		return ErrResponseBoundaryCrossed
+		return httpwriter.RefuseWrite(ErrResponseBoundaryCrossed)
 	}
 	return w.checkLateDigest()
 }
