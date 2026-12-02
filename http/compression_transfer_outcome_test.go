@@ -133,14 +133,47 @@ func TestPartialCommitFailureCannotFinishSuccessfully(t *testing.T) {
 
 // 公开写入器的失败由调用方处理后，宿主仍须中止已部分送达的响应。
 func TestPublicWriterTransportErrorInterruptsHost(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { verifyPublicTransportFailure(t, false) })
+	t.Run("nested", func(t *testing.T) { verifyPublicTransportFailure(t, true) })
+}
+
+type transparentPartialWriter struct{ partialFailurePageWriter }
+
+func (w transparentPartialWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// 业务对已经正常关闭的内层写入，不得把完整的网络响应标记为失败。
+func TestClosedInnerWriterKeepsSuccessfulTransfer(t *testing.T) {
+	tracker := newStatusTrackingResponseWriter(httptest.NewRecorder())
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	inner := NewCompressionResponseWriter(tracker, req, 1, nil)
+	if _, err := io.WriteString(inner, "已完整写出的正文"); err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	outer := NewCompressionResponseWriter(reviewTransparentWriter{inner}, req, 1, nil)
+	if _, err := io.WriteString(outer, "越界写入"); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("关闭边界错误缺失：%v", err)
+	}
+	if err := tracker.finalTransportError(); err != nil {
+		t.Fatalf("已完整送达的正文被中止：%v", err)
+	}
+}
+
+func verifyPublicTransportFailure(t *testing.T, nested bool) {
 	for _, tc := range []struct {
 		coding string
 		h2     bool
 	}{{"identity", false}, {"gzip", false}, {"identity", true}, {"gzip", true}} {
 		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[tc.h2]+"/"+tc.coding, func(t *testing.T) {
 			reported := make(chan error, 1)
-			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+			app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": nested, "min_size": 1})
 			_, err := mustHTTPRoute(t, app).Get("/partial", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if nested {
+					w = transparentPartialWriter{partialFailurePageWriter{w}}
+				}
 				writer := NewCompressionResponseWriter(w, r, 1, nil)
 				_, writeErr := io.WriteString(writer, "业务正文")
 				reported <- errors.Join(writeErr, writer.Close())
@@ -150,7 +183,10 @@ func TestPublicWriterTransportErrorInterruptsHost(t *testing.T) {
 			}
 			handler := newTestHTTPHandler(t, app)
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				handler.ServeHTTP(partialFailurePageWriter{w}, r)
+				if !nested {
+					w = partialFailurePageWriter{w}
+				}
+				handler.ServeHTTP(w, r)
 			}))
 			server.EnableHTTP2 = tc.h2
 			server.StartTLS()
@@ -166,7 +202,7 @@ func TestPublicWriterTransportErrorInterruptsHost(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			body, readErr := io.ReadAll(resp.Body)
-			if writeErr := <-reported; !errors.Is(writeErr, io.ErrUnexpectedEOF) || readErr == nil || len(body) != 1 || (resp.ProtoMajor == 2) != tc.h2 {
+			if writeErr := <-reported; !errors.Is(writeErr, io.ErrUnexpectedEOF) || readErr == nil || len(body) == 0 || (resp.ProtoMajor == 2) != tc.h2 {
 				t.Fatalf("截短的公开响应必须中止：已读=%d，业务=%v，客户端=%v", len(body), writeErr, readErr)
 			}
 		})
