@@ -298,6 +298,13 @@ func (w *CompressionResponseWriter) Close() error {
 		return w.compressionErr
 	}
 	w.closed = true
+	if w.hasForeignEncoding() {
+		if w.buffer.Len() > 0 {
+			w.buffer.Reset()
+			w.compressionErr = errors.Join(w.compressionErr, ErrResponseBoundaryCrossed)
+		}
+		return w.compressionErr
+	}
 	if !w.wroteHeader {
 		w.startWriter(true)
 		w.recordBodyError(w.flushBufferedBody())

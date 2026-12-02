@@ -62,12 +62,20 @@ func (w *CompressionResponseWriter) commitInProgress() bool {
 	return w.bodyPolicy != nil && w.bodyPolicy.state == responseStatePreparing
 }
 
+// 同级包装器找不到已实际提交的编码器，不能把普通实体插入同一传输。
+func (w *CompressionResponseWriter) hasForeignEncoding() bool {
+	return w.inner == nil && w.bodyPolicy != nil && w.bodyPolicy.encodedHeader != nil && w.pooledWriter == nil
+}
+
 func (w *CompressionResponseWriter) checkWritable() error {
 	if w.commitInProgress() {
 		return ErrResponseBoundaryCrossed
 	}
 	if w.closed {
 		return errors.Join(io.ErrClosedPipe, w.compressionErr)
+	}
+	if w.hasForeignEncoding() {
+		return ErrResponseBoundaryCrossed
 	}
 	return w.checkLateDigest()
 }
