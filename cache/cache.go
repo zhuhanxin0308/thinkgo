@@ -222,6 +222,9 @@ func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if err := validateCacheTTL(options.Expire); err != nil {
 		return err
 	}
+	if err := validateNamespacePrefixes(options.Prefix, options.TagPrefix); err != nil {
+		return err
+	}
 	if options.Prefix != "" || options.TagPrefix != "" {
 		return fmt.Errorf("%w: 请在注册前通过 NewNamespaceDriver 设置 Prefix 和 TagPrefix", ErrInvalidCacheStore)
 	}

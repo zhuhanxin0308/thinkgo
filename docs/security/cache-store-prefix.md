@@ -2,7 +2,9 @@
 
 Issue #39 concerned a low-level option that was accepted without changing any
 backend key. `Cache.ConfigureStore` sets the default TTL for a registered view.
-A nonempty `StoreOptions.Prefix` or `StoreOptions.TagPrefix` returns an error
+It validates the TTL, business prefix and tag prefix in that order. A malformed
+prefix retains its field error, `ErrInvalidCacheKey` or `ErrInvalidCacheTag`.
+A valid nonempty `StoreOptions.Prefix` or `StoreOptions.TagPrefix` returns an error
 wrapping `ErrInvalidCacheStore` before the TTL changes. The error directs callers
 to `NewNamespaceDriver`, which assigns the storage keys for data and tag indexes.
 

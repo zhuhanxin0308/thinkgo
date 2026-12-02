@@ -90,17 +90,23 @@ func NewNamespaceDriver(driver Driver, prefix string, tagPrefix string) (*Namesp
 	if tagPrefix == "" {
 		tagPrefix = "tag:"
 	}
-	if len(prefix) > maxCacheKeyBytes || !utf8.ValidString(prefix) || hasControlCharacter(prefix) {
-		return nil, fmt.Errorf("%w: store 前缀非法", ErrInvalidCacheKey)
+	if err := validateNamespacePrefixes(prefix, tagPrefix); err != nil {
+		return nil, err
 	}
-	if len(tagPrefix) > maxCacheTagBytes || !utf8.ValidString(tagPrefix) || hasControlCharacter(tagPrefix) {
-		return nil, fmt.Errorf("%w: store 标签前缀非法", ErrInvalidCacheTag)
-	}
-	// Length framing makes every configured namespace a distinct key prefix,
-	// including empty and nested prefixes. Do not fall back to legacy keys:
-	// their unframed representation cannot identify the owning namespace.
+	// 业务前缀按字节长度编码，空前缀与嵌套前缀也有明确边界。
 	namespace := cachekey.Namespace(prefix)
 	return &NamespaceDriver{driver: driver, tagPrefix: tagPrefix, namespace: namespace}, nil
+}
+
+// 构造和配置都先检查业务前缀，再检查标签前缀，以保留字段错误的身份与顺序。
+func validateNamespacePrefixes(prefix, tagPrefix string) error {
+	if len(prefix) > maxCacheKeyBytes || !utf8.ValidString(prefix) || hasControlCharacter(prefix) {
+		return fmt.Errorf("%w: store 前缀非法", ErrInvalidCacheKey)
+	}
+	if len(tagPrefix) > maxCacheTagBytes || !utf8.ValidString(tagPrefix) || hasControlCharacter(tagPrefix) {
+		return fmt.Errorf("%w: store 标签前缀非法", ErrInvalidCacheTag)
+	}
+	return nil
 }
 
 func (driver *NamespaceDriver) key(key string) string {
