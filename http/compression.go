@@ -658,7 +658,12 @@ func (w *CompressionResponseWriter) startCompressedWriter() {
 		return
 	}
 
-	w.Header().Del("Content-Length")
+	// 业务可以直接向 Header 映射写入非规范拼写；任何原实体长度都不能随编码后的字节发送。
+	for field := range w.Header() {
+		if strings.EqualFold(field, "Content-Length") {
+			delete(w.Header(), field)
+		}
+	}
 	w.Header().Set("Content-Encoding", w.encoding)
 	w.commitHeader(compressor)
 	w.pooledWriter = compressor
