@@ -51,6 +51,8 @@
 
 `browser_cookie` 下缺省 `app.csrf_enable` 和 `security_headers.enable` 现在默认开启；`stateless_api` 和未使用 Session/CSRF 的旧配置保持关闭。没有显式档案、但启用 Session 的应用会推导为 `browser_cookie`，同样采用浏览器默认值。已有显式 false 不被覆盖；生产和严格模式拒绝关闭 CSRF。安全响应头可通过显式 false 退出，CSP/frame/COOP 等也可按原配置定制。
 
+新建项目的 `config/security_headers.json` 默认写入 `"baseline": true`，仅设置 `X-Content-Type-Options: nosniff` 和 `Referrer-Policy: strict-origin-when-cross-origin`，不限制内联脚本、嵌入、摄像头或跨域资源，也不启用 Session 或 CSRF。显式 `enable: true` 或有效的 `browser_cookie` 档案继续使用完整安全头策略，`enable: false` 关闭两种策略。基础策略不替代生产配置，`deploy:check --strict` 仍要求显式启用完整策略。
+
 升级前应检查已有页面的内联脚本、CDN、跨域资源和嵌入策略，并配置合适的安全头；表单/JavaScript 的状态变更请求必须提交有效 CSRF token。显式关闭只用于已有经过评估的兼容流程，不意味着该应用已受这些保护。默认值只更新当前实例和中间件，不写回冻结项目配置，无状态兄弟应用不会继承浏览器实例的运行时开关。
 
 严格模式不配置 TLS 证书、可信代理、限流、上传策略、数据库连接预算或网关规则，也不替业务执行对象授权或凭据验证。认证和权限提升须使用请求 Session 的 `SetAuthenticated` 或正确调用 `Regenerate`，并处理最终持久化失败，详见[会话认证边界](session-identity.md)。现有 `app_env=production` 的其他专用诊断不会因这个开关自动推广到预发。
