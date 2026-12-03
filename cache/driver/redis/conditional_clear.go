@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"errors"
-	"strings"
 )
 
 var errConditionalClearPreserved = errors.New("条件清理保留当前 Redis 值")
@@ -32,7 +31,8 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 	}
 	ctx, cancel := context.WithTimeout(parent, c.opTimeout*5)
 	defer cancel()
-	physicalPrefix := c.withPrefix(prefix)
+	scope := c.dataScope(prefix)
+	physicalPrefix := scope.physical
 	var cursor uint64
 	for {
 		keys, next, err := c.client.Scan(ctx, cursor, redisScanPattern(physicalPrefix), 256).Result()
@@ -40,17 +40,17 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 			return err
 		}
 		for _, key := range keys {
-			eligible, scopeErr := redisClearKeyEligible(key, c.prefix, physicalPrefix)
+			eligible, scopeErr := c.clearKeyEligible(key, physicalPrefix)
 			if !eligible && scopeErr == nil {
 				continue
 			}
-			if match != nil && !match(strings.TrimPrefix(key, c.prefix)) {
+			if match != nil && !match(scope.logicalKey(key)) {
 				continue
 			}
 			if scopeErr != nil {
 				return scopeErr
 			}
-			err = c.updateAtomicContext(ctx, strings.TrimPrefix(key, c.prefix), 0, true, func(value interface{}, found bool) (interface{}, bool, error) {
+			err = c.updateAtomicContext(ctx, scope.logicalKey(key), 0, true, func(value interface{}, found bool) (interface{}, bool, error) {
 				if !found {
 					return nil, false, errConditionalClearPreserved
 				}

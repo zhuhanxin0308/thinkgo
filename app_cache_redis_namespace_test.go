@@ -208,3 +208,29 @@ func TestAppRedisNamespaceValidatesPrefixBeforeConstruction(t *testing.T) {
 		}
 	}
 }
+
+func TestAppCacheRedisIsolatedLayout(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+		"default": "primary",
+		"stores":  map[string]any{"primary": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "购物车", "key_layout": "isolated-v1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	const key = "doc:__thinkgo_lock__:intro"
+	if err := manager.Set(key, "stored"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := manager.Get(key); err != nil || found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+}
