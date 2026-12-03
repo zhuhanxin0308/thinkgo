@@ -303,7 +303,9 @@ func (m *Model) insertOwnedRecord(r *modelRecord, before map[string]any) error {
 		r.uncertain = ErrPartialWrite
 		return &PartialWriteError{Result: result, Cause: err}
 	}
-	snapshot, err := snapshotModelFields(r.owner)
+	snapshot, err := snapshotSelectedModelFields(r.owner, func(column string) bool {
+		return column == pk || (autoTS && (column == createField || column == updateField))
+	})
 	if err != nil {
 		r.uncertain = ErrPartialWrite
 		return &PartialWriteError{Result: result, Cause: err}
@@ -420,7 +422,9 @@ func (m *Model) deleteOwnedRecord(force, restore bool) error {
 				return fmt.Errorf("%w: %w", ErrPartialWrite, err)
 			}
 		}
-		snapshot, err := snapshotModelFields(r.owner)
+		snapshot, err := snapshotSelectedModelFields(r.owner, func(column string) bool {
+			return column == deleteField || column == updateField
+		})
 		if err != nil {
 			r.uncertain = ErrPartialWrite
 			return fmt.Errorf("%w: %w", ErrPartialWrite, err)

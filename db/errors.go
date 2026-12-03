@@ -31,6 +31,10 @@ var (
 	ErrDatabaseManagerClosed = errors.New("数据库连接管理器已关闭")
 	// ErrConnectionFactoryAborted 表示连接工厂在返回前退出，等待者可以重新发起构建。
 	ErrConnectionFactoryAborted = errors.New("数据库连接工厂在返回前退出")
+	// ErrConnectionDependencyCycle 表示本次构建的动态解析会形成等待环。
+	ErrConnectionDependencyCycle = errors.New("数据库连接工厂依赖循环")
+	// ErrConnectionResolverExpired 表示解析器所属工厂回调已经退出。
+	ErrConnectionResolverExpired = errors.New("数据库连接工厂解析器已失效")
 	// ErrConnectionCloseAborted 表示驱动在报告物理连接的关闭结果前异常退出。
 	ErrConnectionCloseAborted = errors.New("数据库连接在报告关闭结果前退出")
 	// ErrTimestampOverflow 表示 Unix 时间戳无法安全写入字段当前整数类型。

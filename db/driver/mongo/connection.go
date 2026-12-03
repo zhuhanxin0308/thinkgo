@@ -39,7 +39,7 @@ type MongoConnection struct {
 }
 
 // NewConnectionWithDefaultBSON 包装使用驱动默认 BSON 注册表的客户端。
-// 默认解码器为每行分配独占的二进制缓冲区；自定义解码器应通过 MongoConnection 的 Client 字段注入。
+// 默认解码器为每行分配独占的文档、数组和二进制缓冲区；自定义解码器应通过 MongoConnection 的 Client 字段注入。
 func NewConnectionWithDefaultBSON(client *mongo.Client, database string, timeout time.Duration) *MongoConnection {
 	return &MongoConnection{Client: client, Database: database, OperationTimeout: timeout, defaultBSONClient: client}
 }
@@ -406,7 +406,7 @@ func (c *MongoConnection) iterateMongoCursor(parent context.Context, request Sel
 		if ownedDocument {
 			target = document
 		}
-		normalizer := mongoResultNormalizer{location: c.Location(), ownedBinary: ownedDocument}
+		normalizer := mongoResultNormalizer{location: c.Location(), ownedDecoded: ownedDocument}
 		row := normalizer.document(document, target, request.PrimaryKey(), request.ModelPrimaryKey())
 		if excludesID {
 			delete(row, "_id")

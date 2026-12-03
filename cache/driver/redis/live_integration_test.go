@@ -103,6 +103,8 @@ func connectLiveRedis(tb testing.TB) *Redis {
 
 // TestLiveRedisOperationContract 验证真实 Redis 的序列化、TTL、原子计数、分布式锁和命名空间清理。
 func TestLiveRedisOperationContract(t *testing.T) {
+	t.Run("IsolatedKeyLayout", testLiveRedisIsolatedKeyLayout)
+
 	driver := connectLiveRedis(t)
 	if err := driver.Set("value", map[string]interface{}{"name": "Ada", "count": 7}, 0); err != nil {
 		t.Fatal(err)
@@ -300,4 +302,15 @@ func BenchmarkLiveRedisBatchRoundTrip(b *testing.B) {
 			}
 		}
 	})
+}
+
+func testLiveRedisIsolatedKeyLayout(t *testing.T) {
+	config, ok, err := liveRedisConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Skip("THINKGO_LIVE_REDIS_* 未配置")
+	}
+	testIsolatedRedisKeyLayout(t, config, fmt.Sprintf("thinkgo:layout:%d:%d:", os.Getpid(), time.Now().UnixNano()))
 }

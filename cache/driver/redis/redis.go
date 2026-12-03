@@ -36,6 +36,7 @@ var redisHostnameLabelPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{
 type Redis struct {
 	client       *redis.Client
 	prefix       string
+	isolatedRoot string
 	opTimeout    time.Duration
 	allowFlushDB bool
 	closeOnce    sync.Once
@@ -46,7 +47,7 @@ type Redis struct {
 func NewRedis(config map[string]interface{}) (*Redis, error) {
 	allowed := map[string]struct{}{
 		"host": {}, "port": {}, "password": {}, "select": {},
-		"timeout_ms": {}, "prefix": {}, "allow_flush_db": {},
+		"timeout_ms": {}, "prefix": {}, "allow_flush_db": {}, "key_layout": {},
 		"tls_enable": {}, "tls_server_name": {}, "tls_insecure_skip_verify": {},
 	}
 	for key := range config {
@@ -111,6 +112,17 @@ func NewRedis(config map[string]interface{}) (*Redis, error) {
 		prefix = value
 	}
 
+	isolatedRoot := ""
+	if raw, ok := config["key_layout"]; ok {
+		layout, valid := raw.(string)
+		if !valid || (layout != "legacy" && layout != "isolated-v1") {
+			return nil, invalidRedisConfig("key_layout", "必须是 legacy 或 isolated-v1")
+		}
+		if layout == "isolated-v1" {
+			isolatedRoot = redisIsolatedRoot(prefix)
+		}
+	}
+
 	allowFlushDB := false
 	if raw, ok := config["allow_flush_db"]; ok {
 		value, valid := raw.(bool)
@@ -170,6 +182,7 @@ func NewRedis(config map[string]interface{}) (*Redis, error) {
 	return &Redis{
 		client:       client,
 		prefix:       prefix,
+		isolatedRoot: isolatedRoot,
 		opTimeout:    opTimeout,
 		allowFlushDB: allowFlushDB,
 	}, nil
@@ -185,7 +198,11 @@ func (c *Redis) CacheResourceIdentity() string {
 		return ""
 	}
 	options := c.client.Options()
-	return fmt.Sprintf("redis:%s:%d:%s", strings.ToLower(options.Addr), options.DB, c.prefix)
+	kind := "redis"
+	if c.isolatedRoot != "" {
+		kind = "redis-isolated-v1"
+	}
+	return fmt.Sprintf("%s:%s:%d:%s", kind, strings.ToLower(options.Addr), options.DB, c.prefix)
 }
 
 func validRedisHost(host string) bool {
@@ -267,10 +284,6 @@ func (c *Redis) contextWithParent(parent context.Context) (context.Context, cont
 		parent = context.Background()
 	}
 	return context.WithTimeout(parent, c.opTimeout)
-}
-
-func (c *Redis) withPrefix(key string) string {
-	return c.prefix + key
 }
 
 func (c *Redis) validateClient() error {
@@ -510,7 +523,7 @@ func (c *Redis) ClearContext(parent context.Context) error {
 	if c.prefix == "" && !c.allowFlushDB {
 		return ErrUnsafeRedisFlush
 	}
-	return c.clearPhysicalPrefixContext(parent, c.prefix)
+	return c.clearDataPrefixContext(parent, "")
 }
 
 // redisScanPattern 转义 Redis glob 元字符，确保前缀只按字面量匹配。
@@ -578,7 +591,7 @@ func (c *Redis) AcquireLockContext(parent context.Context, key string, owner str
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	return c.client.SetNX(ctx, c.withPrefix(key), owner, ttl).Result()
+	return c.client.SetNX(ctx, c.lockKey(key), owner, ttl).Result()
 }
 
 // ReleaseLock 通过 Lua 脚本保证只有 owner 匹配时才删除锁。
@@ -605,7 +618,7 @@ return 0
 `
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	result, err := c.client.Eval(ctx, releaseScript, []string{c.withPrefix(key)}, owner).Int64()
+	result, err := c.client.Eval(ctx, releaseScript, []string{c.lockKey(key)}, owner).Int64()
 	return result > 0, err
 }
 
@@ -637,7 +650,7 @@ return 0
 `
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	result, err := c.client.Eval(ctx, renewScript, []string{c.withPrefix(key)}, owner, strconv.FormatInt(milliseconds, 10)).Int64()
+	result, err := c.client.Eval(ctx, renewScript, []string{c.lockKey(key)}, owner, strconv.FormatInt(milliseconds, 10)).Int64()
 	return result > 0, err
 }
 

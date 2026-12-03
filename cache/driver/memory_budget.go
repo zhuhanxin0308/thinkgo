@@ -160,6 +160,16 @@ func (g *memoryGraphInspection) inspect(value reflect.Value, depth int) error {
 			}
 		}
 	case reflect.Struct:
+		// Canonical UTC needs no retained external location and no conversion.
+		// Equal (same instant) would silently admit an unaccounted custom zone.
+		if value.Type() == reflect.TypeFor[time.Time]() && value.CanInterface() {
+			at := value.Interface().(time.Time)
+			if at == at.UTC() {
+				return nil
+			}
+			return ErrUnsupportedMemoryValue
+		}
+
 		for i := 0; i < value.NumField(); i++ {
 			if value.Type().Field(i).PkgPath != "" {
 				if !budgetInlineType(value.Field(i).Type(), depth+1) {

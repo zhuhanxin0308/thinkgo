@@ -36,7 +36,8 @@ type DatabaseStore struct {
 	sessionMu       sync.Mutex
 	lockErr         error
 	savepointErr    error
-	schemaMu        sync.Mutex
+	schemaOnce      sync.Once
+	schemaGate      chan struct{}
 	appliedTimeMu   sync.Mutex
 	lastAppliedAt   time.Time
 }
@@ -97,8 +98,17 @@ func (store *DatabaseStore) Ensure(ctx context.Context) error {
 	if store == nil || store.database == nil || ctx == nil {
 		return fmt.Errorf("%w: 迁移存储或上下文为空", ErrInvalidMigration)
 	}
-	store.schemaMu.Lock()
-	defer store.schemaMu.Unlock()
+	store.schemaOnce.Do(func() { store.schemaGate = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case store.schemaGate <- struct{}{}:
+		defer func() { <-store.schemaGate }()
+	}
+	// 取消与获得资格可能同时发生；取消的调用不能进入目录查询。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	definitions, err := migrationTableDefinitions(store.dialect)
 	if err != nil {
 		return err
