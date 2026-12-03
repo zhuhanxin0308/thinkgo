@@ -249,7 +249,7 @@ func TestDBCacheConcurrentCounterUsesTableLock(t *testing.T) {
 			t.Fatalf("并发 DB 计数失败: %v", incErr)
 		}
 	}
-	if value, found, getErr := first.Get("counter"); getErr != nil || !found || value != float64(workers) {
+	if value, found, getErr := first.Get("counter"); getErr != nil || !found || value != int64(workers) {
 		t.Fatalf("并发 DB 计数结果错误: value=%#v found=%t err=%v", value, found, getErr)
 	}
 }

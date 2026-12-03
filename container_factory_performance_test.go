@@ -170,8 +170,8 @@ func TestContainerRequestFactoryWithScopedContext(t *testing.T) {
 	}
 }
 
-// TestContainerDirectFactoryRejectsStaleGeneration 验证三种生命周期的直接调用都拒绝重绑定前的在途结果。
-func TestContainerDirectFactoryRejectsStaleGeneration(t *testing.T) {
+// TestContainerDirectFactoryRespectsBindingLifetimes 验证直接工厂按原生命周期交付在途结果。
+func TestContainerDirectFactoryRespectsBindingLifetimes(t *testing.T) {
 	for _, lifecycle := range []LifecycleType{Factory, Singleton, Scoped} {
 		t.Run(map[LifecycleType]string{Factory: "factory", Singleton: "singleton", Scoped: "scoped"}[lifecycle], func(t *testing.T) {
 			container := NewContainer()
@@ -189,22 +189,28 @@ func TestContainerDirectFactoryRejectsStaleGeneration(t *testing.T) {
 					container.BindScoped("service", factory)
 				}
 			}
+			original := new(fwcontext.Request)
 			bind(func(*http.Request, ...fwcontext.RequestOption) (*fwcontext.Request, error) {
 				close(started)
 				<-release
-				return new(fwcontext.Request), nil
+				return original, nil
 			})
-			finished := make(chan error, 1)
+			finished := make(chan containerResolutionResult, 1)
 			go func() {
-				_, err := scope.Make("service", nil)
-				finished <- err
+				value, err := scope.Make("service", nil)
+				finished <- containerResolutionResult{value, err}
 			}()
 			<-started
 			replacement := new(fwcontext.Request)
 			bind(func(*http.Request, ...fwcontext.RequestOption) (*fwcontext.Request, error) { return replacement, nil })
 			close(release)
-			if err := <-finished; err == nil || !strings.Contains(err.Error(), "binding changed") {
-				t.Fatalf("旧代际工厂结果未失效: %v", err)
+			old := <-finished
+			if lifecycle == Scoped {
+				if old.value != nil || old.err == nil || !strings.Contains(old.err.Error(), "binding changed") {
+					t.Fatalf("已失效的作用域工厂应返回空实例和错误：%+v", old)
+				}
+			} else if old.err != nil || old.value != original {
+				t.Fatalf("原调用未收到成功结果：%+v", old)
 			}
 			if value, err := scope.Make("service", nil); err != nil || value != replacement {
 				t.Fatalf("新代际工厂未生效: value=%v err=%v", value, err)

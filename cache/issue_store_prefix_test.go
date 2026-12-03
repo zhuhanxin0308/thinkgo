@@ -10,38 +10,43 @@ import (
 )
 
 func TestIssue39ConfigureStoreRejectsIgnoredPrefixAtomically(t *testing.T) {
-	manager := NewCache(nil, cacheDriver.NewMemory())
+	backend := &thinkPHPStoreDriver{}
+	manager := NewCache(nil, backend)
 	t.Cleanup(func() {
 		if err := manager.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-	original := StoreOptions{Expire: time.Minute, TagPrefix: "original:"}
-	if err := manager.ConfigureStore(defaultStoreName, original); err != nil {
+	const alias = "primary"
+	if err := manager.RegisterStore(alias, backend); err != nil {
 		t.Fatal(err)
 	}
-	for _, prefix := range []string{"tenant-a:", "tenant-b:", "租户:", " "} {
-		t.Run(prefix, func(t *testing.T) {
-			err := manager.ConfigureStore(defaultStoreName, StoreOptions{Prefix: prefix, Expire: time.Hour, TagPrefix: "changed:"})
+	views := map[string]time.Duration{defaultStoreName: time.Minute, alias: time.Second}
+	for name, ttl := range views {
+		if err := manager.ConfigureStore(name, StoreOptions{Expire: ttl}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name := range views {
+		for _, options := range []StoreOptions{
+			{Prefix: "租户:"}, {Prefix: " "}, {TagPrefix: "tag:"}, {TagPrefix: "标签:"}, {TagPrefix: " "},
+			{Prefix: "租户:", TagPrefix: "标签:"},
+		} {
+			options.Expire = time.Hour
+			err := manager.ConfigureStore(name, options)
 			if !errors.Is(err, ErrInvalidCacheStore) || !strings.Contains(err.Error(), "NewNamespaceDriver") {
-				t.Fatalf("ignored prefix must fail with actionable store error: %v", err)
+				t.Errorf("运行期设置前缀应返回命名空间指引：%s，%+v，%v", name, options, err)
 			}
-			manager.state.storesMu.RLock()
-			got := manager.state.storeOptions[defaultStoreName]
-			manager.state.storesMu.RUnlock()
-			if got != original {
-				t.Fatalf("failed configuration changed options: %#v", got)
-			}
-		})
+		}
 	}
-	if err := manager.ConfigureStore(defaultStoreName, StoreOptions{Expire: time.Second}); err != nil {
-		t.Fatal(err)
-	}
-	manager.state.storesMu.RLock()
-	got := manager.state.storeOptions[defaultStoreName]
-	manager.state.storesMu.RUnlock()
-	if got.Expire != time.Second || got.TagPrefix != "tag:" {
-		t.Fatalf("valid options did not apply: %#v", got)
+	for name, ttl := range views {
+		view, err := manager.Store(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := view.Set("key", "value"); err != nil || backend.ttl != ttl {
+			t.Errorf("被拒绝的设置改变了视图默认有效期：%s，实际 %s，期望 %s，错误 %v", name, backend.ttl, ttl, err)
+		}
 	}
 }
 
@@ -94,6 +99,35 @@ func TestIssue39ExplicitNamespacesKeepSharedBackendIsolated(t *testing.T) {
 	}
 	if value, found, err := other.Get("same"); err != nil || !found || value != "B" {
 		t.Fatalf("flush crossed namespaces: %v %v %v", value, found, err)
+	}
+}
+
+// 有效期、业务前缀和标签前缀按字段顺序报告错误，已配置的有效期保持可观测的一致性。
+func TestConfigureStoreRetainsNamespaceValidationErrors(t *testing.T) {
+	backend := &thinkPHPStoreDriver{}
+	manager := NewCache(nil, backend)
+	const original = time.Minute
+	if err := manager.ConfigureStore(defaultStoreName, StoreOptions{Expire: original}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		options StoreOptions
+		want    error
+	}{
+		{StoreOptions{Expire: -time.Second, Prefix: "a\n", TagPrefix: "b\n"}, ErrInvalidCacheTTL},
+		{StoreOptions{Prefix: "a\n", TagPrefix: "b\n"}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: string([]byte{0xff})}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: strings.Repeat("a", maxCacheKeyBytes+1)}, ErrInvalidCacheKey},
+		{StoreOptions{Prefix: "租户:", TagPrefix: "b\n"}, ErrInvalidCacheTag},
+		{StoreOptions{TagPrefix: string([]byte{0xff})}, ErrInvalidCacheTag},
+		{StoreOptions{TagPrefix: strings.Repeat("b", maxCacheTagBytes+1)}, ErrInvalidCacheTag},
+	} {
+		if err := manager.ConfigureStore(defaultStoreName, test.options); !errors.Is(err, test.want) {
+			t.Errorf("配置拒绝原因错误：得到 %v，期望 %v", err, test.want)
+		}
+		if err := manager.Set("key", "value"); err != nil || backend.ttl != original {
+			t.Errorf("拒绝非法字段后有效期错误：%s，错误 %v", backend.ttl, err)
+		}
 	}
 }
 

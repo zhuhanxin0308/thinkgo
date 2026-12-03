@@ -20,10 +20,11 @@ var (
 type Handler func(*context.Request, func(*context.Request) *context.Response) *context.Response
 
 // Terminator 定义响应发送后的终结回调。
+// 回调访问写入器及其 Header 的有效期止于 ServeHTTP 返回，保存的头映射和值切片也受此限制。
 type Terminator func(*context.Request, *context.Response)
 
 // ContextTerminator 定义能够感知请求收尾取消和截止时间的终结回调。
-// 新中间件应优先使用该契约；旧 Terminator 继续保持兼容。
+// 回调应响应收尾上下文的取消并及时返回；写入器及其 Header 的有效期与 Terminator 相同。
 type ContextTerminator func(stdcontext.Context, *context.Request, *context.Response)
 
 // TerminationCallback 是请求实际执行过的单个终结回调快照。

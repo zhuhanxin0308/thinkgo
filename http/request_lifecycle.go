@@ -281,20 +281,20 @@ func (h *Http) End(response *fwcontext.Response) {
 	}
 	endContext, cancelEnd := requestEndContext(request, h.srvConf.RequestEndTimeout)
 	defer cancelEnd()
-	if err := h.endRequestContext(endContext, response, state, h.requestEndPlan()); err != nil {
+	if _, err := h.endRequestContext(endContext, response, state, h.requestEndPlan()); err != nil {
 		// 错误日志复用同一收尾预算；若事件已耗尽截止时间，RecordContext
 		// 会立即返回并累计拒绝数，不能在 End 返回前再开启第二段等待。
 		_ = h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err)
 	}
 }
 
-// endRequestContext 让 ServeHTTP 的日志和真实收尾共用预算；直接 End 也复用同一监督原语。
+// endRequestContext 只在收到监督任务的完成信号后返回 true；超时返回时回调可能仍持有响应头。
 func (h *Http) endRequestContext(
 	endContext stdcontext.Context,
 	response *fwcontext.Response,
 	state *requestEndState,
 	plan event.TerminalPlan,
-) error {
+) (bool, error) {
 	result := make(chan error, 1)
 	go func() {
 		var endErr error
@@ -308,13 +308,13 @@ func (h *Http) endRequestContext(
 	}()
 	select {
 	case err := <-result:
-		return err
+		return true, err
 	case <-endContext.Done():
 		select {
 		case err := <-result:
-			return err
+			return true, err
 		default:
-			return endContext.Err()
+			return false, endContext.Err()
 		}
 	}
 }

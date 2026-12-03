@@ -102,16 +102,16 @@ type cacheResourceIdentified interface {
 }
 
 type cacheState struct {
-	stores       map[string]Driver
-	storeOptions map[string]StoreOptions
-	storesMu     sync.RWMutex
-	operationMu  sync.RWMutex
-	tagMu        sync.RWMutex
-	rememberMu   sync.Mutex
-	remembering  map[string]*rememberCall
-	closeOnce    sync.Once
-	closeErr     error
-	closed       bool
+	stores      map[string]Driver
+	storeTTLs   map[string]time.Duration
+	storesMu    sync.RWMutex
+	operationMu sync.RWMutex
+	tagMu       sync.RWMutex
+	rememberMu  sync.Mutex
+	remembering map[string]*rememberCall
+	closeOnce   sync.Once
+	closeErr    error
+	closed      bool
 
 	// rememberNamespaces 仅用于本管理器的合并加载，不进入持久化元数据。
 	rememberNamespaces map[string]string
@@ -124,9 +124,9 @@ type Cache struct {
 	debug     *debug.Debug
 }
 
-// StoreOptions 定义缓存 store 的默认有效期和标签前缀。
+// StoreOptions 定义已注册缓存视图的默认有效期。
+// Prefix 和 TagPrefix 在注册前传给 NewNamespaceDriver，ConfigureStore 会拒绝这两个字段的非空值。
 type StoreOptions struct {
-	// Prefix 保留用于识别错误配置；ConfigureStore 拒绝非空值。注册前请使用 NewNamespaceDriver。
 	Prefix    string
 	Expire    time.Duration
 	TagPrefix string
@@ -147,13 +147,12 @@ type Lock struct {
 func NewCache(trace *debug.Debug, driver Driver) *Cache {
 	state := &cacheState{
 		stores:             make(map[string]Driver),
-		storeOptions:       make(map[string]StoreOptions),
+		storeTTLs:          make(map[string]time.Duration),
 		rememberNamespaces: make(map[string]string),
 		remembering:        make(map[string]*rememberCall),
 	}
 	if !isNilCacheDriver(driver) {
 		state.stores[defaultStoreName] = driver
-		state.storeOptions[defaultStoreName] = StoreOptions{TagPrefix: "tag:"}
 		state.rememberNamespaces[defaultStoreName] = defaultStoreName
 	}
 	return &Cache{state: state, storeName: defaultStoreName, debug: trace}
@@ -209,16 +208,10 @@ func (c *Cache) RegisterStore(name string, driver Driver) error {
 	}
 	c.state.stores[name] = driver
 	c.state.rememberNamespaces[name] = rememberNamespace
-	if c.state.storeOptions == nil {
-		c.state.storeOptions = make(map[string]StoreOptions)
-	}
-	if _, exists := c.state.storeOptions[name]; !exists {
-		c.state.storeOptions[name] = StoreOptions{TagPrefix: "tag:"}
-	}
 	return nil
 }
 
-// ConfigureStore 设置默认有效期和标签前缀，不改变已注册驱动的键空间。
+// ConfigureStore 设置指定缓存视图的默认有效期。键空间在注册驱动前确定。
 func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if c == nil || c.state == nil {
 		return ErrCacheDriverNotConfigured
@@ -226,13 +219,14 @@ func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if !cacheStorePattern.MatchString(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidCacheStore, name)
 	}
-	var err error
-	options, err = validateStoreOptions(options)
-	if err != nil {
+	if err := validateCacheTTL(options.Expire); err != nil {
 		return err
 	}
-	if options.Prefix != "" {
-		return fmt.Errorf("%w: ConfigureStore 不支持 Prefix；请在注册前使用 NewNamespaceDriver 显式隔离键空间", ErrInvalidCacheStore)
+	if err := validateNamespacePrefixes(options.Prefix, options.TagPrefix); err != nil {
+		return err
+	}
+	if options.Prefix != "" || options.TagPrefix != "" {
+		return fmt.Errorf("%w: 请在注册前通过 NewNamespaceDriver 设置 Prefix 和 TagPrefix", ErrInvalidCacheStore)
 	}
 	c.state.storesMu.Lock()
 	defer c.state.storesMu.Unlock()
@@ -242,28 +236,8 @@ func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if _, exists := c.state.stores[name]; !exists {
 		return fmt.Errorf("%w: %s", ErrCacheStoreNotFound, name)
 	}
-	if c.state.storeOptions == nil {
-		c.state.storeOptions = make(map[string]StoreOptions)
-	}
-	c.state.storeOptions[name] = options
+	c.state.storeTTLs[name] = options.Expire
 	return nil
-}
-
-// validateStoreOptions 为配置和命名空间构造复用同一组值校验。
-func validateStoreOptions(options StoreOptions) (StoreOptions, error) {
-	if options.Expire < 0 || options.Expire > MaxCacheTTL {
-		return StoreOptions{}, fmt.Errorf("%w: %s", ErrInvalidCacheTTL, options.Expire)
-	}
-	if len(options.Prefix) > maxCacheKeyBytes || !utf8.ValidString(options.Prefix) || hasControlCharacter(options.Prefix) {
-		return StoreOptions{}, fmt.Errorf("%w: store 前缀非法", ErrInvalidCacheKey)
-	}
-	if options.TagPrefix == "" {
-		options.TagPrefix = "tag:"
-	}
-	if len(options.TagPrefix) > maxCacheTagBytes || !utf8.ValidString(options.TagPrefix) || hasControlCharacter(options.TagPrefix) {
-		return StoreOptions{}, fmt.Errorf("%w: store 标签前缀非法", ErrInvalidCacheTag)
-	}
-	return options, nil
 }
 
 // Store 返回指定 store 的不可变视图；未知名称不会静默回退。
@@ -456,6 +430,7 @@ func (c *Cache) Remember(key string, ttl time.Duration, callback func() (interfa
 
 // RememberContext 合并并发加载。只要仍有调用方等待，框架的二次读取和写回就继续。
 // 回调在首个调用者的协程运行，其返回的错误会传给仍在等待的调用方。
+// 成功结果与回调原值、存储值及其他调用者隔离；无法安全复制的值在写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Duration, callback func() (interface{}, error)) (interface{}, error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
@@ -473,15 +448,15 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	c.state.storesMu.RLock()
 	rememberNamespace := c.state.rememberNamespaces[c.storeName]
 	c.state.storesMu.RUnlock()
 	callKey := rememberNamespace + "\x00" + key
-	return c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
+	value, err := c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
 		if value, found, err := c.GetContext(call.activeContext(), key); err != nil || found {
-			return value, err
+			return copyRememberResult(value, err)
 		}
 		if err := call.activeContext().Err(); err != nil {
 			return nil, err
@@ -491,11 +466,16 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 			call.callbackFailed = true
 			return nil, err
 		}
-		if err = c.SetContext(call.activeContext(), key, value, ttl); err != nil {
+		private, stored, err := prepareRememberValue(value)
+		if err != nil {
 			return nil, err
 		}
-		return value, nil
+		if err = c.SetContext(call.activeContext(), key, stored, ttl); err != nil {
+			return nil, err
+		}
+		return private, nil
 	})
+	return copyRememberResult(value, err)
 }
 
 // RememberWithLock 在缓存未命中时使用驱动锁跨管理器合并加载；不支持锁的驱动会明确失败。
@@ -506,6 +486,7 @@ func (c *Cache) RememberWithLock(key string, ttl, lockTTL time.Duration, callbac
 }
 
 // RememberWithLockContext 在缓存未命中时支持可取消的分布式锁等待与写回。
+// 成功结果同样使用独立快照，不支持的值在租约保护写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lockTTL time.Duration, callback func() (interface{}, error)) (value interface{}, resultErr error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
@@ -520,7 +501,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	driver, releaseDriver, driverErr := c.driver()
 	if driverErr != nil {
@@ -590,7 +571,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		return nil, err
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	value, resultErr = callback()
 	if resultErr != nil {
@@ -599,6 +580,11 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if err := ctx.Err(); err != nil {
 		return value, err
 	}
+	private, stored, err := prepareRememberValue(value)
+	if err != nil {
+		return nil, err
+	}
+	value = private
 	if renewed, renewErr := lock.RenewContext(ctx, renewTTL); renewErr != nil || !renewed {
 		if renewErr != nil {
 			resultErr = renewErr
@@ -607,7 +593,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		}
 		return value, resultErr
 	}
-	if resultErr = c.commitRememberValue(ctx, key, value, ttl, lock); resultErr != nil {
+	if resultErr = c.commitRememberValue(ctx, key, stored, ttl, lock); resultErr != nil {
 		return nil, resultErr
 	}
 	return value, nil
@@ -872,12 +858,9 @@ func (c *Cache) resolveTTL(values []time.Duration) (time.Duration, error) {
 		return 0, ErrCacheDriverNotConfigured
 	}
 	c.state.storesMu.RLock()
-	options := c.state.storeOptions[c.storeName]
+	ttl := c.state.storeTTLs[c.storeName]
 	c.state.storesMu.RUnlock()
-	if err := validateCacheTTL(options.Expire); err != nil {
-		return 0, err
-	}
-	return options.Expire, nil
+	return ttl, nil
 }
 
 func (c *Cache) trace(action, key string) {

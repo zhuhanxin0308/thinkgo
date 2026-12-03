@@ -63,7 +63,7 @@ func TestSQLiteCountersAndGenerationCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	value, found, err := drivers[0].Get("shared")
-	if err != nil || !found || value != float64(workers*iterations) {
+	if err != nil || !found || value != int64(workers*iterations) {
 		t.Fatalf("真实数据库丢失更新: %v %v %v", value, found, err)
 	}
 	if acquired, err := drivers[0].AcquireLock("business", "owner", time.Minute); err != nil || !acquired {

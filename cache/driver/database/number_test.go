@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// 直接装入旧行，验证读取时只恢复超出浮点范围的顶层整数。
-func TestDBCacheStoredNumberCompatibility(t *testing.T) {
+// 旧行没有 Go 类型信息，统一使用 json.Number 保留全部层级的原始数字文本。
+func TestDBCacheStoredNumbersRemainExact(t *testing.T) {
 	conn := newRecordingCacheConn()
 	store, err := NewDB(conn, "think_cache")
 	if err != nil {
@@ -25,17 +25,17 @@ func TestDBCacheStoredNumberCompatibility(t *testing.T) {
 		want    interface{}
 		corrupt bool
 	}{
-		{name: "float-limit", raw: maxFloat, want: float64(math.MaxFloat64)},
-		{name: "rounded-int64", raw: strconv.FormatInt(math.MaxInt64, 10), want: float64(math.MaxInt64)},
+		{name: "float-limit", raw: maxFloat, want: json.Number(maxFloat)},
+		{name: "exact-int64", raw: strconv.FormatInt(math.MaxInt64, 10), want: json.Number(strconv.FormatInt(math.MaxInt64, 10))},
 		{name: "signed-whitespace", raw: " \r\n-" + overflow + "\t", want: json.Number("-" + overflow)},
 		{name: "quoted-number", raw: strconv.Quote(overflow), want: overflow},
-		{name: "finite-exponent", raw: "2.5e3", want: float64(2500)},
-		{name: "nested-number", raw: `{"value":42}`, want: map[string]interface{}{"value": float64(42)}},
+		{name: "finite-exponent", raw: "2.5e3", want: json.Number("2.5e3")},
+		{name: "nested-number", raw: `{"value":42}`, want: map[string]interface{}{"value": json.Number("42")}},
 		{name: "null", raw: "null"},
-		{name: "fraction-overflow", raw: overflow + ".0", corrupt: true},
-		{name: "exponent-overflow", raw: "1e400", corrupt: true},
-		{name: "array-overflow", raw: "[" + overflow + "]", corrupt: true},
-		{name: "object-overflow", raw: `{"value":` + overflow + "}", corrupt: true},
+		{name: "wide-fraction", raw: overflow + ".0", want: json.Number(overflow + ".0")},
+		{name: "wide-exponent", raw: "1e400", want: json.Number("1e400")},
+		{name: "wide-array", raw: "[" + overflow + "]", want: []interface{}{json.Number(overflow)}},
+		{name: "wide-object", raw: `{"value":` + overflow + "}", want: map[string]interface{}{"value": json.Number(overflow)}},
 		{name: "leading-zero", raw: "0" + overflow, corrupt: true},
 		{name: "trailing-document", raw: overflow + " null", corrupt: true},
 		{name: "invalid-whitespace", raw: "\u00a0" + overflow, corrupt: true},

@@ -445,8 +445,8 @@ func TestContainerRebindInvalidatesCachedSingleton(t *testing.T) {
 	}
 }
 
-// TestContainerRebindRejectsInFlightResult 验证重绑定期间完成的旧构建不会覆盖新绑定。
-func TestContainerRebindRejectsInFlightResult(t *testing.T) {
+// TestContainerRebindKeepsInFlightResult 验证重绑定期间完成的旧构建只交付给原调用。
+func TestContainerRebindKeepsInFlightResult(t *testing.T) {
 	c := NewContainer()
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -456,17 +456,17 @@ func TestContainerRebindRejectsInFlightResult(t *testing.T) {
 		return "stale"
 	})
 
-	oldResult := make(chan error, 1)
+	oldResult := make(chan containerResolutionResult, 1)
 	go func() {
-		_, err := c.Make("service")
-		oldResult <- err
+		value, err := c.Make("service")
+		oldResult <- containerResolutionResult{value, err}
 	}()
 	<-started
 	c.Bind("service", "fresh")
 	close(release)
 
-	if err := <-oldResult; err == nil {
-		t.Fatal("绑定已变化时，旧构建调用必须返回失效错误")
+	if old := <-oldResult; old.err != nil || old.value != "stale" {
+		t.Fatalf("旧调用未收到其工厂的结果：%+v", old)
 	}
 	value, err := c.Make("service")
 	if err != nil || value != "fresh" {
@@ -485,17 +485,17 @@ func TestContainerDeletePreventsInFlightResurrection(t *testing.T) {
 		return "stale"
 	})
 
-	oldResult := make(chan error, 1)
+	oldResult := make(chan containerResolutionResult, 1)
 	go func() {
-		_, err := c.Make("service")
-		oldResult <- err
+		value, err := c.Make("service")
+		oldResult <- containerResolutionResult{value, err}
 	}()
 	<-started
 	c.Delete("service")
 	close(release)
 
-	if err := <-oldResult; err == nil {
-		t.Fatal("服务已删除时，旧构建调用必须返回失效错误")
+	if old := <-oldResult; old.err != nil || old.value != "stale" {
+		t.Fatalf("删除前已开始的构建未交付实例：%+v", old)
 	}
 	if c.Has("service") {
 		t.Fatal("旧构建完成后不得复活已删除服务")
@@ -536,10 +536,10 @@ func TestContainerDeleteKeepsInFlightGenerationsDistinct(t *testing.T) {
 					<-release
 					return "stale"
 				})
-				finished := make(chan error, 1)
+				finished := make(chan containerResolutionResult, 1)
 				go func() {
-					_, err := scope.Make("service")
-					finished <- err
+					value, err := scope.Make("service")
+					finished <- containerResolutionResult{value, err}
 				}()
 				<-started
 				// 让旧工厂跨过删除与可能的同名注册后再完成。
@@ -548,8 +548,13 @@ func TestContainerDeleteKeepsInFlightGenerationsDistinct(t *testing.T) {
 					replacement.bind(container, "service", "fresh")
 				}
 				close(release)
-				if err := <-finished; err == nil || err.Error() != "binding changed while building: service" {
-					t.Fatalf("旧构建未报告代际失效：%v", err)
+				old := <-finished
+				if lifecycle.name == "scoped" {
+					if old.value != nil || old.err == nil || old.err.Error() != "binding changed while building: service" {
+						t.Fatalf("已失效的作用域构建应返回空实例和错误：%+v", old)
+					}
+				} else if old.err != nil || old.value != "stale" {
+					t.Fatalf("旧调用未收到成功结果：%+v", old)
 				}
 				value, err := scope.Make("service")
 				if replacement.bind == nil {
@@ -599,16 +604,16 @@ func TestContainerInstanceOverridesInFlightFactory(t *testing.T) {
 		return "stale"
 	})
 
-	done := make(chan error, 1)
+	done := make(chan containerResolutionResult, 1)
 	go func() {
-		_, err := c.Make("service")
-		done <- err
+		value, err := c.Make("service")
+		done <- containerResolutionResult{value, err}
 	}()
 	<-started
 	c.Instance("service", "explicit")
 	close(release)
-	if err := <-done; err == nil {
-		t.Fatal("显式实例覆盖后旧构建必须返回失效错误")
+	if old := <-done; old.err != nil || old.value != "stale" {
+		t.Fatalf("显式实例覆盖后旧调用未收到自己的结果：%+v", old)
 	}
 
 	value, err := c.Make("service")
@@ -705,10 +710,10 @@ func TestContainerWaitGraphSeparatesBindingGenerations(t *testing.T) {
 		<-releaseB1
 		return "old-b"
 	})
-	b1Done := make(chan error, 1)
+	b1Done := make(chan containerResolutionResult, 1)
 	go func() {
-		_, err := c.Make("b")
-		b1Done <- err
+		value, err := c.Make("b")
+		b1Done <- containerResolutionResult{value, err}
 	}()
 	<-b1Started
 
@@ -717,10 +722,10 @@ func TestContainerWaitGraphSeparatesBindingGenerations(t *testing.T) {
 		close(a1Resolving)
 		return container.Make("b")
 	})
-	a1Done := make(chan error, 1)
+	a1Done := make(chan containerResolutionResult, 1)
 	go func() {
-		_, err := c.Make("a")
-		a1Done <- err
+		value, err := c.Make("a")
+		a1Done <- containerResolutionResult{value, err}
 	}()
 	<-a1Resolving
 	// 等待旧代 A 建立到旧代 B 的等待边，避免依赖固定睡眠时间。
@@ -784,10 +789,10 @@ func TestContainerWaitGraphSeparatesBindingGenerations(t *testing.T) {
 	}
 
 	close(releaseB1)
-	if err := <-b1Done; err == nil {
-		t.Fatal("旧代 B 在重绑定后必须失效")
+	if result := <-b1Done; result.err != nil || result.value != "old-b" {
+		t.Fatalf("旧代 B 构建结果错误：%+v", result)
 	}
-	if err := <-a1Done; err == nil {
-		t.Fatal("依赖旧代 B 的旧代 A 必须失效")
+	if result := <-a1Done; result.err != nil || result.value != "old-b" {
+		t.Fatalf("旧代 A 没有取得已等待的旧代 B：%+v", result)
 	}
 }
