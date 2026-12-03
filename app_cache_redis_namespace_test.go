@@ -234,3 +234,35 @@ func TestAppCacheRedisIsolatedLayout(t *testing.T) {
 		t.Fatalf("found=%v err=%v", found, err)
 	}
 }
+
+func TestAppCacheRedisEpochLayout(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+		"default": "shop",
+		"stores":  map[string]any{"shop": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "cart", "key_layout": "isolated-v2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	tag, err := manager.Tag("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tag.Set("sku", "present"); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := manager.Get("sku"); err != nil || !found || value != "present" {
+		t.Fatal(value, found, err)
+	}
+	if err := tag.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := manager.Get("sku"); err != nil || found {
+		t.Fatal(value, found, err)
+	}
+}

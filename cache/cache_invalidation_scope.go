@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/zhuhanxin0308/thinkgo/v3/cache/contract"
 	"strconv"
 	"strings"
 )
@@ -20,7 +21,7 @@ const (
 )
 
 // ErrCacheInvalidationCapacity 表示失效范围元数据达到安全边界，调用方可先执行全 store Flush 回收。
-var ErrCacheInvalidationCapacity = errors.New("缓存失效范围容量已满")
+var ErrCacheInvalidationCapacity = contract.ErrCacheInvalidationCapacity
 
 func keyInvalidationScope(key string) string {
 	digest := sha256.Sum256([]byte(key))
@@ -78,6 +79,11 @@ func (c *Cache) beginKeyInvalidation(ctx context.Context, driver Driver, keys []
 
 // publishKeyInvalidation 用已预留的代际更新各桶，较早的清理不能抬高票号或覆盖较新的水位。
 func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys []string, generation uint64, lease tagMutationLease) error {
+	if backend, ok := driver.(cacheEpochExactWatermarks); ok {
+		if used, err := backend.PublishEpochKeyInvalidation(ctx, keys, generation, lease.key, lease.owner); used || err != nil {
+			return err
+		}
+	}
 	groups := [cacheInvalidationBuckets][]string{}
 	for _, key := range keys {
 		bucket := keyInvalidationBucket(key)
@@ -241,15 +247,12 @@ type keyInvalidationState struct {
 }
 
 func (c *Cache) readKeyInvalidation(ctx context.Context, driver Driver, key string, origin, commit uint64) (keyInvalidationState, error) {
-	raw, found, err := getCacheValueContext(ctx, driver, c.keyInvalidationBucketKey(keyInvalidationBucket(key)))
+	exact, err := c.readExactKeyInvalidation(ctx, driver, key)
 	if err != nil {
 		return keyInvalidationState{}, err
 	}
-	exact, err := exactKeyInvalidation(raw, found, key)
-	if err != nil {
-		return keyInvalidationState{}, err
-	}
-	raw, found, err = getCacheValueContext(ctx, driver, c.scopedInvalidationKey())
+
+	raw, found, err := getCacheValueContext(ctx, driver, c.scopedInvalidationKey())
 	if err != nil {
 		return keyInvalidationState{}, err
 	}
@@ -260,6 +263,26 @@ func (c *Cache) readKeyInvalidation(ctx context.Context, driver Driver, key stri
 	// 先读取范围，再读取全局水位；Flush 先发布全局水位再压缩范围，读取不能落入两者之间的空窗。
 	global, err := c.currentInvalidationGeneration(ctx, driver)
 	return summarizeKeyInvalidation(key, exact, global, watermarks, origin, commit), err
+}
+
+func (c *Cache) readExactKeyInvalidation(ctx context.Context, driver Driver, key string) (uint64, error) {
+	if backend, ok := driver.(cacheEpochExactWatermarks); ok {
+		exact, used, err := backend.ReadEpochKeyInvalidation(ctx, []string{key})
+		if err != nil {
+			return 0, err
+		}
+		if used {
+			if len(exact) != 1 {
+				return 0, ErrCacheFenceUnavailable
+			}
+			return exact[0], nil
+		}
+	}
+	raw, found, err := getCacheValueContext(ctx, driver, c.keyInvalidationBucketKey(keyInvalidationBucket(key)))
+	if err != nil {
+		return 0, err
+	}
+	return exactKeyInvalidation(raw, found, key)
 }
 
 func exactKeyInvalidation(raw interface{}, found bool, key string) (uint64, error) {
@@ -327,11 +350,36 @@ func cacheOriginInvalidated(origin, watermark uint64) bool {
 }
 
 func (c *Cache) getVisibleCacheValue(ctx context.Context, driver Driver, key string) (interface{}, bool, error) {
-	raw, found, err := getCacheValueContext(ctx, driver, key)
-	if err != nil || !found {
-		return nil, false, err
+	verify := needsEpochReadVerification(ctx, driver)
+	for range 8 {
+		raw, found, err := getCacheValueContext(ctx, driver, key)
+		if err != nil || !found {
+			return nil, false, err
+		}
+		value, visible, err := c.visibleCacheValue(ctx, driver, key, raw)
+		if err != nil || !visible || !verify {
+			return value, visible, err
+		}
+		check, ok := driver.(cacheEpochVersionVerifier)
+		if !ok {
+			return nil, false, ErrCacheFenceUnavailable
+		}
+		ticket, err := epochReadReceipt(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		same, used, err := check.VerifyCacheEpochVersions(ctx, []string{key}, []uint64{ticket})
+		if err != nil {
+			return nil, false, err
+		}
+		if !used || len(same) != 1 {
+			return nil, false, ErrCacheFenceUnavailable
+		}
+		if same[0] {
+			return value, true, nil
+		}
 	}
-	return c.visibleCacheValue(ctx, driver, key, raw)
+	return nil, false, ErrCacheLockLost
 }
 
 // clearAtFence 在发布失效水位后逐键条件删除；开始于清理之后的新写入不受影响。

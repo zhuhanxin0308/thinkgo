@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/zhuhanxin0308/thinkgo/v3/cache/contract"
 	"reflect"
 	"regexp"
 	"strings"
@@ -73,7 +74,7 @@ var (
 	// ErrCacheLockBusy 表示在限定等待窗口内未能获得缓存锁。
 	ErrCacheLockBusy = errors.New("缓存锁忙")
 	// ErrCacheLockLost 表示临界区结束时锁已经过期或被替换。
-	ErrCacheLockLost = errors.New("缓存锁已丢失")
+	ErrCacheLockLost = contract.ErrCacheLockLost
 	// ErrInvalidCacheLock 表示锁键或 owner 创建失败。
 	ErrInvalidCacheLock = errors.New("缓存锁非法")
 	// ErrCorruptTagMetadata 表示标签元数据类型或成员内容损坏。
@@ -323,7 +324,7 @@ func (c *Cache) GetContext(ctx context.Context, key string) (interface{}, bool, 
 	if ctx == nil {
 		return nil, false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, false, err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -334,6 +335,12 @@ func (c *Cache) GetContext(ctx context.Context, key string) (interface{}, bool, 
 		return nil, false, err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer endEpoch()
 	c.trace("GET", key)
 	return c.getCacheValueAndRepairContext(ctx, driver, key)
 }
@@ -348,7 +355,7 @@ func (c *Cache) SetContext(ctx context.Context, key string, value interface{}, t
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -363,6 +370,12 @@ func (c *Cache) SetContext(ctx context.Context, key string, value interface{}, t
 		return err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return err
+	}
+	defer endEpoch()
 	c.trace("SET", key)
 	return c.setCacheValueWithFenceContext(ctx, driver, key, value, resolvedTTL)
 }
@@ -377,7 +390,7 @@ func (c *Cache) HasContext(ctx context.Context, key string) (bool, error) {
 	if ctx == nil {
 		return false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return false, err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -388,6 +401,12 @@ func (c *Cache) HasContext(ctx context.Context, key string) (bool, error) {
 		return false, err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, false)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	c.trace("HAS", key)
 	return c.hasCacheValueAndRepairContext(ctx, driver, key)
 }
@@ -407,7 +426,7 @@ func (c *Cache) FlushContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	driver, release, err := c.driver()
@@ -435,7 +454,7 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, err
 	}
 	if callback == nil {
@@ -447,9 +466,14 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 	if err := validateCacheTTL(ttl); err != nil {
 		return nil, err
 	}
-	if value, found, err := c.GetContext(ctx, key); err != nil || found {
+	pinned, end, epoch, value, found, err := c.probeRemember(ctx, key)
+	if end != nil {
+		defer end()
+	}
+	if err != nil || found {
 		return copyRememberResult(value, err)
 	}
+	ctx = pinned
 	c.state.storesMu.RLock()
 	rememberNamespace := c.state.rememberNamespaces[c.storeName]
 	c.state.storesMu.RUnlock()
@@ -458,15 +482,29 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 		return nil, err
 	}
 	callKey := rememberFlightKey(rememberNamespace, key, watermark)
-	value, err := c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
-		origin, err := c.reserveRememberOrigin(call.activeContext(), key, watermark)
+	if epoch != "" {
+		callKey += "\x00" + epoch
+	}
+	value, err = c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
+		writeCtx := call.activeContext()
+		if epoch != "" {
+			var done func()
+			var err error
+			writeCtx, done, err = c.epochRememberWriter(writeCtx)
+			if err != nil {
+				return nil, err
+			}
+			defer done()
+		}
+		origin, err := c.reserveRememberOrigin(writeCtx, key, watermark)
 		if err != nil {
 			return nil, err
 		}
-		if value, found, err := c.GetContext(call.activeContext(), key); err != nil || found {
+		if value, found, err := c.GetContext(writeCtx, key); err != nil || found {
 			return copyRememberResult(value, err)
 		}
-		if err := call.activeContext().Err(); err != nil {
+		_ = call.activeContext()
+		if err := cacheOperationContextError(writeCtx); err != nil {
 			return nil, err
 		}
 		value, err := callback()
@@ -478,8 +516,9 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 		if err != nil {
 			return nil, err
 		}
-		if err = c.commitRememberAtOrigin(call.activeContext(), key, stored, ttl, origin); err != nil {
-			return nil, err
+		_ = call.activeContext()
+		if err = c.commitRememberAtOrigin(writeCtx, key, stored, ttl, origin); err != nil {
+			return nil, contract.WithCacheLeaseCause(writeCtx, err)
 		}
 		return private, nil
 	})
@@ -508,9 +547,14 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if err := validateCacheTTL(ttl); err != nil {
 		return nil, err
 	}
-	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return copyRememberResult(value, err)
+	pinned, end, epoch, initial, found, err := c.probeRemember(ctx, key)
+	if end != nil {
+		defer end()
 	}
+	if err != nil || found {
+		return copyRememberResult(initial, err)
+	}
+	ctx = pinned
 	driver, releaseDriver, driverErr := c.driver()
 	if driverErr != nil {
 		return nil, driverErr
@@ -522,6 +566,14 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if !lockerSupported || !renewerSupported || !guardedSupported {
 		return nil, ErrCacheLockUnsupported
 	}
+	if epoch != "" {
+		var done func()
+		ctx, done, err = c.epochRememberWriter(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+	}
 	lock, err := c.Lock(key, lockTTL)
 	if err != nil {
 		return nil, err
@@ -529,7 +581,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	deadline := time.Now().Add(rememberLockWait)
 	retryCeiling := lockRetryInterval
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := cacheOperationContextError(ctx); err != nil {
 			return nil, err
 		}
 		if !time.Now().Before(deadline) {
@@ -557,11 +609,11 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 				default:
 				}
 			}
-			return nil, ctx.Err()
+			return nil, cacheOperationContextError(ctx)
 		}
 	}
 	defer func() {
-		released, releaseErr := lock.ReleaseContext(context.Background())
+		released, releaseErr := lock.ReleaseContext(context.WithoutCancel(ctx))
 		if releaseErr == nil && !released {
 			releaseErr = ErrCacheLockLost
 		}
@@ -569,14 +621,25 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	}()
 	renewTTL := lock.ttl
 	renewal := startLockRenewal(func() (bool, error) {
-		return lock.Renew(renewTTL)
+		return lock.RenewContext(context.WithoutCancel(ctx), renewTTL)
 	}, renewTTL)
 	defer func() {
 		resultErr = errors.Join(resultErr, renewal.stop())
 	}()
 
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, err
+	}
+	origin := uint64(0)
+	if epoch != "" {
+		mark, err := c.rememberFlightWatermark(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		origin, err = c.reserveRememberOrigin(ctx, key, mark)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
 		return copyRememberResult(value, err)
@@ -585,7 +648,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if resultErr != nil {
 		return nil, resultErr
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return value, err
 	}
 	private, stored, err := prepareRememberValue(value)
@@ -601,7 +664,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		}
 		return value, resultErr
 	}
-	if resultErr = c.commitRememberValue(ctx, key, stored, ttl, lock); resultErr != nil {
+	if resultErr = c.commitRememberValue(ctx, key, stored, ttl, lock, origin); resultErr != nil {
 		return nil, resultErr
 	}
 	return value, nil
@@ -705,7 +768,7 @@ func (l *Lock) AcquireContext(ctx context.Context) (bool, error) {
 	if ctx == nil {
 		return false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return false, err
 	}
 	if l == nil || l.cache == nil {
@@ -721,6 +784,11 @@ func (l *Lock) AcquireContext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	locker, ok := driver.(DistributedLocker)
 	if !ok {
 		return false, ErrCacheLockUnsupported
@@ -762,6 +830,11 @@ func (l *Lock) ReleaseContext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	locker, ok := driver.(DistributedLocker)
 	if !ok {
 		return false, ErrCacheLockUnsupported
@@ -809,6 +882,11 @@ func (l *Lock) RenewContext(ctx context.Context, ttl time.Duration) (bool, error
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	renewer, ok := driver.(LockRenewer)
 	if !ok {
 		return false, ErrCacheLockUnsupported

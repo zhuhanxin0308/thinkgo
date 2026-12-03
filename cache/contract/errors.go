@@ -3,6 +3,7 @@ package contract
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -184,3 +185,31 @@ func CheckedCounterSubtract(value, step int64) (int64, error) {
 	}
 	return value - step, nil
 }
+
+// ErrCacheInvalidationChanged means the commit did not run because its
+// invalidation snapshot changed while computing a read-modify-write value.
+var ErrCacheInvalidationChanged = errors.New("缓存失效范围在原子更新期间发生变化")
+
+// WithCacheLeaseCause keeps the caller's cancellation identity and restores a
+// known lease-loss cause when a lower layer reports only ctx.Err(). It leaves
+// successful operations and independent business errors unchanged.
+func WithCacheLeaseCause(ctx context.Context, err error) error {
+	if ctx == nil || err == nil || errors.Is(err, ErrCacheLockLost) {
+		return err
+	}
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if cause := context.Cause(ctx); errors.Is(cause, ErrCacheLockLost) {
+		return errors.Join(err, cause)
+	}
+	return err
+}
+
+// ErrCacheInvalidationCapacity means no new invalidation state can be safely
+// admitted inside the current store's bounded synchronization budget.
+var ErrCacheInvalidationCapacity = errors.New("缓存失效范围容量已满")
+
+// ErrCacheWritePermissionCapacity means all available operation receipts
+// are in use or conservatively retained pending verified retirement.
+var ErrCacheWritePermissionCapacity = errors.New("缓存写权限容量已满")

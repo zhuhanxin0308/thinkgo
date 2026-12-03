@@ -34,13 +34,18 @@ var redisHostnameLabelPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{
 
 // Redis 基于 go-redis 实现缓存、原子计数和分布式锁，并显式传播后端错误。
 type Redis struct {
-	client       *redis.Client
-	prefix       string
-	isolatedRoot string
-	opTimeout    time.Duration
-	allowFlushDB bool
-	closeOnce    sync.Once
-	closeErr     error
+	client             *redis.Client
+	prefix             string
+	isolatedRoot       string
+	epochProfile       bool
+	epochRenewInterval time.Duration
+	epochJanitor       bool
+	epochGCMu          sync.Mutex
+	epochGC            map[string]*epochMaintenanceState
+	opTimeout          time.Duration
+	allowFlushDB       bool
+	closeOnce          sync.Once
+	closeErr           error
 }
 
 // NewRedis 严格校验 Redis 配置，避免类型截断、无界超时和错误地址延迟到运行期。
@@ -113,13 +118,15 @@ func NewRedis(config map[string]interface{}) (*Redis, error) {
 	}
 
 	isolatedRoot := ""
+	epochProfile := false
 	if raw, ok := config["key_layout"]; ok {
 		layout, valid := raw.(string)
-		if !valid || (layout != "legacy" && layout != "isolated-v1") {
-			return nil, invalidRedisConfig("key_layout", "必须是 legacy 或 isolated-v1")
+		if !valid || (layout != "legacy" && layout != "isolated-v1" && layout != "isolated-v2") {
+			return nil, invalidRedisConfig("key_layout", "必须是 legacy、isolated-v1 或 isolated-v2")
 		}
-		if layout == "isolated-v1" {
+		if layout != "legacy" {
 			isolatedRoot = redisIsolatedRoot(prefix)
+			epochProfile = layout == "isolated-v2"
 		}
 	}
 
@@ -183,6 +190,8 @@ func NewRedis(config map[string]interface{}) (*Redis, error) {
 		client:       client,
 		prefix:       prefix,
 		isolatedRoot: isolatedRoot,
+		epochProfile: epochProfile,
+		epochJanitor: epochProfile,
 		opTimeout:    opTimeout,
 		allowFlushDB: allowFlushDB,
 	}, nil
@@ -201,6 +210,9 @@ func (c *Redis) CacheResourceIdentity() string {
 	kind := "redis"
 	if c.isolatedRoot != "" {
 		kind = "redis-isolated-v1"
+	}
+	if c.epochProfile {
+		kind = "redis-isolated-v2"
 	}
 	return fmt.Sprintf("%s:%s:%d:%s", kind, strings.ToLower(options.Addr), options.DB, c.prefix)
 }
@@ -298,16 +310,27 @@ func (c *Redis) Get(key string) (interface{}, bool, error) {
 }
 
 // GetContext 读取 Redis 缓存并继承调用方上下文。
-func (c *Redis) GetContext(parent context.Context, key string) (interface{}, bool, error) {
+func (c *Redis) GetContext(parent context.Context, key string) (cacheValue interface{}, found bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return nil, false, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return nil, false, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return nil, false, err
+	}
+
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	raw, err := c.client.Get(ctx, c.withPrefix(key)).Bytes()
+	var raw []byte
+	var err error
+	if route := c.epochRoute(parent, key); route != nil {
+		raw, err = route.read(ctx, c.client)
+	} else {
+		raw, err = c.client.Get(ctx, c.withPrefix(key)).Bytes()
+	}
 	if errors.Is(err, redis.Nil) {
 		return nil, false, nil
 	}
@@ -327,10 +350,18 @@ func (c *Redis) GetMany(keys []string) (map[string]interface{}, error) {
 }
 
 // GetManyContext 使用 MGET 一次读取多个缓存键，并继承调用方上下文。
-func (c *Redis) GetManyContext(parent context.Context, keys []string) (map[string]interface{}, error) {
+func (c *Redis) GetManyContext(parent context.Context, keys []string) (valuesResult map[string]interface{}, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
+	if _, scoped := c.epochOperation(parent); scoped {
+		return c.GetManyStrictContext(parent, keys)
+	}
 	if parent == nil {
 		return nil, ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return nil, err
+	}
+
 	if err := c.validateClient(); err != nil {
 		return nil, err
 	}
@@ -403,13 +434,18 @@ func (c *Redis) Set(key string, value interface{}, ttl time.Duration) error {
 }
 
 // SetContext 写入 Redis 缓存并继承调用方上下文。
-func (c *Redis) SetContext(parent context.Context, key string, value interface{}, ttl time.Duration) error {
+func (c *Redis) SetContext(parent context.Context, key string, value interface{}, ttl time.Duration) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if err := validateDriverTTL(ttl); err != nil {
 		return err
 	}
@@ -419,6 +455,13 @@ func (c *Redis) SetContext(parent context.Context, key string, value interface{}
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if route := c.epochRoute(parent, key); route != nil {
+		result, err := route.queue(ctx, c.client, encoded, false, false, ttl, nil)
+		if err != nil {
+			return err
+		}
+		return redisEpochPermissionResult(result)
+	}
 	return c.client.Set(ctx, c.withPrefix(key), encoded, ttl).Err()
 }
 
@@ -435,6 +478,13 @@ func (c *Redis) SetManyContext(parent context.Context, values map[string]interfa
 	}
 	if err := c.validateClient(); err != nil {
 		return err
+	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
+	if c.epochProfile {
+		return ErrRedisEpochFacadeRequired
 	}
 	if err := validateDriverTTL(ttl); err != nil {
 		return err
@@ -477,15 +527,27 @@ func (c *Redis) Has(key string) (bool, error) {
 }
 
 // HasContext 使用调用方上下文检查 Redis 键是否存在。
-func (c *Redis) HasContext(parent context.Context, key string) (bool, error) {
+func (c *Redis) HasContext(parent context.Context, key string) (found bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return false, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return false, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return false, err
+	}
+
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if route := c.epochRoute(parent, key); route != nil {
+		_, err := route.read(ctx, c.client)
+		if errors.Is(err, redis.Nil) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 	count, err := c.client.Exists(ctx, c.withPrefix(key)).Result()
 	return count > 0, err
 }
@@ -495,15 +557,27 @@ func (c *Redis) Delete(key string) error {
 }
 
 // DeleteContext 使用调用方上下文删除 Redis 键。
-func (c *Redis) DeleteContext(parent context.Context, key string) error {
+func (c *Redis) DeleteContext(parent context.Context, key string) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if route := c.epochRoute(parent, key); route != nil {
+		result, err := route.queue(ctx, c.client, nil, true, false, 0, nil)
+		if err != nil {
+			return err
+		}
+		return redisEpochPermissionResult(result)
+	}
 	return c.client.Del(ctx, c.withPrefix(key)).Err()
 }
 
@@ -520,8 +594,15 @@ func (c *Redis) ClearContext(parent context.Context) error {
 	if err := c.validateClient(); err != nil {
 		return err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if c.prefix == "" && !c.allowFlushDB {
 		return ErrUnsafeRedisFlush
+	}
+	if _, scoped := c.epochOperation(parent); scoped {
+		return c.ClearPrefixIfContext(parent, "", nil, func(any) (bool, error) { return true, nil })
 	}
 	return c.clearDataPrefixContext(parent, "")
 }
@@ -546,18 +627,32 @@ func (c *Redis) Inc(key string, step int64) (int64, error) {
 }
 
 // IncContext 让缓存代际分配和普通计数共用调用方的期限。
-func (c *Redis) IncContext(parent context.Context, key string, step int64) (int64, error) {
+func (c *Redis) IncContext(parent context.Context, key string, step int64) (value int64, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return 0, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return 0, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return 0, err
+	}
+
 	if err := validateCounterStep(step); err != nil {
 		return 0, err
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if op, scoped := c.epochOperation(parent); scoped {
+		if !op.permission.available() {
+			return 0, ErrRedisWritePermissionLost
+		}
+		if step != 1 || !strings.HasPrefix(key, cacheFenceMetadataPrefix) || !strings.HasSuffix(key, ":sequence") {
+			return 0, ErrInvalidCounterStep
+		}
+		return c.allocateEpochGeneration(ctx, *op.permission)
+	}
 	return c.client.IncrBy(ctx, c.withPrefix(key), step).Result()
 }
 
@@ -565,6 +660,10 @@ func (c *Redis) Dec(key string, step int64) (int64, error) {
 	if err := c.validateClient(); err != nil {
 		return 0, err
 	}
+	if err := c.requireEpochOperation(context.Background()); err != nil {
+		return 0, err
+	}
+
 	if err := validateCounterStep(step); err != nil {
 		return 0, err
 	}
@@ -579,18 +678,26 @@ func (c *Redis) AcquireLock(key string, owner string, ttl time.Duration) (bool, 
 }
 
 // AcquireLockContext 使用调用方上下文获取 Redis 分布式锁。
-func (c *Redis) AcquireLockContext(parent context.Context, key string, owner string, ttl time.Duration) (bool, error) {
+func (c *Redis) AcquireLockContext(parent context.Context, key string, owner string, ttl time.Duration) (acquired bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return false, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return false, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return false, err
+	}
+
 	if owner == "" || ttl <= 0 {
 		return false, ErrInvalidCacheLock
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if op, scoped := c.epochOperation(parent); scoped {
+		return c.epochLockCommand(ctx, op, redisAcquireEpochLock, key, owner, ttl)
+	}
 	return c.client.SetNX(ctx, c.lockKey(key), owner, ttl).Result()
 }
 
@@ -600,13 +707,18 @@ func (c *Redis) ReleaseLock(key string, owner string) (bool, error) {
 }
 
 // ReleaseLockContext 使用调用方上下文释放 Redis 分布式锁。
-func (c *Redis) ReleaseLockContext(parent context.Context, key string, owner string) (bool, error) {
+func (c *Redis) ReleaseLockContext(parent context.Context, key string, owner string) (released bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return false, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return false, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return false, err
+	}
+
 	if owner == "" {
 		return false, ErrInvalidCacheLock
 	}
@@ -618,6 +730,9 @@ return 0
 `
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if op, scoped := c.epochOperation(parent); scoped {
+		return c.epochLockCommand(ctx, op, redisReleaseEpochLock, key, owner, 0)
+	}
 	result, err := c.client.Eval(ctx, releaseScript, []string{c.lockKey(key)}, owner).Int64()
 	return result > 0, err
 }
@@ -628,13 +743,18 @@ func (c *Redis) RenewLock(key string, owner string, ttl time.Duration) (bool, er
 }
 
 // RenewLockContext 使用调用方上下文续租 Redis 分布式锁。
-func (c *Redis) RenewLockContext(parent context.Context, key string, owner string, ttl time.Duration) (bool, error) {
+func (c *Redis) RenewLockContext(parent context.Context, key string, owner string, ttl time.Duration) (renewed bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return false, ErrInvalidRedisContext
 	}
 	if err := c.validateClient(); err != nil {
 		return false, err
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return false, err
+	}
+
 	if owner == "" || ttl <= 0 {
 		return false, ErrInvalidCacheLock
 	}
@@ -650,6 +770,9 @@ return 0
 `
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
+	if op, scoped := c.epochOperation(parent); scoped {
+		return c.epochLockCommand(ctx, op, redisRenewEpochLock, key, owner, ttl)
+	}
 	result, err := c.client.Eval(ctx, renewScript, []string{c.lockKey(key)}, owner, strconv.FormatInt(milliseconds, 10)).Int64()
 	return result > 0, err
 }
