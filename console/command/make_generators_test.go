@@ -311,14 +311,14 @@ func TestMakeServiceDoesNotEmitCommentOnlyLifecycle(t *testing.T) {
 	if strings.Contains(content, "Register service") || strings.Contains(content, "Boot service") {
 		t.Fatalf("服务模板不应包含注释型生命周期占位，实际为:\n%s", content)
 	}
-	if !strings.Contains(content, `return app.Instance("service.Billing", s)`) {
+	if !strings.Contains(content, `return registration.Instance("service.Billing", s)`) {
 		t.Fatalf("服务模板应返回实际注册错误，实际为:\n%s", content)
 	}
 	if !strings.Contains(content, "framework.Service") ||
-		!strings.Contains(content, "Register() error") ||
+		!strings.Contains(content, "Register(registration *framework.ServiceRegistration) error") ||
 		!strings.Contains(content, "Boot() error") ||
 		strings.Contains(content, "Register(app *framework.App)") {
-		t.Fatalf("服务模板必须使用 ThinkPHP 风格的无参数生命周期，实际为:\n%s", content)
+		t.Fatalf("服务模板必须使用显式注册会话并保留无参数 Boot，实际为:\n%s", content)
 	}
 }
 
