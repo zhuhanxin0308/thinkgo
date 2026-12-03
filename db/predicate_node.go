@@ -75,6 +75,47 @@ func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (
 	return renderPredicateNodeSQL(node, builder, true, dialects...)
 }
 
+// redrawPredicateSQL 在当前方言重新渲染已绑定的条件树。使用同一输出缓冲，
+// 防止左结合 OR 在每层都复制已经渲染的整棵左子树；不复用旧方言的 SQL。
+func redrawPredicateSQL(node PredicateNode, builder Builder, left, right string) (string, error) {
+	var out strings.Builder
+	// 旧 SQL 只提供长度提示；可变方言可能改变输出大小。限制预留量，
+	// 避免较长的旧标识符让实际很短的新查询保留大缓冲，并防止求和溢出。
+	const maxHint = 4096
+	out.Grow(min(maxHint, min(len(left), maxHint)+min(len(right), maxHint)+len("( OR )")))
+	if err := writePredicateSQL(&out, node, builder); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func writePredicateSQL(out *strings.Builder, node PredicateNode, builder Builder) error {
+	// 编译器生成的布尔节点仅表达分组。其他形状、叶节点仍使用统一的
+	// 方言渲染器，以保留参数快照预算、Raw 复核及扩展构造器的调用顺序。
+	if node.Kind != PredicateBoolean || len(node.Children) == 0 || len(node.Values) != 0 || node.Field != "" {
+		text, _, err := renderPredicateNodeSQL(node, builder, false)
+		if err != nil {
+			return err
+		}
+		out.WriteString(text)
+		return nil
+	}
+
+	out.WriteByte('(')
+	for index, child := range node.Children {
+		if index != 0 {
+			out.WriteByte(' ')
+			out.WriteString(node.Operator)
+			out.WriteByte(' ')
+		}
+		if err := writePredicateSQL(out, child, builder); err != nil {
+			return err
+		}
+	}
+	out.WriteByte(')')
+	return nil
+}
+
 // 只重绘 SQL 时可直接读取已保存的单节点值。复杂参数列表仍按原快照规则校验整组预算。
 func renderPredicateNodeSQL(node PredicateNode, builder Builder, bind bool, dialects ...string) (string, []interface{}, error) {
 	values := node.Values

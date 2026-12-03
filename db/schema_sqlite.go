@@ -65,7 +65,7 @@ func (connection *SQLConnection) querySQLiteSchemaRows(ctx context.Context, tran
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, connection.Builder, connection.Location())
+	return scanSQLRows(rows, "sqlite", connection.Location())
 }
 
 // pragma 来自内部固定名称；SQLite 不接受 PRAGMA 绑定参数，受检名称仍按 SQL 字面量引用。

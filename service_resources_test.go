@@ -2,6 +2,9 @@ package framework
 
 import (
 	"errors"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"runtime"
+	"slices"
 	"sync"
 	"testing"
 
@@ -91,5 +94,50 @@ func TestResourceRetirementAndLateCreation(t *testing.T) {
 	}
 	if lateDriver.closes != 1 {
 		t.Fatalf("关闭后的新资源泄漏: %d", lateDriver.closes)
+	}
+}
+
+type lifecycleProbeCacheDriver struct {
+	*cacheDriver.Memory
+	action func() error
+}
+
+func (d *lifecycleProbeCacheDriver) Close() error { return d.action() }
+
+func TestAppAttemptsEveryOwnedResourceAfterMultipleExits(t *testing.T) {
+	app := NewAppUninitialized(t.TempDir())
+	var calls []int
+	want := errors.New("flush failed")
+	var entries []*ownedServiceResource
+	for i := range 3 {
+		d := &lifecycleProbeCacheDriver{cacheDriver.NewMemory(), func() error {
+			calls = append(calls, i)
+			if i != 0 {
+				runtime.Goexit()
+			}
+			return want
+		}}
+		if err := app.Instance(string(ServiceCache), cache.NewCache(nil, d)); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, app.resources.entries[len(app.resources.entries)-1])
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = app.Close(); t.Error("Goexit must unwind original worker") }()
+	<-done
+	if !slices.Equal(calls, []int{2, 1, 0}) || app.State() != ApplicationStateClosed {
+		t.Fatalf("calls %v, state %v", calls, app.State())
+	}
+	err := app.Close()
+	if !errors.Is(err, cleanup.ErrAborted) || !errors.Is(err, want) {
+		t.Fatalf("lost shutdown failures: %v", err)
+	}
+	for _, entry := range entries[1:] {
+		if !entry.closed.Load() || !errors.Is(entry.close(), cleanup.ErrAborted) {
+			t.Fatal("entry did not preserve aborted result")
+		}
+	}
+	if len(calls) != 3 {
+		t.Fatalf("retried partial close: %v", calls)
 	}
 }

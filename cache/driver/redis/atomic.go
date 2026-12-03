@@ -126,5 +126,5 @@ func (c *Redis) ClearPrefixContext(parent context.Context, prefix string) error 
 	if prefix == "" {
 		return ErrInvalidCachePrefix
 	}
-	return c.clearPhysicalPrefixContext(parent, c.withPrefix(prefix))
+	return c.clearDataPrefixContext(parent, prefix)
 }

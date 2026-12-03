@@ -23,7 +23,7 @@ func (provider *exitingStageProvider) Register(*App) error {
 	return nil
 }
 
-func (provider *exitingStageProvider) Initialize(*App) error {
+func (provider *exitingStageProvider) Initialize(*ServiceRegistration) error {
 	provider.started++
 	if provider.stage == "Initialize" {
 		runtime.Goexit()
@@ -153,8 +153,10 @@ type failedStageProvider struct {
 	initializeErr error
 }
 
-func (provider *failedStageProvider) Register(*App) error   { return provider.registerErr }
-func (provider *failedStageProvider) Initialize(*App) error { return provider.initializeErr }
+func (provider *failedStageProvider) Register(*App) error { return provider.registerErr }
+func (provider *failedStageProvider) Initialize(*ServiceRegistration) error {
+	return provider.initializeErr
+}
 
 // 外部错误可以在展示文本时读取注册状态；持有阶段锁时也不能调用它。
 func TestProviderErrorFormattingAllowsRegistryAccess(t *testing.T) {

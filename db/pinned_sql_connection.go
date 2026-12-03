@@ -142,7 +142,8 @@ func (connection *pinnedSQLConnection) QueryContext(ctx context.Context, rawSQL 
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: pinned 查询上下文不能为空", ErrInvalidQuery)
 	}
-	if err := validateRawStatement(rawSQL, len(args), connection.DialectName()); err != nil {
+	dialect := connection.DialectName()
+	if err := validateRawStatement(rawSQL, len(args), dialect); err != nil {
 		return nil, err
 	}
 	if err := validateBindParameterBudget(connection.connection.Builder, len(args)); err != nil {
@@ -152,7 +153,7 @@ func (connection *pinnedSQLConnection) QueryContext(ctx context.Context, rawSQL 
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, connection.connection.Builder, connection.connection.Location())
+	return scanSQLRows(rows, dialect, connection.connection.Location())
 }
 
 func (connection *pinnedSQLConnection) ExecuteContext(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {

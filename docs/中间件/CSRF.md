@@ -53,6 +53,8 @@ csrf-v1.nonce.timestamp.signature
 
 安全方法出现重复同名 Cookie 会立即返回 400。随机源或 Cookie 写入失败返回 500。
 
+新客户端应先访问受 CSRF 中间件保护的 GET 页面或初始化路由，接收 Cookie，再按下述方式提交。首个请求直接修改状态且没有 token 时返回 403，不会仅因“第一次”就放行。这里的 CSRF Cookie 允许前端读取以完成双重提交；它不是 Session Cookie。浏览器跨域预检由 [CORS](CORS.md) 或显式 OPTIONS 路由负责，CSRF 中间件不为其他路由声明支持的方法。
+
 非安全方法必须先有唯一的 CSRF Cookie，并通过签名和时间校验；随后从 `X-CSRF-Token` 或表单字段读取唯一提交值，并使用常量时间比较与 Cookie token 完全相等。支持 `application/x-www-form-urlencoded` 和 `multipart/form-data`，重复头、重复表单字段、畸形 Content-Type 和损坏 multipart 都返回 403，不调用下游。
 
 URL 编码表单由框架 `Request` 解析缓存承载，CSRF 校验不会消费掉控制器后续读取 `Request.Body()` 所需的原始请求体；multipart 仍遵循请求体流式解析后的 `ErrRequestBodyUnavailable` 语义。

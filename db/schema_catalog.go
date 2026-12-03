@@ -32,7 +32,16 @@ func schemaCatalogQuery(dialect, table string) (string, []interface{}, error) {
 	}
 	switch dialect {
 	case "mysql":
-		return "SELECT COLUMN_NAME AS name, COLUMN_TYPE AS data_type, IS_NULLABLE AS nullable, COLUMN_DEFAULT AS default_value, COLUMN_KEY AS primary_key, EXTRA AS extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION", []interface{}{namespace, name}, nil
+		// COLUMN_KEY 也可能把非空唯一候选键显示为 PRI；只认本表真正的 PRIMARY 索引。
+		return `SELECT c.COLUMN_NAME AS name, c.COLUMN_TYPE AS data_type, c.IS_NULLABLE AS nullable,
+       c.COLUMN_DEFAULT AS default_value, EXISTS (
+         SELECT 1 FROM information_schema.STATISTICS s
+         WHERE s.TABLE_SCHEMA = c.TABLE_SCHEMA AND s.TABLE_NAME = c.TABLE_NAME
+           AND s.INDEX_NAME = 'PRIMARY' AND s.COLUMN_NAME = c.COLUMN_NAME
+       ) AS primary_key, c.EXTRA AS extra
+FROM information_schema.COLUMNS c
+WHERE c.TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND c.TABLE_NAME = ?
+ORDER BY c.ORDINAL_POSITION`, []interface{}{namespace, name}, nil
 	case "postgres":
 		// 未限定表交给数据库按搜索路径解析；逐段引用保留模型查询的大小写语义。
 		// 主键约束的 conkey 只包含键列，覆盖索引附带的 INCLUDE 列不属于主键。

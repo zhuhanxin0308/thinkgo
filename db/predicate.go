@@ -10,7 +10,7 @@ type PredicateClause struct {
 	UnsafeRaw bool
 }
 
-// Predicate 仅保存不可变条件树；只有经过校验的框架入口可以创建内部节点。
+// Predicate 是可共享的只读条件树句柄；请求构造时隔离输入，Nodes、Clauses 及后端绑定提供独立快照。
 type Predicate struct {
 	nodes   []PredicateNode
 	err     error

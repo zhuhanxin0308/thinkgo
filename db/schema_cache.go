@@ -19,6 +19,14 @@ const (
 	MaxSchemaCacheBytes = 16 << 20
 )
 
+// MySQL 旧缓存无法区分 PRIMARY 与候选唯一键，不能仅凭旧文件修复。
+func schemaCacheVersionFor(dialect string) int {
+	if dialect == "mysql" {
+		return 2
+	}
+	return schemaCacheVersion
+}
+
 // SchemaColumn 是来自数据库系统表的字段定义。
 type SchemaColumn struct {
 	Name          string  `json:"name"`
@@ -210,7 +218,8 @@ func (database *DB) ExportSchemaCache(ctx context.Context, identity string, tabl
 	if identity == "" {
 		return nil, fmt.Errorf("结构缓存缺少数据库身份")
 	}
-	cache := schemaCacheEnvelope{Version: schemaCacheVersion, Identity: identity, Dialect: database.DialectName(), Tables: make([]TableSchema, 0, len(tables))}
+	dialect := database.DialectName()
+	cache := schemaCacheEnvelope{Version: schemaCacheVersionFor(dialect), Identity: identity, Dialect: dialect, Tables: make([]TableSchema, 0, len(tables))}
 	seen := make(map[string]bool)
 	for _, table := range tables {
 		key, err := persistentSchemaTableKey(cache.Dialect, table)
@@ -253,7 +262,7 @@ func (database *DB) LoadSchemaCache(content []byte, identity string) error {
 	if err := decoder.Decode(new(interface{})); err != io.EOF {
 		return fmt.Errorf("数据库结构缓存存在尾随内容")
 	}
-	if cache.Version != schemaCacheVersion || cache.Identity != identity || identity == "" || cache.Dialect != database.DialectName() || cache.Tables == nil {
+	if cache.Version != schemaCacheVersionFor(cache.Dialect) || cache.Identity != identity || identity == "" || cache.Dialect != database.DialectName() || cache.Tables == nil {
 		return fmt.Errorf("数据库结构缓存身份、方言或版本不匹配")
 	}
 	tables := make(map[string]cachedTableSchema, len(cache.Tables))

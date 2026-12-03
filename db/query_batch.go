@@ -45,35 +45,6 @@ func (q *Query) InsertAll(dataList []map[string]interface{}) (int64, error) {
 		}
 	}
 
-	var sqlConn *SQLConnection
-	var sqlBuilder Builder
-	if q.txExecutor != nil {
-		var connectionErr error
-		sqlConn, connectionErr = q.transactionConnection()
-		if connectionErr != nil {
-			return 0, q.reportError("insert_all", connectionErr, nil)
-		}
-		if err := sqlConn.validateContext(q.context()); err != nil {
-			return 0, q.reportError("insert_all", err, nil)
-		}
-		sqlBuilder = sqlConn.Builder
-	} else {
-		connectionErr := q.db.WithConnection(func(connection Connection) error {
-			leasedSQLConnection, ok := connection.(*SQLConnection)
-			if !ok || leasedSQLConnection == nil {
-				return fmt.Errorf("%w: 批量插入要求 SQL 连接", ErrInvalidQuery)
-			}
-			if err := leasedSQLConnection.validateContext(q.context()); err != nil {
-				return err
-			}
-			sqlBuilder = leasedSQLConnection.Builder
-			return nil
-		})
-		if connectionErr != nil {
-			return 0, q.reportError("insert_all", connectionErr, nil)
-		}
-	}
-
 	// 对每条数据补齐时间戳
 	if q.autoTimestamp {
 		now := q.now()
@@ -109,47 +80,63 @@ func (q *Query) InsertAll(dataList []map[string]interface{}) (int64, error) {
 		}
 	}
 
-	// 按方言占位符预算计算每批行数，避免 SQL Server/SQLite 等低上限驱动拒绝执行。
-	batchRows := insertAllBatchRows(sqlBuilder, len(fields))
-	if batchRows < 1 {
-		return 0, q.reportError("insert_all", fmt.Errorf("%w: 单行字段数超过方言绑定参数上限", ErrInvalidDatabaseConfig), nil)
-	}
-	// 当方言提供协议包预算时，先确认当前输入是否会因字节大小产生额外批次。
-	// 这一步决定是否需要事务，避免包大小导致的隐式多批写入漏掉原子性保护。
-	if maxBytes := maxBatchStatementBytes(sqlBuilder); maxBytes > 0 && len(workingList) <= batchRows {
-		_, _, fittingRows, err := buildBatchInsertChunk(sqlBuilder, q.resolveTable(), fields, workingList, batchRows)
+	if q.txExecutor != nil {
+		connection, err := q.transactionConnection()
 		if err != nil {
 			return 0, q.reportError("insert_all", err, nil)
 		}
-		batchRows = fittingRows
+		if err := connection.validateContext(q.context()); err != nil {
+			return 0, q.reportError("insert_all", err, nil)
+		}
+		return q.insertAllBatched(connection, fields, workingList, 0)
 	}
 
-	// 单批可容纳：保持原有单语句路径（无需开事务）。
-	if q.txExecutor != nil {
-		return q.insertAllBatched(sqlConn, fields, workingList, batchRows)
+	// 在同一连接租约内规划并执行单批。若预算要求拆批，只带走拆批决定，
+	// 在真正的事务连接上重新计算其方言和预算，不跨连接复用 SQL 或参数。
+	var affected int64
+	var transactionRows int
+	err := q.db.WithConnection(func(connection Connection) error {
+		conn, ok := connection.(*SQLConnection)
+		if !ok || conn == nil {
+			return fmt.Errorf("%w: 批量插入要求 SQL 连接", ErrInvalidQuery)
+		}
+		if err := conn.validateContext(q.context()); err != nil {
+			return err
+		}
+		batchRows, err := checkedBatchRows(conn.Builder, len(fields))
+		if err != nil {
+			return err
+		}
+		if len(workingList) > batchRows {
+			transactionRows = batchRows
+			return nil
+		}
+		statement, args, fittingRows, err := buildBatchInsertChunk(conn.Builder, q.resolveTable(), fields, workingList, batchRows)
+		if err != nil {
+			return err
+		}
+		if len(workingList) != fittingRows {
+			transactionRows = fittingRows
+			return nil
+		}
+		affected, err = q.execInsertChunk(conn, statement, args, 0)
+		return err
+	})
+	if err != nil {
+		return 0, q.reportError("insert_all", err, nil)
 	}
-	if len(workingList) <= batchRows {
-		connection, release, connectionErr := q.db.acquireConnection()
-		if connectionErr != nil {
-			return 0, q.reportError("insert_all", connectionErr, nil)
-		}
-		defer release()
-		leasedSQLConnection, ok := connection.(*SQLConnection)
-		if !ok || leasedSQLConnection == nil {
-			return 0, q.reportError("insert_all", fmt.Errorf("%w: 批量插入要求 SQL 连接", ErrInvalidQuery), nil)
-		}
-		return q.insertAllBatched(leasedSQLConnection, fields, workingList, batchRows)
+	if transactionRows == 0 {
+		return affected, nil
 	}
 
 	// 隐式事务由 TransactionContext 收尾，方言异常退出或上下文取消时也等待回滚。
-	var affected int64
 	var batchErr error
-	err := q.db.TransactionContext(q.context(), func(tx *Tx) error {
+	err = q.db.TransactionContext(q.context(), func(tx *Tx) error {
 		txQuery := q.clone()
 		txQuery.txExecutor = tx.tx
 		txQuery.txOwner = tx
 		txQuery.ctx = tx.ctx
-		affected, batchErr = txQuery.insertAllBatched(tx.connection, fields, workingList, batchRows)
+		affected, batchErr = txQuery.insertAllBatched(tx.connection, fields, workingList, transactionRows)
 		return batchErr
 	})
 	if err != nil {
@@ -163,7 +150,14 @@ func (q *Query) InsertAll(dataList []map[string]interface{}) (int64, error) {
 }
 
 // insertAllBatched 按 batchRows 分批执行批量插入，累计影响行数。
-func (q *Query) insertAllBatched(sqlConn *SQLConnection, fields []string, dataList []map[string]interface{}, batchRows int) (int64, error) {
+func (q *Query) insertAllBatched(sqlConn *SQLConnection, fields []string, dataList []map[string]interface{}, rowHint int) (int64, error) {
+	batchRows, err := checkedBatchRows(sqlConn.Builder, len(fields))
+	if err != nil {
+		return 0, q.reportError("insert_all", err, nil)
+	}
+	if rowHint > 0 {
+		batchRows = min(batchRows, rowHint)
+	}
 	tableName := q.resolveTable()
 
 	var total int64
@@ -178,21 +172,10 @@ func (q *Query) insertAllBatched(sqlConn *SQLConnection, fields []string, dataLi
 		if err != nil {
 			return 0, q.reportError("insert_all", err, nil)
 		}
-		finalSQL := sqlConn.Builder.Rebind(batchSQL)
-		var result sql.Result
-		if q.txExecutor != nil {
-			result, err = q.txExecutor.ExecContext(q.context(), finalSQL, allArgs...)
-		} else {
-			result, err = sqlConn.execContext(q.context(), finalSQL, allArgs...)
+		if start == 0 && len(dataList) <= batchRows && actualRows < len(dataList) {
+			batchRows = actualRows
 		}
-		if err != nil {
-			return 0, q.reportError("insert_all", err, nil)
-		}
-		affected, err := sqlRowsAffected(result)
-		if err != nil {
-			return 0, q.reportError("insert_all", err, nil)
-		}
-		total, err = accumulateAffectedRows(total, affected)
+		total, err = q.execInsertChunk(sqlConn, batchSQL, allArgs, total)
 		if err != nil {
 			return 0, q.reportError("insert_all", err, nil)
 		}
@@ -200,6 +183,33 @@ func (q *Query) insertAllBatched(sqlConn *SQLConnection, fields []string, dataLi
 		start += actualRows
 	}
 	return total, nil
+}
+
+func checkedBatchRows(builder Builder, fields int) (int, error) {
+	rows := insertAllBatchRows(builder, fields)
+	if rows < 1 {
+		return 0, fmt.Errorf("%w: 单行字段数超过方言绑定参数上限", ErrInvalidDatabaseConfig)
+	}
+	return rows, nil
+}
+
+func (q *Query) execInsertChunk(conn *SQLConnection, statement string, args []interface{}, total int64) (int64, error) {
+	finalSQL := conn.Builder.Rebind(statement)
+	var result sql.Result
+	var err error
+	if q.txExecutor != nil {
+		result, err = q.txExecutor.ExecContext(q.context(), finalSQL, args...)
+	} else {
+		result, err = conn.execContext(q.context(), finalSQL, args...)
+	}
+	if err != nil {
+		return 0, err
+	}
+	affected, err := sqlRowsAffected(result)
+	if err != nil {
+		return 0, err
+	}
+	return accumulateAffectedRows(total, affected)
 }
 
 // buildBatchInsertChunk 在绑定参数和协议包预算的共同约束下选择当前批次的最大行数。

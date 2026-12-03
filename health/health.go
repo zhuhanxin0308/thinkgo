@@ -35,6 +35,8 @@ var (
 	ErrInvalidTimeout = errors.New("无效健康检查超时")
 	// ErrCheckExecutionLimit 表示已有不协作或耗时检查占满了受控执行槽。
 	ErrCheckExecutionLimit = errors.New("健康检查执行槽已耗尽")
+	// ErrCheckAborted 表示检查协程退出而未返回结果，并非等待超时。
+	ErrCheckAborted = errors.New("健康检查在返回结果前退出")
 )
 
 // Check 是一个应尊重 context 取消信号的外部依赖检查函数。
@@ -251,12 +253,10 @@ func (r *Registry) runCheckWithinBudget(check Check, ctx context.Context) error 
 
 	result := make(chan error, 1)
 	go func() {
-		// 在发布结果之前释放执行槽，避免下一项检查误判容量已耗尽。
-		// 内层 defer 同时保证检查调用 runtime.Goexit 时也能归还执行槽。
-		result <- func() error {
-			defer func() { <-slots }()
-			return runCheck(check, ctx)
-		}()
+		// 先归还执行槽再发布结果；Goexit 也要通知等待者，不能占用后续检查的预算。
+		err := ErrCheckAborted
+		defer func() { <-slots; result <- err }()
+		err = runCheck(check, ctx)
 	}()
 	select {
 	case err := <-result:
