@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
@@ -52,39 +53,41 @@ func TestAuditorSortsChecksAndIsolatesPanic(t *testing.T) {
 // TestAuditorBoundsContextIgnoringChecks 验证忽略 context 的扩展检查不能阻塞审计，
 // 且重复超时不会创建无限后台 goroutine。
 func TestAuditorBoundsContextIgnoringChecks(t *testing.T) {
-	stop := make(chan struct{})
-	t.Cleanup(func() { close(stop) })
-	auditor, err := NewAuditor(checkFunc{name: "blocking", run: func(context.Context, *framework.App) Result {
-		<-stop
-		return pass("released")
-	}})
-	if err != nil {
-		t.Fatalf("创建阻塞检查审计器失败: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	report := auditor.Run(ctx, nil)
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("忽略 context 的检查仍阻塞审计: elapsed=%s", elapsed)
-	}
-	if len(report.Results) != 1 || report.Results[0].Level != LevelFail || !strings.Contains(report.Results[0].Message, "超时") {
-		t.Fatalf("阻塞检查必须返回稳定超时失败: %#v", report.Results)
-	}
-
-	for index := 0; index < maximumOrphanedChecks; index++ {
-		shortCtx, shortCancel := context.WithTimeout(context.Background(), time.Millisecond)
-		if result := auditor.Run(shortCtx, nil).Results[0]; result.Level != LevelFail {
-			t.Fatalf("第 %d 次超时检查必须失败: %#v", index, result)
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		defer close(stop)
+		auditor, err := NewAuditor(checkFunc{name: "blocking", run: func(context.Context, *framework.App) Result {
+			<-stop
+			return pass("released")
+		}})
+		if err != nil {
+			t.Fatalf("创建阻塞检查审计器失败: %v", err)
 		}
-		shortCancel()
-	}
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), time.Second)
-	defer shortCancel()
-	result := auditor.Run(shortCtx, nil).Results[0]
-	if result.Level != LevelFail || !strings.Contains(result.Message, "槽") {
-		t.Fatalf("孤儿检查达到上限后必须 fail-closed: %#v", result)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		report := auditor.Run(ctx, nil)
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("忽略 context 的检查仍阻塞审计: elapsed=%s", elapsed)
+		}
+		if len(report.Results) != 1 || report.Results[0].Level != LevelFail || !strings.Contains(report.Results[0].Message, "超时") {
+			t.Fatalf("阻塞检查必须返回稳定超时失败: %#v", report.Results)
+		}
+
+		for index := 0; index < maximumOrphanedChecks-1; index++ {
+			shortCtx, shortCancel := context.WithTimeout(context.Background(), time.Millisecond)
+			if result := auditor.Run(shortCtx, nil).Results[0]; result.Level != LevelFail {
+				t.Fatalf("第 %d 次超时检查必须失败: %#v", index, result)
+			}
+			shortCancel()
+		}
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), time.Second)
+		defer shortCancel()
+		result := auditor.Run(shortCtx, nil).Results[0]
+		if result.Level != LevelBusy || !strings.Contains(result.Message, "槽") {
+			t.Fatalf("孤儿检查达到上限后必须 fail-closed: %#v", result)
+		}
+	})
 }
 
 // TestProductionAndHostChecksRejectUnsafeConfiguration 验证非生产、调试开关和通配 Host 都会阻断部署。

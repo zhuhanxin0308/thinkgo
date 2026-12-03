@@ -224,6 +224,7 @@ func assertLiveSQLQueryAndTransactionContract(t *testing.T, driver string) {
 func TestLiveMySQLQueryAndTransactionContract(t *testing.T) {
 	assertLiveSQLQueryAndTransactionContract(t, "mysql")
 	t.Run("无符号批量写入", testLiveMySQLUnsignedBatch)
+	t.Run("显式主键目录", testMySQLCatalogPrimaryKeys)
 }
 
 func testLiveMySQLUnsignedBatch(t *testing.T) {

@@ -188,7 +188,7 @@ func BenchmarkMongoDecodedBinaryNormalization(b *testing.B) {
 					b.Fatal(err)
 				}
 				data := decoded["payload"].(bson.Binary).Data
-				result := mongoResultNormalizer{ownedBinary: test.owned}.document(decoded, decoded, "_id", "_id")
+				result := mongoResultNormalizer{ownedDecoded: test.owned}.document(decoded, decoded, "_id", "_id")
 				normalized := result["payload"].(bson.Binary).Data
 				if len(normalized) != payloadSize || (&data[0] == &normalized[0]) != test.owned {
 					b.Fatal("二进制所有权与解码路径不一致")
