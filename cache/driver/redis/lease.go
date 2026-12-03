@@ -46,7 +46,7 @@ func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	physicalKey, physicalLock := c.withPrefix(key), c.withPrefix(lockKey)
+	physicalKey, physicalLock := c.withPrefix(key), c.lockKey(lockKey)
 	milliseconds := ttl.Milliseconds()
 	if ttl > 0 && milliseconds == 0 {
 		milliseconds = 1

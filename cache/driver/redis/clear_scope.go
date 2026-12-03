@@ -20,6 +20,9 @@ func redisClearKeyEligible(key, driverPrefix, scopePrefix string) (bool, error) 
 	if !strings.HasPrefix(key, driverPrefix) || !strings.HasPrefix(key, scopePrefix) {
 		return false, nil
 	}
+	if isRedisIsolatedKey(key) {
+		return false, nil
+	}
 	for _, prefix := range []string{driverPrefix, scopePrefix} {
 		if strings.HasPrefix(key, prefix+managerLockKeyPrefix) ||
 			strings.HasPrefix(key, prefix+cacheFenceMetadataPrefix) {
@@ -42,20 +45,21 @@ func redisClearKeyEligible(key, driverPrefix, scopePrefix string) (bool, error) 
 	return true, nil
 }
 
-// clearPhysicalPrefixContext 逐批校验再删除，不修改锁布局或现有 owner 协议。
+// clearDataPrefixContext 逐批校验再删除，不修改锁布局或现有 owner 协议。
 // SCAN 清理本来就不是全库事务；后续批次失败时，之前删除的数据不会回滚。
-func (c *Redis) clearPhysicalPrefixContext(parent context.Context, prefix string) error {
+func (c *Redis) clearDataPrefixContext(parent context.Context, prefix string) error {
+	physicalPrefix := c.dataScope(prefix).physical
 	ctx, cancel := context.WithTimeout(parent, c.opTimeout*5)
 	defer cancel()
 	var cursor uint64
 	for {
-		keys, next, err := c.client.Scan(ctx, cursor, redisScanPattern(prefix), 256).Result()
+		keys, next, err := c.client.Scan(ctx, cursor, redisScanPattern(physicalPrefix), 256).Result()
 		if err != nil {
 			return err
 		}
 		deletable := keys[:0]
 		for _, key := range keys {
-			eligible, err := redisClearKeyEligible(key, c.prefix, prefix)
+			eligible, err := c.clearKeyEligible(key, physicalPrefix)
 			if err != nil {
 				return err
 			}
