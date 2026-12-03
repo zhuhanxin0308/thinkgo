@@ -19,6 +19,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/responseend"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
@@ -69,8 +70,8 @@ type Http struct {
 	allowApplications   bool
 	applicationHost     *nativeApplicationHost
 	endStateMu          sync.Mutex
+	unadmittedEndKey    responseend.Key
 	endStates           map[*context.ResponseIdentity]*requestEndState
-	requestTasks        map[*context.Request]requestTaskEntry
 }
 
 const (
@@ -130,7 +131,6 @@ func newHttp(app *framework.App, allowApplications bool) (*Http, error) {
 		routeCallbackPlans: make(map[reflect.Type]*routeCallbackPlan),
 		staticMisses:       make(map[string]staticPrefixEntry),
 		endStates:          make(map[*context.ResponseIdentity]*requestEndState),
-		requestTasks:       make(map[*context.Request]requestTaskEntry),
 		allowApplications:  allowApplications,
 	}
 	// 已显式初始化的 App 继续在构造期报告配置错误，兼容嵌入式宿主；
@@ -383,11 +383,10 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 	}
 	state.req = req
 	state.statusWriter.method = req
-	h.rememberRequestTask(req, task, true)
 	if application, exists := resolvedApplication(raw); exists {
 		req.SetApplicationContext(application)
 	}
-	state.response = h.run(req, publicOnly, false)
+	state.response = h.run(&requestRunState{request: req, hostManaged: true}, publicOnly, false)
 	// ServeContent 可能依据条件请求返回 206/304；把真实状态回写到同一
 	// Response，确保随后 Http.End 收到的状态与客户端一致。
 	if state.response != nil && state.response.Committed() && state.statusWriter.Written() {
@@ -421,7 +420,6 @@ func (h *Http) replaceUncommittedSendFailure(state *requestServeState) {
 	} else if !state.statusWriter.ResetUncommitted() {
 		return
 	}
-	previous := state.response
 	fallback := context.NewResponse().
 		Header("Content-Type", "text/plain; charset=utf-8").
 		Header("X-Content-Type-Options", "nosniff").
@@ -429,7 +427,6 @@ func (h *Http) replaceUncommittedSendFailure(state *requestServeState) {
 		Code(http.StatusInternalServerError).
 		Content(http.StatusText(http.StatusInternalServerError))
 	state.response = fallback
-	h.transferRequestEndState(previous, fallback)
 	if err := fallback.Send(state.writer); err != nil {
 		h.logHTTPError("发送 HTTP 降级响应失败", err)
 	}
@@ -646,17 +643,17 @@ func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestSer
 	}
 	if terminatorResponse == nil && state.req != nil {
 		terminatorResponse = context.NewResponse().ObserveTransmission(state.statusWriter.Status(), state.statusWriter.Hijacked())
-		h.rememberRequestEndState(terminatorResponse, state.req)
 	}
 	if terminatorResponse == nil {
 		return true, nil
 	}
+	owned := newRequestEndState(state.req, state.task)
 	if boundedEnd {
 		// ServeHTTP 在进入本函数前已选择实际应用，保持该宿主捕获的计划与资源归属一致。
-		if completed, err := h.endRequestContext(endContext, terminatorResponse, h.takeRequestEndState(terminatorResponse), plan); err != nil {
+		if completed, err := h.endRequestContext(endContext, terminatorResponse, owned, plan); err != nil {
 			return completed, errors.Join(err, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err))
 		}
-	} else if err := h.endRequestInline(terminatorResponse, plan); err != nil {
+	} else if err := h.endRequestInlineOwned(terminatorResponse, owned, plan); err != nil {
 		return true, errors.Join(err, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", err))
 	}
 	return true, nil

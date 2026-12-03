@@ -98,7 +98,7 @@ func TestWhereOrRevalidatesRawForTheCurrentDialect(t *testing.T) {
 
 func BenchmarkIncrementalWhereOrBindings(b *testing.B) {
 	base := NewDB(&SQLConnection{Builder: &builder.Sqlite{}}).Table("orders")
-	for _, count := range []int{32, 64, 128} {
+	for _, count := range []int{2, 8, 32, 64, 128} {
 		for _, size := range []int{0, 1024} {
 			b.Run(fmt.Sprintf("n%d_bytes%d", count, size), func(b *testing.B) {
 				values := make([]any, count)

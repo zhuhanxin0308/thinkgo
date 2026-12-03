@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
-	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
 
 // acquireRequestTask 在任何业务执行和请求资源构造之前预约后台收尾容量。
@@ -30,43 +29,6 @@ func (h *Http) acquireRequestTask(raw *http.Request) (*framework.RequestTask, er
 		}
 	}
 	return h.app.AcquireRequestTask(capacity, timeout)
-}
-
-type requestTaskEntry struct {
-	task        *framework.RequestTask
-	hostManaged bool
-}
-
-func (h *Http) rememberRequestTask(request *fwcontext.Request, task *framework.RequestTask, hostManaged bool) {
-	h.endStateMu.Lock()
-	if h.requestTasks == nil {
-		h.requestTasks = make(map[*fwcontext.Request]requestTaskEntry)
-	}
-	h.requestTasks[request] = requestTaskEntry{task: task, hostManaged: hostManaged}
-	h.endStateMu.Unlock()
-}
-
-// requestTaskHostManaged 区分外层 ServeHTTP 的清理责任和直接 Run 的异常责任。
-func (h *Http) requestTaskHostManaged(request *fwcontext.Request) bool {
-	h.endStateMu.Lock()
-	defer h.endStateMu.Unlock()
-	return h.requestTasks[request].hostManaged
-}
-
-// ensureRequestTask 补齐直接 Run 的租约；ServeHTTP 已经登记的请求不重复占用容量。
-func (h *Http) ensureRequestTask(request *fwcontext.Request) error {
-	h.endStateMu.Lock()
-	_, exists := h.requestTasks[request]
-	h.endStateMu.Unlock()
-	if exists {
-		return nil
-	}
-	task, err := h.acquireRequestTask(request.Raw())
-	if err != nil {
-		return err
-	}
-	h.rememberRequestTask(request, task, false)
-	return nil
 }
 
 // waitApplicationRequestTasks 让监听宿主退出前等待已返回 ServeHTTP 的后台清理。

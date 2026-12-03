@@ -82,6 +82,26 @@ func (service *Service) settleRegistration(published bool) {
 	app.serviceBindings[service] = binding
 }
 
+type sessionServiceRegister interface {
+	Register(*ServiceRegistration) error
+}
+type sessionServiceRegisterWithoutError interface{ Register(*ServiceRegistration) }
+type sessionServiceInitialize interface {
+	Initialize(*ServiceRegistration) error
+}
+type sessionServiceInitializeWithoutError interface{ Initialize(*ServiceRegistration) }
+
+func needsRegistrationMigration(service any, transactional bool) bool {
+	_, sr := service.(sessionServiceRegister)
+	_, sr0 := service.(sessionServiceRegisterWithoutError)
+	_, si := service.(sessionServiceInitialize)
+	_, si0 := service.(sessionServiceInitializeWithoutError)
+	_, old := service.(serviceInitialize)
+	_, old0 := service.(serviceInitializeWithoutError)
+	// 不能混合根容器回调与会话初始化。失败候选的旧 Register 即使不返回错误也已污染根绑定。
+	return (!sr && !sr0 && (transactional || si || si0)) || (transactional && (old || old0))
+}
+
 type serviceRegister interface {
 	Register() error
 }
@@ -146,6 +166,13 @@ func (app *App) Register(service interface{}, force ...bool) error {
 	if provider, ok := service.(ServiceProvider); ok {
 		return app.RegisterProvider(provider)
 	}
+	return app.registerApplicationService(service, false, force...)
+}
+
+func (app *App) registerApplicationService(service any, phaseHeld bool, force ...bool) error {
+	if len(force) > 1 {
+		return fmt.Errorf("Register 最多只能指定一个 force 参数")
+	}
 	if err := validateApplicationService(service); err != nil {
 		return err
 	}
@@ -171,7 +198,7 @@ func (app *App) Register(service interface{}, force ...bool) error {
 		delete(app.applicationServiceInFlight, serviceType)
 		app.applicationServiceMu.Unlock()
 	}()
-	return app.registerApplicationServiceProvider(&applicationServiceProvider{service: service}, previous)
+	return app.registerApplicationServiceProvider(&applicationServiceProvider{service: service}, previous, phaseHeld)
 }
 
 // GetService 返回首个同类型应用服务，对应 ThinkPHP App::getService。
@@ -241,6 +268,12 @@ func validateApplicationService(service interface{}) error {
 	if value.Kind() != reflect.Pointer || value.IsNil() {
 		return fmt.Errorf("%w: 应用服务必须是非空指针", ErrInvalidProvider)
 	}
+	if _, ok := service.(sessionServiceRegister); ok {
+		return nil
+	}
+	if _, ok := service.(sessionServiceRegisterWithoutError); ok {
+		return nil
+	}
 	if _, ok := service.(serviceRegister); ok {
 		return nil
 	}
@@ -250,25 +283,50 @@ func validateApplicationService(service interface{}) error {
 	return fmt.Errorf("%w: 应用服务 %T 必须实现 Register() 或 Register() error", ErrInvalidProvider, service)
 }
 
-func (provider *applicationServiceProvider) Register(*App) error {
-	if provider == nil || provider.service == nil {
-		return fmt.Errorf("%w: 应用服务不能为空", ErrInvalidProvider)
-	}
-	if register, ok := provider.service.(serviceRegister); ok {
-		return register.Register()
-	}
-	provider.service.(serviceRegisterWithoutError).Register()
-	return nil
+func (provider *applicationServiceProvider) Register(app *App) error {
+	// 此适配器只能由应用服务注册入口驱动，不能脱离候选写集独立调用 Register。
+	return fmt.Errorf("%w: 使用 App.Register 注册业务服务", ErrInvalidProvider)
 }
 
-func (provider *applicationServiceProvider) Initialize(*App) error {
-	if initialize, ok := provider.service.(serviceInitialize); ok {
-		return initialize.Initialize()
+func (provider *applicationServiceProvider) registerCandidate(app *App, phaseHeld bool, writes *serviceBindingWrites) error {
+	return catchProviderPanic("Register", func() error {
+		switch service := provider.service.(type) {
+		case sessionServiceRegister:
+			return runServiceRegistration(app, phaseHeld, writes, service.Register)
+		case sessionServiceRegisterWithoutError:
+			return runServiceRegistration(app, phaseHeld, writes, func(s *ServiceRegistration) error { service.Register(s); return nil })
+		case serviceRegister:
+			return service.Register()
+		default:
+			provider.service.(serviceRegisterWithoutError).Register()
+			return nil
+		}
+	})
+}
+
+func (provider *applicationServiceProvider) initializeCandidate(app *App, writes *serviceBindingWrites) error {
+	return catchProviderPanic("Initialize", func() error {
+		switch service := provider.service.(type) {
+		case sessionServiceInitialize:
+			return runServiceRegistration(app, true, writes, service.Initialize)
+		case sessionServiceInitializeWithoutError:
+			return runServiceRegistration(app, true, writes, func(s *ServiceRegistration) error { service.Initialize(s); return nil })
+		case serviceInitialize:
+			return service.Initialize()
+		case serviceInitializeWithoutError:
+			service.Initialize()
+		}
+		return nil
+	})
+}
+
+// Initialize 用于已发布的早期服务；迟到候选保留 Register 与 Initialize 共用的写集。
+func (provider *applicationServiceProvider) Initialize(app *App) error {
+	var writes serviceBindingWrites
+	if err := provider.initializeCandidate(app, &writes); err != nil {
+		return err
 	}
-	if initialize, ok := provider.service.(serviceInitializeWithoutError); ok {
-		initialize.Initialize()
-	}
-	return nil
+	return writes.commit(app, func() {})
 }
 
 func (provider *applicationServiceProvider) Boot(*App) error {

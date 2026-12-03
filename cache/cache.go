@@ -453,8 +453,16 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 	c.state.storesMu.RLock()
 	rememberNamespace := c.state.rememberNamespaces[c.storeName]
 	c.state.storesMu.RUnlock()
-	callKey := rememberNamespace + "\x00" + key
+	watermark, err := c.rememberFlightWatermark(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	callKey := rememberFlightKey(rememberNamespace, key, watermark)
 	value, err := c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
+		origin, err := c.reserveRememberOrigin(call.activeContext(), key, watermark)
+		if err != nil {
+			return nil, err
+		}
 		if value, found, err := c.GetContext(call.activeContext(), key); err != nil || found {
 			return copyRememberResult(value, err)
 		}
@@ -470,7 +478,7 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 		if err != nil {
 			return nil, err
 		}
-		if err = c.SetContext(call.activeContext(), key, stored, ttl); err != nil {
+		if err = c.commitRememberAtOrigin(call.activeContext(), key, stored, ttl, origin); err != nil {
 			return nil, err
 		}
 		return private, nil

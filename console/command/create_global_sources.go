@@ -29,7 +29,7 @@ import "github.com/zhuhanxin0308/thinkgo/v3"
 type AppService struct { framework.Service }
 
 // Register 注册项目共享依赖，默认项目不额外覆盖容器。
-func (*AppService) Register() {}
+func (*AppService) Register(*framework.ServiceRegistration) {}
 
 // Boot 在共享依赖注册完成后执行业务初始化。
 func (*AppService) Boot() {}

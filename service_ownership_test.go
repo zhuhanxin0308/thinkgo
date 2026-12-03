@@ -13,7 +13,7 @@ type ownedApplicationService struct {
 	stop     func(*App)
 }
 
-func (service *ownedApplicationService) Register() error {
+func (service *ownedApplicationService) Register(*ServiceRegistration) error {
 	if service.register != nil {
 		return service.register(service.App())
 	}
@@ -147,7 +147,7 @@ type indirectionService struct{ Service }
 
 type nestedApplicationService struct{ *indirectionService }
 
-func (*nestedApplicationService) Register() {}
+func (*nestedApplicationService) Register(*ServiceRegistration) {}
 
 func TestApplicationServiceOwnershipKeepsIndependentValueCopies(t *testing.T) {
 	first, second := newStagedServiceTestApp(t), newStagedServiceTestApp(t)
@@ -172,7 +172,7 @@ func TestApplicationServiceOwnershipKeepsRegistrationPanicBoundary(t *testing.T)
 
 type namedOwnershipService[T any] struct{ *Service }
 
-func (*namedOwnershipService[T]) Register() {}
+func (*namedOwnershipService[T]) Register(*ServiceRegistration) {}
 
 func TestApplicationServiceOwnershipKeepsSharedEmbeddedBaseUntilLastRetirement(t *testing.T) {
 	first, second := newStagedServiceTestApp(t), newStagedServiceTestApp(t)
