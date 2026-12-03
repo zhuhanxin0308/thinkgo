@@ -327,7 +327,8 @@ func (t *Tx) QueryContext(ctx context.Context, rawSQL string, args ...interface{
 	if err := t.active(); err != nil {
 		return nil, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(t.connection.Builder)); err != nil {
+	dialect := t.connection.scanDialect()
+	if err := validateRawStatement(rawSQL, len(args), dialect); err != nil {
 		return nil, err
 	}
 	if err := validateBindParameterBudget(t.connection.Builder, len(args)); err != nil {
@@ -337,7 +338,7 @@ func (t *Tx) QueryContext(ctx context.Context, rawSQL string, args ...interface{
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, t.connection.Builder, t.connection.Location())
+	return scanSQLRows(rows, dialect, t.connection.Location())
 }
 
 // ExecuteContext 在当前事务内执行经过校验和方言重绑定的原生命令。

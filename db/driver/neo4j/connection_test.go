@@ -270,41 +270,35 @@ func TestQueryDeleteDefaultsToStrictAndRequiresExplicitDetach(t *testing.T) {
 	}
 }
 
-func TestNeoRejectsDottedPropertyOnEveryWrite(t *testing.T) {
-	executor := &fakeNeo4jExecutor{singleRecords: []*neo4j.Record{
-		{Keys: []string{"count"}, Values: []interface{}{int64(1)}},
-		{Keys: []string{"count"}, Values: []interface{}{int64(1)}},
-	}}
-	connection := &Neo4jConnection{executor: executor}
+func TestNeoValidatesExactWritePropertyNames(t *testing.T) {
 	predicate := mustTestPredicate(t, []string{"id = ?"}, []interface{}{int64(7)})
-	tests := []struct {
-		name    string
-		execute func() error
-	}{
-		{
-			name: "insert",
-			execute: func() error {
-				_, err := connection.Insert(context.Background(), newInsertRequest("users", map[string]interface{}{"profile.name": "Ada"}, "id", false))
+	for _, method := range []string{"Insert", "Update"} {
+		t.Run(method, func(t *testing.T) {
+			executor := &fakeNeo4jExecutor{singleRecords: []*neo4j.Record{
+				{Keys: []string{"count"}, Values: []interface{}{int64(1)}},
+			}}
+			c := &Neo4jConnection{executor: executor}
+			write := func(data map[string]any) error {
+				if method == "Insert" {
+					_, err := c.Insert(t.Context(), newInsertRequest("users", data, "id", false))
+					return err
+				}
+				_, err := c.Update(t.Context(), newUpdateRequest("users", data, predicate, "id"))
 				return err
-			},
-		},
-		{
-			name: "update",
-			execute: func() error {
-				_, err := connection.Update(context.Background(), newUpdateRequest("users", map[string]interface{}{"profile.name": "Ada"}, predicate, "id"))
-				return err
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if err := test.execute(); !errors.Is(err, ErrInvalidQuery) {
-				t.Fatalf("dotted Neo4j property must be rejected: %v", err)
+			}
+			for _, invalid := range []string{"profile.name", "name ", " name", "\tname", "name\n", "name\u3000"} {
+				if err := write(map[string]any{"name": "Ada", invalid: "Grace"}); !errors.Is(err, ErrInvalidQuery) {
+					t.Errorf("非法原始键 %q 未在写入前被拒绝: %v", invalid, err)
+				}
+			}
+			if len(executor.calls) != 0 {
+				t.Fatalf("非法属性被交付到执行器: %v", executor.calls)
+			}
+			valid := map[string]any{"user_Name": "Ada"}
+			if err := write(valid); err != nil || len(executor.calls) != 1 || !reflect.DeepEqual(executor.calls[0].params["props"], valid) {
+				t.Fatalf("合法属性没有原样交付: calls=%v, err=%v", executor.calls, err)
 			}
 		})
-	}
-	if len(executor.calls) != 0 {
-		t.Fatalf("invalid properties must fail before executor access: %#v", executor.calls)
 	}
 }
 

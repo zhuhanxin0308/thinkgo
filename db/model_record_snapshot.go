@@ -12,11 +12,15 @@ type recordSnapshotVisit = databaseValueVisit
 
 // snapshotModelFields 只快照业务字段，避免复制模型锁、事务和请求上下文。
 func snapshotModelFields(value reflect.Value) (map[string]any, error) {
+	return snapshotSelectedModelFields(value, nil)
+}
+
+func snapshotSelectedModelFields(value reflect.Value, keep func(string) bool) (map[string]any, error) {
 	metadata, err := loadModelMetadata(value.Type())
 	if err != nil {
 		return nil, err
 	}
-	return snapshotModelColumns(value, metadata, nil)
+	return snapshotModelColumns(value, metadata, keep)
 }
 
 // 所有列都按相同规则校验；写后只需要保存生成列，其余列当场检查并丢弃。

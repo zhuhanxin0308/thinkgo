@@ -97,6 +97,14 @@ func convertModelScanValue(destination reflect.Value, source any) error {
 	}
 	switch destination.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if value.CanInt() {
+			integer := value.Int()
+			if destination.OverflowInt(integer) {
+				return fmt.Errorf("数字转换失败: %w", strconv.ErrRange)
+			}
+			destination.SetInt(integer)
+			return nil
+		}
 		text, err := modelScanScalarText(source)
 		if err != nil {
 			return err

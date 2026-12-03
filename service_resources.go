@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 // serviceResources 只记录资源所有权；当前服务实例始终由容器保存。
@@ -23,15 +25,18 @@ type ownedServiceResource struct {
 	once     sync.Once
 	err      error
 	closed   atomic.Bool
+	reported atomic.Bool
 }
 
 func (resource *ownedServiceResource) close() error {
 	resource.once.Do(func() {
+		// 即使回调 Goexit，Once 也已消耗；后续观察者必须能取得真实的失败终态。
+		resource.err = fmt.Errorf("关闭服务 %q: %w", resource.name, cleanup.ErrAborted)
+		defer resource.closed.Store(true)
 		resource.err = safeResourceClose(resource.name, resource.instance.Close)
 		if resource.err != nil {
 			resource.err = fmt.Errorf("关闭服务 %q 失败: %w", resource.name, resource.err)
 		}
-		resource.closed.Store(true)
 	})
 	return resource.err
 }
@@ -89,13 +94,32 @@ func (resources *serviceResources) close(names ...string) error {
 	}
 	entries := append([]*ownedServiceResource(nil), resources.entries...)
 	resources.mu.Unlock()
-	var result error
+	// 全部独立步骤先入栈，原协程即使多次 Goexit，仍会逆序尝试剩下的资源。
+	func() {
+		for _, entry := range entries {
+			if !entry.closed.Load() && (len(names) == 0 || selected[entry.name]) {
+				defer entry.close()
+			}
+		}
+	}()
+	return pendingResourceErrors(entries, selected)
+}
+
+// 只有成功回到调用方时才移交具体诊断；被 Goexit 打断的批次由应用最终结算收集。
+func pendingResourceErrors(entries []*ownedServiceResource, selected map[string]bool) (result error) {
 	for index := len(entries) - 1; index >= 0; index-- {
-		if !entries[index].closed.Load() && (len(names) == 0 || selected[entries[index].name]) {
-			result = errors.Join(result, entries[index].close())
+		entry := entries[index]
+		if (len(selected) == 0 || selected[entry.name]) && entry.closed.Load() && entry.err != nil && !entry.reported.Swap(true) {
+			result = errors.Join(result, entry.err)
 		}
 	}
 	return result
+}
+
+func (resources *serviceResources) collectPendingErrors() error {
+	resources.mu.Lock()
+	defer resources.mu.Unlock()
+	return pendingResourceErrors(resources.entries, nil)
 }
 
 // retire 提前释放已被替换且无需保留到关机的资源，后续统一关闭不会再处理它。
@@ -112,7 +136,9 @@ func (resources *serviceResources) retire(instance io.Closer) error {
 	if target == nil {
 		return fmt.Errorf("%w: 资源没有登记", ErrServiceUnavailable)
 	}
-	return target.close()
+	err := target.close()
+	target.reported.Store(true)
+	return err
 }
 
 // installManagedService 在 Provider 创建资源后立即接管，包括后续绑定失败的资源。

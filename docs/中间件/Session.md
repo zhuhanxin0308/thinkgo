@@ -12,15 +12,24 @@ sessionManager := app.Session()
 
 普通业务不需要手工创建中间件或修改管道。
 
-中间件为每个请求调用 `NewRequestSession`，并以 `_session` 键写入 `context.Request`。控制器或服务应使用这个请求级对象，不要解析 Session 文件或复用另一个请求的 Session 实例。
+中间件通过 `WithSession` 将独立会话绑定到当前请求。读取和写入是两个入口：
+
+```go
+theme := req.Session("theme", "light") // 第二个参数是缺省值，不会写入。
+if err := req.SetSession("theme", "dark"); err != nil {
+    return err
+}
+```
+
+没有会话时，读取仍能返回缺省值；写入返回 `context.ErrRequestSessionUnavailable`。写入成功只表示本次请求的更改已接受，不代表后端已经保存。不要从另一个请求复用 Session，也不必通过内部数据键写入。
 
 ## 保存顺序
 
-处理过程严格是：
+对于普通内存响应，保存顺序是：
 
 ```text
 读取 Cookie/后端记录
--> 写入 request.Set("_session", requestSession)
+-> req.WithSession(requestSession)
 -> 调用下游
 -> 绑定 ResponseAdapter
 -> 保存会话
@@ -39,17 +48,21 @@ sessionManager := app.Session()
 | 后端初始化、绑定响应或 Cookie 提交失败 | 500 |
 | Session 已撤销或保存期间持续并发修改 | 409 |
 
-下游返回 `nil` 时，中间件保持 `nil`，不会为了写 Cookie 伪造成功响应，也不会进入保存和提交步骤。
+使用支持提交钩子的 HTTP 内核时，中间件在下游运行前注册钩子，标准 Handler 写出最终响应头前即可保存本次更改。下游返回 `nil` 时，中间件不会伪造成功响应；独立调用直接返回 `nil`，内核随后提交统一响应时仍可能运行已注册的钩子。
 
 ## 配置边界
 
 `config/session.json` 使用 ThinkPHP 默认字段 `name`、`var_session_id`、`type`、`store`、`expire` 和 `prefix`，并支持 `storage_path`、`redis`、`cookie_path`、`domain`、`secure`、`httponly`、`samesite`、`max_data_bytes` 等 Go 服务扩展。驱动支持 `file`、`cache`、`memory` 和 `redis`，默认配置为 `file`。Redis 驱动必须配置独立非空 `prefix`，使用原生 TTL 和按 Session ID 的分布式锁，适合多实例共享会话。Session Cookie 强制要求 `HttpOnly=true`；`SameSite` 必须是规范形式 `Lax`、`Strict` 或 `None`；未知字段、类型错误和越界数值会形成启动错误。
 
+默认 Cookie 名称为 `PHPSESSID`，用于与 ThinkPHP 约定一致。同一站点部署多个不共享登录状态的应用时，请在各自的 `config/session.json` 中选用不同的 `name`，并分别配置后端命名空间；改名不会迁移已有浏览器的登录态。
+
+`session.expire` 默认 1440 秒；`csrf.max_age` 默认 7 天。两者分别控制会话与请求校验 token：未过期的 CSRF token 不是登录凭据，也不会延长已结束的会话。两种期限可按业务分别配置。浏览器首次写请求的准备步骤见 [CSRF](CSRF.md)。
+
 请求级 Session 的 `Set`、`Delete`、`Clear`、`Regenerate` 和 `Destroy` 都应处理返回的错误。键、JSON 值、单项大小和完整持久化信封大小都经过校验；并发保存按字段合并，遇到撤销或无法稳定快照时返回冲突。
 
 ## 拒绝未知 Session ID
 
-显式设置 `session.reject_unknown_id=true` 后，格式合法但后端不存在的外部 ID 不会被采用；首次写入使用框架新生成的 ID。配置缺省或 `false` 保留已有采纳语义。该选项不改变 `var_session_id` 默认关闭、Cookie 校验、有效会话恢复、撤销墓碑或响应提交协议。
+缺省 `session.reject_unknown_id=true` 时，格式合法但后端不存在的外部 ID 不会被采用；首次写入使用框架新生成的 ID。只有显式配置 `false` 才允许采纳未知 ID，严格浏览器档位拒绝此配置。该选项不改变 `var_session_id` 默认关闭、Cookie 校验、有效会话恢复、撤销墓碑或响应提交协议。
 
 拒绝未知 ID 不等于完成身份认证。成功登录或权限提升后仍须检查 `Regenerate()` 的结果，再写入认证状态，并让中间件在响应提交前保存。已存在的会话可能由另一台宽松模式节点创建，因此混合部署不能保证所有外部 ID 都被拒绝。详见[会话 ID 与认证轮换](../security/session-identity.md)。
 

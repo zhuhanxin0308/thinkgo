@@ -108,7 +108,7 @@ type appLifecycle struct {
 // 多层宿主可以各自持有租约，只有最后一个租约释放后应用才退出 Running。
 type RunLease struct {
 	app  *App
-	once sync.Once
+	once *sync.Once
 }
 
 // Initialize 只执行一次初始化，并在重复调用时返回首次初始化结果。
@@ -302,7 +302,12 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	app.lifecycle.runLeases++
 	app.lifecycle.running = true
 	app.lifecycle.state = ApplicationStateRunning
-	return &RunLease{app: app}, nil
+	var handle struct {
+		lease RunLease
+		once  sync.Once
+	}
+	handle.lease = RunLease{app: app, once: &handle.once}
+	return &handle.lease, nil
 }
 
 // Release 释放一个运行租约；最后一个租约释放后恢复为已初始化状态。
@@ -397,7 +402,7 @@ func (app *App) closeInternal() error {
 		// 先登记最后的状态发布，再按依赖释放顺序逆序登记，确保提供者异常不会跳过应用资源。
 		var result error
 		defer func() {
-			app.lifecycle.closeErr = result
+			app.lifecycle.closeErr = errors.Join(result, app.resources.collectPendingErrors())
 			app.lifecycle.lock.Lock()
 			app.lifecycle.state = ApplicationStateClosed
 			app.lifecycle.lock.Unlock()
@@ -450,11 +455,8 @@ func safeKernelRun(kernel Kernel) (err error) {
 	return kernel.Run()
 }
 
-func safeResourceClose(resourceName string, closeResource func() error) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: %s: %v", ErrResourceClosePanic, resourceName, recovered)
-		}
-	}()
-	return closeResource()
+func safeResourceClose(resourceName string, closeResource func() error) error {
+	return cleanup.Catch(closeResource, func(value any) error {
+		return fmt.Errorf("%w: %s: %v", ErrResourceClosePanic, resourceName, value)
+	})
 }

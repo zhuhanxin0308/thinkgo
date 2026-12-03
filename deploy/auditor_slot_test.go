@@ -53,15 +53,15 @@ func TestAuditorGoexitReleasesExecutionSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	goexitCheck := checkFunc{name: "slot.goexit", run: func(context.Context, *framework.App) Result {
 		runtime.Goexit()
 		return pass("unreachable")
 	}}
 	result := auditor.runCheckWithDeadline(ctx, nil, goexitCheck)
-	if result.Level != LevelFail || !strings.Contains(result.Message, "超时") {
-		t.Fatalf("Goexit 检查应以超时失败收尾: %#v", result)
+	if result.Level != LevelFail || !strings.Contains(result.Message, "退出") {
+		t.Fatalf("Goexit 检查应明确报告异常退出: %#v", result)
 	}
 	if occupied := len(auditor.executionSlots); occupied != 0 {
 		t.Fatalf("Goexit 后不应泄漏执行槽: occupied=%d", occupied)
