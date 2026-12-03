@@ -77,8 +77,12 @@ func predicateNodeSQL(node PredicateNode, builder Builder, dialects ...string) (
 
 // redrawPredicateSQL 在当前方言重新渲染已绑定的条件树。使用同一输出缓冲，
 // 防止左结合 OR 在每层都复制已经渲染的整棵左子树；不复用旧方言的 SQL。
-func redrawPredicateSQL(node PredicateNode, builder Builder) (string, error) {
+func redrawPredicateSQL(node PredicateNode, builder Builder, left, right string) (string, error) {
 	var out strings.Builder
+	// 旧 SQL 只提供长度提示；可变方言可能改变输出大小。限制预留量，
+	// 避免较长的旧标识符让实际很短的新查询保留大缓冲，并防止求和溢出。
+	const maxHint = 4096
+	out.Grow(min(maxHint, min(len(left), maxHint)+min(len(right), maxHint)+len("( OR )")))
 	if err := writePredicateSQL(&out, node, builder); err != nil {
 		return "", err
 	}

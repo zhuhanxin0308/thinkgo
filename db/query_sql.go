@@ -451,7 +451,7 @@ func (q *Query) appendCondition(connector string, node PredicateNode, builder Bu
 	if connector == "OR" && len(q.where) > 0 {
 		last := len(q.where) - 1
 		// 绑定已经追加，旧节点仍须按当前方言重新引用标识符并复核 Raw 条件。
-		combined, err := redrawPredicateSQL(q.nodes[last], builder)
+		combined, err := redrawPredicateSQL(q.nodes[last], builder, q.where[last], clause)
 		if err != nil {
 			return q.setError(err)
 		}
