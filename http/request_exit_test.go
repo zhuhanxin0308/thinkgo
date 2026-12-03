@@ -185,7 +185,7 @@ func TestRequestGoexitKeepsTaskUntilCleanup(t *testing.T) {
 			if snapshot := app.RequestTaskSnapshot(); snapshot.Active != 0 || snapshot.Completed != 1 || closes.Load() != 1 {
 				t.Fatalf("收尾后租约或作用域计数错误：%+v, closes=%d", snapshot, closes.Load())
 			}
-			if len(handler.requestTasks) != 0 || len(handler.endStates) != 0 {
+			if len(handler.endStates) != 0 {
 				t.Fatal("已退出请求仍有不可达的收尾记录")
 			}
 			recorder := httptest.NewRecorder()

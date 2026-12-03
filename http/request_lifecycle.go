@@ -23,12 +23,16 @@ type requestEndState struct {
 }
 
 type requestRunState struct {
-	request   *fwcontext.Request
-	delegated bool
+	request     *fwcontext.Request
+	task        *framework.RequestTask
+	delegated   bool
+	hostManaged bool
+	prepare     func(*fwcontext.Request) error
 }
 
 // Run 执行一次应用请求并返回 Response，对应 ThinkPHP Http::run。
-// 省略请求或显式传 nil 时创建默认请求；响应发送由宿主负责，发送后必须调用 End。
+// 省略请求或显式传 nil 时创建默认请求。响应发送由宿主负责，发送后必须调用 End。
+// 未准入请求不保留全局状态；显式 Request 的已绑定清理仍由返回响应携带，供 End 消费。
 func (h *Http) Run(requests ...*fwcontext.Request) (response *fwcontext.Response) {
 	if len(requests) > 1 {
 		panic(fmt.Errorf("Http.Run 最多只能接收一个 Request"))
@@ -37,24 +41,34 @@ func (h *Http) Run(requests ...*fwcontext.Request) (response *fwcontext.Response
 	if len(requests) == 1 {
 		request = requests[0]
 	}
-	return h.run(request, false, request == nil)
+	state := &requestRunState{request: request}
+	response = h.run(state, false, request == nil)
+	if h != nil && !state.delegated && state.task == nil && state.request != nil {
+		response.Identity().BindTerminalState(&h.unadmittedEndKey, newRequestEndState(state.request, nil))
+	}
+	return response
 }
 
 // run 复用完整请求生命周期；仅静态模式禁止缺失文件继续进入业务应用。
-func (h *Http) run(request *fwcontext.Request, publicOnly, defaultRequest bool) (response *fwcontext.Response) {
-	state := requestRunState{request: request}
+func (h *Http) run(state *requestRunState, publicOnly, defaultRequest bool) (response *fwcontext.Response) {
 	handedOff := false
 	defer func() {
 		// 执行或异常渲染中的 Goexit 都不会把响应交还宿主。
-		if !handedOff {
-			h.endUnreturnedRequest(state.request, response)
+		if state.task == nil || state.hostManaged {
+			return
+		}
+		if state.request == nil {
+			// Admission was granted, but constructing the default request failed.
+			state.task.Release()
+		} else if !handedOff {
+			h.endUnreturnedRequest(state.request, state.task, response)
 		}
 	}()
 	var recovered interface{}
 	func() {
 		// 恢复旧式 nil panic 后仍会返回此处，Goexit 则直接展开外层收尾。
 		defer func() { recovered = recover() }()
-		response = h.executeRequest(&state, publicOnly, defaultRequest)
+		response = h.executeRequest(state, publicOnly, defaultRequest)
 	}()
 	if !state.delegated {
 		if recovered == http.ErrAbortHandler {
@@ -67,28 +81,27 @@ func (h *Http) run(request *fwcontext.Request, publicOnly, defaultRequest bool) 
 		if response == nil {
 			response = internalServerErrorResponse()
 		}
-		h.rememberRequestEndState(response, state.request)
+		if !state.hostManaged && state.task != nil && state.request != nil {
+			// Each direct Run returns a new completion handle, even when a handler returns a
+			// cached Response template. A copy made by the caller still shares this handle.
+			response = response.WithFreshIdentity()
+			h.rememberRequestEndState(response, state.request, state.task)
+		}
 	}
 	handedOff = true
 	return response
 }
 
 // 只有直接 Run 已登记的租约需要在此收尾。ServeHTTP 及多应用子宿主各自持有唯一的收尾责任。
-func (h *Http) endUnreturnedRequest(request *fwcontext.Request, response *fwcontext.Response) {
-	if h == nil || request == nil {
-		return
-	}
-	h.endStateMu.Lock()
-	entry, registered := h.requestTasks[request]
-	h.endStateMu.Unlock()
-	if !registered || entry.hostManaged {
-		return
-	}
+func (h *Http) endUnreturnedRequest(request *fwcontext.Request, task *framework.RequestTask, response *fwcontext.Response) {
 	if response == nil {
 		response = internalServerErrorResponse()
 	}
-	h.rememberRequestEndState(response, request)
-	h.End(response)
+	endContext, cancel := requestEndContext(request, h.srvConf.RequestEndTimeout)
+	defer cancel()
+	if _, err := h.endRequestContext(endContext, response, newRequestEndState(request, task), h.requestEndPlan()); err != nil {
+		_ = h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err)
+	}
 }
 
 func (h *Http) executeRequest(state *requestRunState, publicOnly, defaultRequest bool) (response *fwcontext.Response) {
@@ -107,23 +120,45 @@ func (h *Http) executeRequest(state *requestRunState, publicOnly, defaultRequest
 		response, state.delegated = h.applicationHost.run(request)
 		return response
 	}
+	var raw *http.Request
 	if request == nil {
 		var err error
-		request, err = h.newDefaultRequest()
+		raw, err = http.NewRequest(http.MethodGet, "http://localhost/", nil)
+		if err != nil {
+			return internalServerErrorResponse()
+		}
+	} else {
+		raw = request.Raw()
+	}
+	if raw == nil || raw.URL == nil {
+		return fwcontext.NewResponse().Code(http.StatusBadRequest).Content(http.StatusText(http.StatusBadRequest))
+	}
+	if !defaultRequest && !state.hostManaged && !h.isAllowedHost(raw.Host) {
+		return fwcontext.NewResponse().Code(http.StatusMisdirectedRequest).Content(http.StatusText(http.StatusMisdirectedRequest))
+	}
+	if !state.hostManaged {
+		// 未准入的调用既不构造请求资源，也不进入待 End 表。
+		task, err := h.acquireRequestTask(raw)
+		if err != nil {
+			return fwcontext.NewResponse().Code(http.StatusServiceUnavailable).Header("Retry-After", "1").Content(http.StatusText(http.StatusServiceUnavailable))
+		}
+		state.task = task
+	}
+	if request == nil {
+		var err error
+		request, err = h.newDefaultRequest(raw)
 		if err != nil {
 			h.logHTTPError("创建默认请求失败", err)
 			return internalServerErrorResponse()
 		}
 		state.request = request
-	}
-
-	raw := request.Raw()
-	if raw == nil || raw.URL == nil {
-		return fwcontext.NewResponse().Code(http.StatusBadRequest).Content(http.StatusText(http.StatusBadRequest))
-	}
-	if !defaultRequest && !h.requestTaskHostManaged(request) {
-		if !h.isAllowedHost(raw.Host) {
-			return fwcontext.NewResponse().Code(http.StatusMisdirectedRequest).Content(http.StatusText(http.StatusMisdirectedRequest))
+		raw = request.Raw()
+		if raw == nil || raw.URL == nil {
+			return fwcontext.NewResponse().Code(http.StatusBadRequest).Content(http.StatusText(http.StatusBadRequest))
+		}
+	} else if !state.hostManaged {
+		if h.srvConf.MethodOverrideDisabled {
+			_ = fwcontext.WithoutClientMethodOverride(request)
 		}
 		for _, option := range []fwcontext.RequestOption{
 			fwcontext.WithTrustedProxySet(h.srvConf.TrustedProxySet),
@@ -136,8 +171,11 @@ func (h *Http) executeRequest(state *requestRunState, publicOnly, defaultRequest
 			}
 		}
 	}
-	if err := h.ensureRequestTask(request); err != nil {
-		return fwcontext.NewResponse().Code(http.StatusServiceUnavailable).Header("Retry-After", "1").Content(http.StatusText(http.StatusServiceUnavailable))
+	if state.prepare != nil {
+		if err := state.prepare(request); err != nil {
+			h.logHTTPError("绑定目标应用请求作用域失败", err)
+			return internalServerErrorResponse()
+		}
 	}
 	if h.event != nil && h.event.HasListeners(event.EventHttpRun) {
 		if err := h.event.DispatchProjectContext(requestEventContext(raw, false), event.NewHttpRunEvent()); err != nil {
@@ -199,7 +237,6 @@ func (h *Http) executeRequest(state *requestRunState, publicOnly, defaultRequest
 			return response
 		}
 		preserveMiddlewareHeadersOnParseError(response, expected)
-		h.transferRequestEndState(response, expected)
 		return expected
 	}
 	if response == nil {
@@ -275,6 +312,13 @@ func (h *Http) End(response *fwcontext.Response) {
 		return
 	}
 	state := h.takeRequestEndState(response)
+	if state == nil {
+		state, _ = response.Identity().TakeTerminalState(&h.unadmittedEndKey).(*requestEndState)
+	}
+	h.endWithState(response, state)
+}
+
+func (h *Http) endWithState(response *fwcontext.Response, state *requestEndState) {
 	var request *fwcontext.Request
 	if state != nil {
 		request = state.request
@@ -324,8 +368,12 @@ func (h *Http) endRequestInline(response *fwcontext.Response, plan event.Termina
 	if h == nil || response == nil {
 		return nil
 	}
+	return h.endRequestInlineOwned(response, h.takeRequestEndState(response), plan)
+}
+
+func (h *Http) endRequestInlineOwned(response *fwcontext.Response, state *requestEndState, plan event.TerminalPlan) error {
 	var err error
-	h.runRequestEndLifecycle(stdcontext.Background(), response, h.takeRequestEndState(response), plan, &err)
+	h.runRequestEndLifecycle(stdcontext.Background(), response, state, plan, &err)
 	return err
 }
 
@@ -372,11 +420,7 @@ func (h *Http) runRequestEndLifecycle(
 	// Log.Close 会可靠排空已接受条目，不能在每个请求上退化为 fsync。
 }
 
-func (h *Http) newDefaultRequest() (*fwcontext.Request, error) {
-	raw, err := http.NewRequest(http.MethodGet, "http://localhost/", nil)
-	if err != nil {
-		return nil, err
-	}
+func (h *Http) newDefaultRequest(raw *http.Request) (*fwcontext.Request, error) {
 	scope, err := h.app.NewScope()
 	if err != nil {
 		return nil, err
@@ -400,6 +444,9 @@ func (h *Http) newDefaultRequest() (*fwcontext.Request, error) {
 func (h *Http) newRequest(scope *framework.ContainerScope, raw *http.Request, options ...fwcontext.RequestOption) (*fwcontext.Request, error) {
 	if scope == nil {
 		return nil, framework.ErrContainerScopeClosed
+	}
+	if h.srvConf.MethodOverrideDisabled {
+		options = append(options, fwcontext.WithoutClientMethodOverride)
 	}
 	parameters := make([]interface{}, 0, len(options)+1)
 	parameters = append(parameters, raw)
@@ -427,6 +474,10 @@ func (h *Http) newRequest(scope *framework.ContainerScope, raw *http.Request, op
 	request, ok := created.(*fwcontext.Request)
 	if !ok || request == nil {
 		return nil, fmt.Errorf("应用请求对象类型错误: %T", created)
+	}
+	// 工厂自定义构造时也不能放宽宿主禁用的客户端覆写。
+	if h.srvConf.MethodOverrideDisabled {
+		_ = fwcontext.WithoutClientMethodOverride(request)
 	}
 	return request, nil
 }
@@ -478,21 +529,20 @@ func internalServerErrorResponse() *fwcontext.Response {
 	return exception.InternalServerErrorResponse()
 }
 
-func (h *Http) rememberRequestEndState(response *fwcontext.Response, request *fwcontext.Request) {
+func newRequestEndState(request *fwcontext.Request, task *framework.RequestTask) *requestEndState {
+	if request == nil {
+		return nil
+	}
+	return &requestEndState{request: request, task: task, terminators: middleware.RequestTerminationCallbacks(request)}
+}
+
+func (h *Http) rememberRequestEndState(response *fwcontext.Response, request *fwcontext.Request, task *framework.RequestTask) {
 	if h == nil || response == nil || request == nil {
 		return
 	}
 	identity := response.Identity()
-	if identity == nil {
-		return
-	}
-	state := &requestEndState{
-		request:     request,
-		terminators: middleware.RequestTerminationCallbacks(request),
-	}
+	state := newRequestEndState(request, task)
 	h.endStateMu.Lock()
-	state.task = h.requestTasks[request].task
-	delete(h.requestTasks, request)
 	if h.endStates == nil {
 		h.endStates = make(map[*fwcontext.ResponseIdentity]*requestEndState)
 	}
@@ -513,24 +563,6 @@ func (h *Http) takeRequestEndState(response *fwcontext.Response) *requestEndStat
 	delete(h.endStates, identity)
 	h.endStateMu.Unlock()
 	return state
-}
-
-func (h *Http) transferRequestEndState(previous, replacement *fwcontext.Response) {
-	if h == nil || previous == nil || replacement == nil || previous == replacement {
-		return
-	}
-	previousIdentity := previous.Identity()
-	replacementIdentity := replacement.Identity()
-	if previousIdentity == nil || replacementIdentity == nil || previousIdentity == replacementIdentity {
-		return
-	}
-	h.endStateMu.Lock()
-	state := h.endStates[previousIdentity]
-	delete(h.endStates, previousIdentity)
-	if state != nil {
-		h.endStates[replacementIdentity] = state
-	}
-	h.endStateMu.Unlock()
 }
 
 func requestEndContext(request *fwcontext.Request, timeout time.Duration) (stdcontext.Context, stdcontext.CancelFunc) {

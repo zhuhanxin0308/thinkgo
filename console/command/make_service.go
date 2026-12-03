@@ -27,7 +27,7 @@ func (c *MakeService) Execute(input *console.Input, output *console.Output) erro
 	}
 	name := target.name
 
-	// 模板使用与 ThinkPHP AppService 一致的无参数服务生命周期。
+	// 模板使用与 ThinkPHP AppService 一致的服务装配会话。
 	content := fmt.Sprintf(`package service
 
 import "github.com/zhuhanxin0308/thinkgo/v3"
@@ -38,12 +38,8 @@ type %s struct {
 }
 
 // Register 将服务实例注册到容器，供控制器、命令和其它服务复用。
-func (s *%s) Register() error {
-	app := s.App()
-	if app == nil {
-		return framework.ErrNilApplication
-	}
-	return app.Instance("service.%s", s)
+func (s *%s) Register(registration *framework.ServiceRegistration) error {
+	return registration.Instance("service.%s", s)
 }
 
 // Boot 确认服务持有当前应用实例。

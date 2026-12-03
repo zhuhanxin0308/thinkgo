@@ -58,6 +58,7 @@ type Request struct {
 
 	metadataMu      sync.RWMutex
 	methodValue     string
+	disableOverride bool
 	urlValue        string
 	urlSet          bool
 	baseURLValue    string
@@ -168,11 +169,12 @@ func (r *Request) Method(origin ...bool) string {
 	}
 	r.metadataMu.RLock()
 	method := r.methodValue
+	clientOverride := !r.disableOverride
 	r.metadataMu.RUnlock()
 	if method != "" {
 		return method
 	}
-	if r.raw != nil && original == http.MethodPost {
+	if clientOverride && r.raw != nil && original == http.MethodPost {
 		if values := r.raw.Header.Values("X-HTTP-Method-Override"); len(values) == 1 {
 			switch override := strings.ToUpper(strings.TrimSpace(values[0])); override {
 			case http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -181,6 +183,16 @@ func (r *Request) Method(origin ...bool) string {
 		}
 	}
 	return original
+}
+
+// WithoutClientMethodOverride 禁止从客户端头读取方法覆写，不影响框架的 SetMethod。
+func WithoutClientMethodOverride(r *Request) error {
+	if r != nil {
+		r.metadataMu.Lock()
+		r.disableOverride = true
+		r.metadataMu.Unlock()
+	}
+	return nil
 }
 
 // SetMethod 设置当前请求方法，不改变 Method(true) 返回的原始方法。

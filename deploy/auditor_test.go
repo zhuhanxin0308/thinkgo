@@ -125,6 +125,10 @@ func TestSecurityHeaderCheckRequiresExplicitProductionPolicy(t *testing.T) {
 	if result := checkSecurityHeaders(context.Background(), app); result.Level != LevelWarn {
 		t.Fatalf("未启用安全响应头必须产生警告: %#v", result)
 	}
+	configuration.Set("security_headers.baseline", true)
+	if result := checkSecurityHeaders(context.Background(), app); result.Level != LevelWarn || !strings.Contains(result.Message, "基础") {
+		t.Fatalf("基础响应头不得冒充完整策略: %#v", result)
+	}
 	configuration.Set("security_headers.enable", true)
 	if result := checkSecurityHeaders(context.Background(), app); result.Level != LevelPass {
 		t.Fatalf("显式启用安全响应头应通过: %#v", result)
