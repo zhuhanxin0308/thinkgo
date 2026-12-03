@@ -241,8 +241,9 @@ func defineManagedService[T any](snapshot func(*App, T)) managedServiceDefinitio
 
 // managedServices 在同一处声明类型和内部快照更新规则，资源关闭由所有权登记统一管理。
 var managedServices = map[string]managedServiceDefinition{
-	serviceKeyApp:        defineManagedService(func(*App, *App) {}),
-	serviceKeyContainer:  defineManagedService(func(app *App, value *Container) { app.container = value }),
+	serviceKeyApp: defineManagedService(func(*App, *App) {}),
+	// App 持有的根容器身份从构造后不变；幂等重绑定仅写容器表，不能写已并发读取的指针。
+	serviceKeyContainer:  defineManagedService(func(*App, *Container) {}),
 	serviceKeyConfig:     defineManagedService(func(app *App, value *config.Config) { app.config = value }),
 	serviceKeyEnv:        defineManagedService(func(app *App, value *env.Env) { app.env = value }),
 	serviceKeyEvent:      defineManagedService(func(app *App, value *event.Dispatcher) { app.event = value }),

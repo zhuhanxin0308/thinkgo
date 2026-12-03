@@ -41,6 +41,19 @@ type ServiceProviderInitializer interface {
 	Initialize(app *App) error
 }
 
+// ServiceProviderRegistrationInitializer 支持在初始化中同步装配条件依赖，
+// 迟到注册的原生 Provider 必须用此接口替代旧 Initialize(*App)。
+// 通过会话写入的业务绑定在该回调成功后共同提交。
+type ServiceProviderRegistrationInitializer interface {
+	Initialize(*ServiceRegistration) error
+}
+
+func hasProviderInitializer(p ServiceProvider) bool {
+	_, old := p.(ServiceProviderInitializer)
+	_, scoped := p.(ServiceProviderRegistrationInitializer)
+	return old || scoped
+}
+
 // ServiceProviderShutdown 是可选的资源释放阶段，按注册逆序执行。
 type ServiceProviderShutdown interface {
 	Shutdown(app *App) error
@@ -95,6 +108,10 @@ func (app *App) RegisterProvider(provider ServiceProvider) error {
 		lifecycle.lock.Unlock()
 		return ErrProviderRegistrationClosed
 	}
+	if _, legacy := provider.(ServiceProviderInitializer); legacy && lifecycle.initialized {
+		lifecycle.lock.Unlock()
+		return fmt.Errorf("%w: %T.Initialize(*App) 只支持初始装配", ErrServiceRegistrationSessionRequired, provider)
+	}
 	if _, exists := lifecycle.identities[identity]; exists {
 		lifecycle.lock.Unlock()
 		return ErrDuplicateProvider
@@ -120,8 +137,7 @@ func (app *App) RegisterProvider(provider ServiceProvider) error {
 			return wrapped
 		}
 		registration.registered = true
-		_, needsInitialize := provider.(ServiceProviderInitializer)
-		registration.initialized = !needsInitialize
+		registration.initialized = !hasProviderInitializer(provider)
 		return nil
 	})
 	if registerErr != nil {
@@ -236,7 +252,7 @@ func (app *App) initializePendingProviders(finishInitialPhase bool) error {
 		for _, registration := range pending {
 			active = registration
 			var initializeErr error
-			if _, ok := registration.provider.(ServiceProviderInitializer); ok {
+			if hasProviderInitializer(registration.provider) {
 				initializeErr = safeProviderInitialize(registration.provider, app)
 			}
 			lifecycle.lock.Lock()
@@ -269,7 +285,7 @@ func (app *App) initializeLateProvider(registration *providerRegistration) error
 	lifecycle.lock.Unlock()
 
 	return settleProviderPhase(func() error {
-		if _, ok := registration.provider.(ServiceProviderInitializer); ok {
+		if hasProviderInitializer(registration.provider) {
 			return safeProviderInitialize(registration.provider, app)
 		}
 		return nil
@@ -537,7 +553,16 @@ func safeProviderRegister(provider ServiceProvider, app *App) (err error) {
 }
 
 func safeProviderInitialize(provider ServiceProvider, app *App) (err error) {
-	return catchProviderPanic("Initialize", func() error { return provider.(ServiceProviderInitializer).Initialize(app) })
+	return catchProviderPanic("Initialize", func() error {
+		if scoped, ok := provider.(ServiceProviderRegistrationInitializer); ok {
+			var writes serviceBindingWrites
+			if err := runServiceRegistration(app, true, &writes, scoped.Initialize); err != nil {
+				return err
+			}
+			return writes.commit(app, func() {})
+		}
+		return provider.(ServiceProviderInitializer).Initialize(app)
+	})
 }
 
 func safeProviderBoot(provider ServiceProvider, app *App) (err error) {

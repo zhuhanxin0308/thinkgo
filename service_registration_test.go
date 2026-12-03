@@ -14,7 +14,7 @@ type stagedApplicationService struct {
 	registered, initialized, booted, closed atomic.Int32
 }
 
-func (service *stagedApplicationService) Register() error {
+func (service *stagedApplicationService) Register(*ServiceRegistration) error {
 	service.registered.Add(1)
 	if service.register != nil {
 		return service.register()
@@ -22,7 +22,7 @@ func (service *stagedApplicationService) Register() error {
 	return nil
 }
 
-func (service *stagedApplicationService) Initialize() error {
+func (service *stagedApplicationService) Initialize(*ServiceRegistration) error {
 	service.initialized.Add(1)
 	if service.initialize != nil {
 		return service.initialize()
@@ -375,8 +375,8 @@ func TestApplicationServiceNestedReplacementDoesNotBlockInitialPhase(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
-	if app.GetService(old) != old || old.closed.Load() != 0 {
-		t.Fatal("替换退出后旧服务应保持可用")
+	if app.GetService(old) != old || old.closed.Load() != 0 || next.closed.Load() != 1 {
+		t.Fatal("替换因锁争用退出后旧服务应保持可用，未发布候选应释放一次")
 	}
 	if err := app.Register(&stagedApplicationService{}, true); err != nil {
 		t.Fatalf("初始化完成后应能重试替换: %v", err)
