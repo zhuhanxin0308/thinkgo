@@ -227,6 +227,16 @@ func (copier *valueCopier) copyReference(value reflect.Value, depth int, deepest
 }
 
 func (copier *valueCopier) copyElements(result, value reflect.Value, depth int, deepest *int) (reflect.Value, error) {
+	// 首次展开的容器已预检直接成员预算。仅内建 byte 不可能拥有资源身份；
+	// 最大深度处走普通路径，保留空切片及首个子节点失败时的计费语义。
+	if value.Kind() == reflect.Slice && value.Type().Elem() == reflect.TypeFor[byte]() && value.Len() > 0 && depth < MaxDepth {
+		if copier.remaining != nil {
+			*copier.remaining -= value.Len()
+		}
+		*deepest = max(*deepest, depth+1)
+		reflect.Copy(result, value)
+		return result, nil
+	}
 	for index := range value.Len() {
 		item, err := copier.copyValue(value.Index(index), depth+1, deepest)
 		if err != nil {

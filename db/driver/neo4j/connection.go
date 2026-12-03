@@ -174,19 +174,27 @@ func (c *Neo4jConnection) operationExecutor() neo4jOperationExecutor {
 
 func cypherIdentifier(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if strings.Contains(name, ".") {
-		return "", fmt.Errorf("%w: Neo4j 标识符不支持点分层级 %q", ErrInvalidQuery, name)
-	}
-	if err := validateIdentifier(name); err != nil {
-		return "", fmt.Errorf("%w: 非法 Neo4j 标识符 %q: %w", ErrInvalidQuery, name, err)
+	if err := validateCypherIdentifier(name); err != nil {
+		return "", err
 	}
 	return "`" + name + "`", nil
 }
 
+func validateCypherIdentifier(name string) error {
+	if strings.Contains(name, ".") {
+		return fmt.Errorf("%w: Neo4j 标识符不支持点分层级 %q", ErrInvalidQuery, name)
+	}
+	if err := validateIdentifier(name); err != nil {
+		return fmt.Errorf("%w: 非法 Neo4j 标识符 %q: %w", ErrInvalidQuery, name, err)
+	}
+	return nil
+}
+
 func validateNeo4jProperties(data map[string]interface{}) error {
 	for key := range data {
-		if _, err := cypherIdentifier(key); err != nil {
-			return fmt.Errorf("%w: 非法 Neo4j 属性 %q: %v", ErrInvalidQuery, key, err)
+		// 属性 map 原样传入 $props；应校验原始键，不能按表达式 token 裁剪。
+		if err := validateCypherIdentifier(key); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -98,11 +98,12 @@ func (q *Query) Each(callback func(row map[string]interface{}) bool) error {
 		if err != nil {
 			return q.reportError("each", err, nil)
 		}
+		dialect := strings.TrimSpace(sqlBuilderDialect(q.builder()))
 		rows, err := q.txExecutor.QueryContext(q.context(), q.rebind(sqlStr), args...)
 		if err != nil {
 			return q.reportError("each", err, nil)
 		}
-		return q.reportError("each", scanSQLRowsEach(rows, q.builder(), q.location(), callback), nil)
+		return q.reportError("each", scanSQLRowsEach(rows, dialect, q.location(), callback), nil)
 	}
 
 	connection, release, stateErr := q.db.acquireConnection()
@@ -729,11 +730,12 @@ func firstCountValue(rows []map[string]interface{}) (int64, error) {
 
 // querySQLInTx 在事务内执行原生 SQL 查询，并转换为行数据映射切片。
 func (q *Query) querySQLInTx(sqlStr string, args ...interface{}) ([]map[string]interface{}, error) {
+	dialect := strings.TrimSpace(sqlBuilderDialect(q.builder()))
 	rows, err := q.txExecutor.QueryContext(q.context(), q.rebind(sqlStr), args...)
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, q.builder(), q.location())
+	return scanSQLRows(rows, dialect, q.location())
 }
 
 // executeSQLInTx 在事务内执行写操作，并返回受影响的行数。

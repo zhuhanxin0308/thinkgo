@@ -8,8 +8,8 @@ import (
 )
 
 type mongoResultNormalizer struct {
-	location    *time.Location
-	ownedBinary bool
+	location     *time.Location
+	ownedDecoded bool
 }
 
 func normalizeMongoDocument(document bson.M, primaryKey string) map[string]interface{} {
@@ -68,7 +68,7 @@ func normalizeMongoValueInLocation(value interface{}, location *time.Location) i
 }
 
 func (n mongoResultNormalizer) binary(data []byte) []byte {
-	if n.ownedBinary {
+	if n.ownedDecoded {
 		return data
 	}
 	return bytes.Clone(data)
@@ -105,20 +105,24 @@ func (n mongoResultNormalizer) value(value interface{}) interface{} {
 		}
 		return result
 	case bson.A:
-		result := make([]interface{}, len(typed))
-		for index, item := range typed {
-			result[index] = n.value(item)
-		}
-		return result
+		return n.array(typed)
 	case []interface{}:
-		result := make([]interface{}, len(typed))
-		for index, item := range typed {
-			result[index] = n.value(item)
-		}
-		return result
+		return n.array(typed)
 	case []byte:
 		return n.binary(typed)
 	default:
 		return value
 	}
+}
+
+func (n mongoResultNormalizer) array(source []any) []any {
+	result := source
+	// 数组始终规范化为非 nil 的 []any，包括自定义解码器返回的 nil 切片。
+	if !n.ownedDecoded || source == nil {
+		result = make([]any, len(source))
+	}
+	for i, item := range source {
+		result[i] = n.value(item)
+	}
+	return result
 }

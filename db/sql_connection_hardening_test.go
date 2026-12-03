@@ -168,7 +168,7 @@ func newHardeningSQLConnection(t *testing.T) *SQLConnection {
 	return connection
 }
 
-func newRecordingHardeningSQLConnection(t *testing.T) (*SQLConnection, *hardeningSQLRecorder) {
+func newRecordingHardeningSQLConnection(t testing.TB) (*SQLConnection, *hardeningSQLRecorder) {
 	t.Helper()
 	recorder := &hardeningSQLRecorder{}
 	driverName := fmt.Sprintf("thinkgo_sql_hardening_%d", hardeningSQLDriverSequence.Add(1))

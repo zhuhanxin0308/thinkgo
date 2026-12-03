@@ -155,7 +155,7 @@ func newSelectRequest(table, fields string, predicate Predicate, primaryKey, ord
 func (r SelectRequest) Table() string  { return r.table }
 func (r SelectRequest) Fields() string { return r.fields }
 func (r SelectRequest) Predicate() Predicate {
-	return r.predicate.clone()
+	return r.predicate
 }
 func (r SelectRequest) PrimaryKey() string { return r.primaryKey }
 func (r SelectRequest) ModelPrimaryKey() string {
@@ -231,7 +231,7 @@ func (r UpdateRequest) DataSnapshot() (map[string]interface{}, error) {
 	return cloneDatabaseMap(r.data)
 }
 func (r UpdateRequest) Predicate() Predicate {
-	return r.predicate.clone()
+	return r.predicate
 }
 func (r UpdateRequest) PrimaryKey() string { return r.primaryKey }
 func (r UpdateRequest) ModelPrimaryKey() string {
@@ -252,7 +252,7 @@ func newDeleteRequest(table string, predicate Predicate, primaryKey string, deta
 
 func (r DeleteRequest) Table() string { return r.table }
 func (r DeleteRequest) Predicate() Predicate {
-	return r.predicate.clone()
+	return r.predicate
 }
 func (r DeleteRequest) PrimaryKey() string { return r.primaryKey }
 func (r DeleteRequest) ModelPrimaryKey() string {
@@ -273,7 +273,7 @@ func newCountRequest(table string, predicate Predicate, primaryKey string, model
 
 func (r CountRequest) Table() string { return r.table }
 func (r CountRequest) Predicate() Predicate {
-	return r.predicate.clone()
+	return r.predicate
 }
 func (r CountRequest) PrimaryKey() string { return r.primaryKey }
 func (r CountRequest) ModelPrimaryKey() string {

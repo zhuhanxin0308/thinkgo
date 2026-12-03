@@ -160,3 +160,42 @@ func testPostgresCatalogDomainNullability(t *testing.T) {
 		}
 	})
 }
+
+func testMySQLCatalogPrimaryKeys(t *testing.T) {
+	database, fresh := connectLiveSQL(t, "mysql"), connectLiveSQL(t, "mysql")
+	for _, tc := range []struct {
+		name, constraints string
+		id, tenant        bool
+	}{
+		{"无主键", "", false, false},
+		{"无主键非空唯一键", ", UNIQUE (id)", false, false},
+		{"单主键", ", PRIMARY KEY (id)", true, false},
+		{"复合主键", ", PRIMARY KEY (tenant,id)", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := liveSQLTableName()
+			if _, err := database.Execute("CREATE TABLE " + table + " (id INT NOT NULL, tenant INT NOT NULL, note INT NULL UNIQUE" + tc.constraints + ")"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := database.Execute("DROP TABLE " + table); err != nil {
+					t.Error(err)
+				}
+			})
+			assertLiveCatalogRoundTrip(t, database, fresh, table, func(cols []db.SchemaColumn) {
+				expected := map[string]bool{"id": tc.id, "tenant": tc.tenant, "note": false}
+				for _, col := range cols {
+					if want, ok := expected[col.Name]; ok {
+						if col.PrimaryKey != want || col.Nullable != (col.Name == "note") {
+							t.Fatalf("%s: %+v", tc.name, col)
+						}
+						delete(expected, col.Name)
+					}
+				}
+				if len(expected) != 0 {
+					t.Fatalf("缺少列: %v", expected)
+				}
+			})
+		})
+	}
+}
