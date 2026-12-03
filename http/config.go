@@ -28,6 +28,7 @@ type serverConf struct {
 	CertFile               string
 	KeyFile                string
 	EnableHTTP3            bool
+	MethodOverrideDisabled bool
 	AllowedHosts           []string
 	TrustedProxies         []string
 	TrustedProxySet        *context.TrustedProxySet
@@ -101,7 +102,7 @@ func parseHTTPApplicationConfig(raw interface{}) (serverConf, compressionConf, e
 		"write_timeout_ms": true, "idle_timeout_ms": true, "shutdown_timeout_ms": true,
 		"request_end_timeout_ms":   true,
 		"max_outstanding_requests": true,
-		"max_header_bytes":         true, "max_body_bytes": true, "multipart_max_memory_mb": true,
+		"max_header_bytes":         true, "max_body_bytes": true, "multipart_max_memory_mb": true, "method_override": true,
 	}); err != nil {
 		return serverConf{}, compressionConf{}, err
 	}
@@ -180,6 +181,11 @@ func parseServerConfig(values map[string]interface{}) (serverConf, error) {
 	if config.EnableHTTP3 && !config.EnableTLS {
 		return serverConf{}, invalidHTTPConfig("启用 HTTP/3 时必须同时启用 TLS")
 	}
+	methodOverride, err := configBool(values, "method_override", true)
+	if err != nil {
+		return serverConf{}, err
+	}
+	config.MethodOverrideDisabled = !methodOverride
 
 	if config.ReadHeaderTimeout, err = configDuration(values, "read_header_timeout_ms", config.ReadHeaderTimeout); err != nil {
 		return serverConf{}, err

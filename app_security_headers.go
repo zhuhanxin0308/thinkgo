@@ -17,7 +17,7 @@ func createAppSecurityHeaders(values map[string]interface{}) (middleware.Handler
 
 func createAppSecurityHeadersForProfile(values map[string]interface{}, profile SecurityProfile, production bool) (middleware.Handler, bool, error) {
 	allowed := map[string]struct{}{
-		"enable": {}, "content_security_policy": {}, "referrer_policy": {}, "permissions_policy": {},
+		"enable": {}, "baseline": {}, "content_security_policy": {}, "referrer_policy": {}, "permissions_policy": {},
 		"cross_origin_opener_policy": {}, "cross_origin_resource_policy": {}, "frame_options": {},
 		"hsts_max_age_seconds": {}, "hsts_include_subdomains": {}, "hsts_preload": {},
 	}
@@ -26,9 +26,22 @@ func createAppSecurityHeadersForProfile(values map[string]interface{}, profile S
 			return nil, false, fmt.Errorf("security_headers 配置包含未知字段 %q", key)
 		}
 	}
-	enabled, err := securityHeaderBool(values, "enable", profile == SecurityProfileBrowserCookie)
-	if err != nil || !enabled {
-		return nil, enabled, err
+	full, err := securityHeaderBool(values, "enable", profile == SecurityProfileBrowserCookie)
+	if err != nil {
+		return nil, false, err
+	}
+	baseline, err := securityHeaderBool(values, "baseline", false)
+	if err != nil {
+		return nil, false, err
+	}
+	if !full {
+		if _, explicit := values["enable"]; explicit || !baseline {
+			return nil, false, nil
+		}
+		if len(values) != 1 {
+			return nil, false, fmt.Errorf("基础安全响应头不接受浏览器策略参数，请显式启用 security_headers.enable")
+		}
+		return middleware.BaselineSecurityHeaders(), true, nil
 	}
 	config := middleware.SecurityHeadersConfig{}
 	if config.ContentSecurityPolicy, err = securityHeaderString(values, "content_security_policy"); err != nil {

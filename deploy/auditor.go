@@ -351,6 +351,9 @@ func checkSecurityHeaders(_ context.Context, app *framework.App) Result {
 		return fail(err.Error())
 	}
 	if !configuration.GetBool("security_headers.enable") {
+		if !configuration.Has("security_headers.enable") && configuration.GetBool("security_headers.baseline") {
+			return warn("基础安全响应头不能替代显式启用的完整浏览器策略；严格发布门禁要求 security_headers.enable=true")
+		}
 		return warn("security_headers.enable 未启用；严格发布门禁要求框架统一输出浏览器安全响应头")
 	}
 	return pass("浏览器安全响应头中间件已显式启用")

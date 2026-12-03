@@ -164,6 +164,30 @@ func TestWelcome(t *testing.T) {
     if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "ThinkGo") {
         t.Fatalf("首页响应异常: %d %s", response.Code, response.Body.String())
     }
+    checkBaselineHeaders(t, response.Header())
+    if app.Config().GetBool("app.server.method_override", true) {
+        t.Fatal("新项目必须显式关闭客户端方法覆写")
+    }
+    for _, path := range []string{"/robots.txt", "/index/not_found"} {
+        response := httptest.NewRecorder()
+        host.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
+        if path == "/robots.txt" && response.Code != http.StatusOK || path == "/index/not_found" && response.Code != http.StatusNotFound {
+            t.Fatalf("响应异常: %s %d", path, response.Code)
+        }
+        checkBaselineHeaders(t, response.Header())
+    }
+}
+
+func checkBaselineHeaders(t *testing.T, h http.Header) {
+    t.Helper()
+    if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "strict-origin-when-cross-origin" {
+        t.Fatalf("缺少基础安全响应头: %v", h)
+    }
+    for _, name := range []string{"Content-Security-Policy", "Permissions-Policy", "Cross-Origin-Opener-Policy", "Cross-Origin-Resource-Policy", "X-Frame-Options", "Strict-Transport-Security"} {
+        if h.Get(name) != "" {
+            t.Fatalf("基础策略不应添加 %s", name)
+        }
+    }
 }
 
 // TestExplicitRoutesOnly 防止生成项目退回隐式控制器调度。
@@ -191,7 +215,7 @@ func TestExplicitRoutesOnly(t *testing.T) {
 `
 
 var projectConfigSources = map[string]string{
-	"app":        `{"default_app":"index","default_timezone":"Asia/Shanghai","with_route":true,"public_path":"public","server":{"host":"127.0.0.1","port":8000},"show_error_msg":false}`,
+	"app":        `{"default_app":"index","default_timezone":"Asia/Shanghai","with_route":true,"public_path":"public","server":{"host":"127.0.0.1","port":8000,"method_override":false},"show_error_msg":false}`,
 	"database":   `{"default":"mysql","auto_timestamp":true,"connections":{"mysql":{"type":"mysql","hostname":"127.0.0.1","hostport":"3306","database":"","username":"root","password":"","charset":"utf8mb4","fields_cache":false}}}`,
 	"cache":      `{"default":"file","stores":{"file":{"type":"File","path":"","prefix":"","expire":0,"tag_prefix":"tag:"}}}`,
 	"session":    `{"name":"THINKGOSESSID","type":"file","expire":1440,"prefix":""}`,
@@ -204,4 +228,6 @@ var projectConfigSources = map[string]string{
 	"console":    `{"commands":[]}`,
 	"cookie":     `{"expire":0,"path":"/","domain":"","secure":false,"httponly":true,"samesite":"lax"}`,
 	"trace":      `{"type":"Html"}`,
+
+	"security_headers": `{"baseline":true}`,
 }

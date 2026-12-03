@@ -157,6 +157,9 @@ func (h *Http) executeRequest(state *requestRunState, publicOnly, defaultRequest
 			return fwcontext.NewResponse().Code(http.StatusBadRequest).Content(http.StatusText(http.StatusBadRequest))
 		}
 	} else if !state.hostManaged {
+		if h.srvConf.MethodOverrideDisabled {
+			_ = fwcontext.WithoutClientMethodOverride(request)
+		}
 		for _, option := range []fwcontext.RequestOption{
 			fwcontext.WithTrustedProxySet(h.srvConf.TrustedProxySet),
 			fwcontext.WithMultipartMemoryLimit(h.srvConf.MultipartMemory),
@@ -442,6 +445,9 @@ func (h *Http) newRequest(scope *framework.ContainerScope, raw *http.Request, op
 	if scope == nil {
 		return nil, framework.ErrContainerScopeClosed
 	}
+	if h.srvConf.MethodOverrideDisabled {
+		options = append(options, fwcontext.WithoutClientMethodOverride)
+	}
 	parameters := make([]interface{}, 0, len(options)+1)
 	parameters = append(parameters, raw)
 	for _, option := range options {
@@ -468,6 +474,10 @@ func (h *Http) newRequest(scope *framework.ContainerScope, raw *http.Request, op
 	request, ok := created.(*fwcontext.Request)
 	if !ok || request == nil {
 		return nil, fmt.Errorf("应用请求对象类型错误: %T", created)
+	}
+	// 工厂自定义构造时也不能放宽宿主禁用的客户端覆写。
+	if h.srvConf.MethodOverrideDisabled {
+		_ = fwcontext.WithoutClientMethodOverride(request)
 	}
 	return request, nil
 }

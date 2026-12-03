@@ -81,3 +81,44 @@ func TestProductionBrowserHSTSRespectsExplicitConfiguration(t *testing.T) {
 		t.Fatalf("显式关闭安全头必须生效: enabled=%t error=%v", enabled, err)
 	}
 }
+
+// 基础响应头只增强生成项目，不修改浏览器档案，也不会悄悄接受被忽略的完整策略设置。
+func TestSecurityHeadersBaselineAndFullPrecedence(t *testing.T) {
+	for _, test := range []struct {
+		name                    string
+		profile                 SecurityProfile
+		values                  map[string]any
+		baseline, full, invalid bool
+	}{
+		{name: "existing-default", profile: SecurityProfileStatelessAPI},
+		{name: "baseline", profile: SecurityProfileStatelessAPI, values: map[string]any{"baseline": true}, baseline: true},
+		{name: "explicit-disable", profile: SecurityProfileBrowserCookie, values: map[string]any{"baseline": true, "enable": false}},
+		{name: "explicit-full", profile: SecurityProfileStatelessAPI, values: map[string]any{"baseline": true, "enable": true}, full: true},
+		{name: "browser-full", profile: SecurityProfileBrowserCookie, values: map[string]any{"baseline": true}, full: true},
+		{name: "not-a-boolean", profile: SecurityProfileStatelessAPI, values: map[string]any{"baseline": "true"}, invalid: true},
+		{name: "ambiguous-config", profile: SecurityProfileStatelessAPI, values: map[string]any{"baseline": true, "content_security_policy": "default-src 'self'"}, invalid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler, enabled, err := createAppSecurityHeadersForProfile(test.values, test.profile, true)
+			if test.invalid {
+				if err == nil || enabled || handler != nil {
+					t.Fatalf("基础策略应报错: enabled=%t err=%v", enabled, err)
+				}
+				return
+			}
+			if err != nil || enabled != (test.baseline || test.full) || (handler != nil) != enabled {
+				t.Fatalf("策略选择错误: enabled=%t, err=%v", enabled, err)
+			}
+			if handler == nil {
+				return
+			}
+			raw := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+			output := handler(context.MustNewRequest(raw), func(*context.Request) *context.Response {
+				return context.NewResponse().HTML("<h1>Welcome</h1>")
+			})
+			if h := output.Headers(); h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "strict-origin-when-cross-origin" || (h.Get("Content-Security-Policy") != "") != test.full {
+				t.Fatalf("基础头部与浏览器档案混淆: %v", h)
+			}
+		})
+	}
+}
