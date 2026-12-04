@@ -83,7 +83,9 @@ func (compiler *nodeCompiler) projectResponseValueTextStructs() {
 }
 
 func responseValueTextStruct(plan *node) bool {
-	return plan.typ.Kind() == reflect.Struct && !plan.optional && !plan.text && plan.typ.Implements(reflect.TypeFor[encoding.TextMarshaler]())
+	// 包含流式 JSON 接收者时保留既有推导，不假设 MarshalText 决定输出形状。
+	return plan.typ.Kind() == reflect.Struct && !plan.optional && !plan.text &&
+		plan.typ.Implements(reflect.TypeFor[encoding.TextMarshaler]()) && !hasStreamJSONEncoder(reflect.PointerTo(plan.typ))
 }
 
 func (plan *node) binarySchema() bool { return plan.binary && plan.elem == nil }
