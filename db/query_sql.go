@@ -396,7 +396,6 @@ func (q *Query) clone() *Query {
 			cloned.setError(err)
 		}
 	}
-	cloned.joins = append([]joinClause(nil), q.joins...)
 	cloned.havingArgs, err = cloneDatabaseValues(q.havingArgs)
 	if err != nil {
 		cloned.setError(err)

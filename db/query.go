@@ -21,7 +21,7 @@ type Query struct {
 	offset              int
 	order               string
 	fields              string
-	joins               []joinClause
+	joins               []joinClause // 已发布的 JOIN 列表只读；追加统一经过 appendJoin。
 	group               string
 	having              string
 	havingArgs          []interface{}
@@ -576,8 +576,7 @@ func (q *Query) Join(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe join condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
-	return q
+	return q.appendJoin("JOIN", table, condition)
 }
 
 // LeftJoin 添加 LEFT JOIN。
@@ -591,8 +590,7 @@ func (q *Query) LeftJoin(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe leftJoin condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "LEFT JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
-	return q
+	return q.appendJoin("LEFT JOIN", table, condition)
 }
 
 // RightJoin 添加 RIGHT JOIN。
@@ -606,7 +604,15 @@ func (q *Query) RightJoin(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe rightJoin condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "RIGHT JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
+	return q.appendJoin("RIGHT JOIN", table, condition)
+}
+
+// appendJoin 只在真正增加子句时复制。其它派生查询可共享只含值字段的 JOIN 前缀。
+func (q *Query) appendJoin(kind, table, condition string) *Query {
+	joins := make([]joinClause, len(q.joins)+1)
+	copy(joins, q.joins)
+	joins[len(q.joins)] = joinClause{joinType: kind, table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName}
+	q.joins = joins
 	return q
 }
 
