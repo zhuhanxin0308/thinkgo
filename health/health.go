@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/probe"
 )
 
 const (
@@ -243,26 +244,16 @@ func (r *Registry) runCheckWithinBudget(check Check, ctx context.Context) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	slots := r.executionSlots()
-	select {
-	case slots <- struct{}{}:
-		// 只有取得执行槽后才启动检查，避免并发探针无限创建后台任务。
-	default:
+	err, outcome := probe.TryRun(ctx, r.executionSlots(), ErrCheckAborted, func() error {
+		return runCheck(check, ctx)
+	})
+	switch outcome {
+	case probe.Busy:
 		return ErrCheckExecutionLimit
-	}
-
-	result := make(chan error, 1)
-	go func() {
-		// 先归还执行槽再发布结果；Goexit 也要通知等待者，不能占用后续检查的预算。
-		err := ErrCheckAborted
-		defer func() { <-slots; result <- err }()
-		err = runCheck(check, ctx)
-	}()
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
+	case probe.Canceled:
 		return ctx.Err()
+	default:
+		return err
 	}
 }
 
