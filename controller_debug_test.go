@@ -81,11 +81,23 @@ func TestControllerRequestDebugIsolation(t *testing.T) {
 	}
 }
 
-// TestControllerDebugCompatibilityAliasAndNilBoundaries 验证兼容键别名以及无 App/Cache 时的安全边界。
-func TestControllerDebugCompatibilityAliasAndNilBoundaries(t *testing.T) {
-	if DebugRequestKey != debug.RequestKey {
-		t.Fatalf("framework 调试键必须引用 debug 统一键，framework=%q debug=%q", DebugRequestKey, debug.RequestKey)
+func TestLegacyControllerDebugKeyDoesNotBindCollector(t *testing.T) {
+	if DebugRequestKey != "_debug" {
+		t.Fatalf("兼容调试键的字符串值发生变化: %q", DebugRequestKey)
 	}
+	request := frameworkContext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com", nil))
+	legacy := debug.NewRequestDebug(true)
+	request.Set(DebugRequestKey, legacy)
+	if got := debug.FromRequest(request); got != nil {
+		t.Fatalf("旧业务字符串键不应绑定请求 collector，实际为 %#v", got)
+	}
+	if got := request.GetData(DebugRequestKey); got != legacy {
+		t.Fatalf("旧字符串键应仍可保存业务值，实际为 %#v", got)
+	}
+}
+
+// TestControllerRequestCacheNilBoundaries 验证无 App/Cache 时的安全边界。
+func TestControllerRequestCacheNilBoundaries(t *testing.T) {
 	var controller *Controller
 	if requestCache := controller.RequestCache(); requestCache != nil {
 		t.Fatalf("空控制器不应返回请求缓存，实际为 %#v", requestCache)
@@ -142,7 +154,7 @@ func TestAppRootCacheAndViewDoNotCollectRequestData(t *testing.T) {
 
 func newDebugTestController(app *App, collector *debug.Debug) *Controller {
 	request := frameworkContext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com", nil))
-	request.Set(debug.RequestKey, collector)
+	debug.AttachToRequest(request, collector)
 	return &Controller{App: app, Request: request}
 }
 
