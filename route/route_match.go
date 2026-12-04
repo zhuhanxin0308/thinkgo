@@ -853,8 +853,11 @@ func normalizeAndValidateRouteDomain(rawDomain string) (string, error) {
 
 func normalizeRequestHost(rawHost string) string {
 	host := strings.TrimSpace(rawHost)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
+	// 没有冒号无法承载端口，跳过只会返回错误的主机端口解析。
+	if strings.IndexByte(host, ':') >= 0 {
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
 	}
 	return strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
 }
