@@ -43,7 +43,7 @@ func (builder *schemaBuilder) documentedField(item field) field {
 // schemaWithInline 为匿名对象保留声明位置，防止相同结构在不同业务字段下串用说明。
 func (builder *schemaBuilder) schemaWithInline(plan *node, docs TypeDocumentation, exists bool) map[string]any {
 	// 元素链自身成环时不存在需要内联说明的匿名对象，必须复用正常的组件或 null 表示。
-	if !exists || plan.elementCycle != noElementCycle || plan.rawJSON || plan.schemaText || plan.binarySchema() || plan.number {
+	if !exists || plan.elementCycle != noElementCycle || plan.rawJSON || plan.schemaText || plan.wireTextStruct || plan.binarySchema() || plan.number {
 		return builder.schema(plan)
 	}
 	if plan.optional || plan.typ.Kind() == reflect.Pointer {

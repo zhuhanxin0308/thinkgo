@@ -14,6 +14,7 @@ func compileRootNode(typ reflect.Type, root, output bool) (*node, error) {
 	if err == nil {
 		plan.schemaErr = recursiveSchemaCodecError(compiler.nodes, output)
 		if output && plan.schemaErr == nil {
+			compiler.projectResponseValueTextStructs()
 			plan.schemaErr = compiler.projectResponseDefaults()
 		}
 	}
