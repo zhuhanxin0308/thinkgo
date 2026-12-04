@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -151,5 +152,111 @@ func TestRecursiveTextStructKeepsExistingSchema(t *testing.T) {
 	schema := spec.Paths.Value("/recursive").Get.Responses.Status(http.StatusOK).Value.Content["application/json"].Schema.Value
 	if !schema.Type.Is("object") || schema.Properties["next"] == nil {
 		t.Fatalf("递归响应契约意外改动: %#v", schema)
+	}
+}
+
+type labelCode struct {
+	Text string `json:"text"`
+}
+
+func (code labelCode) MarshalText() ([]byte, error) { return []byte(code.Text), nil }
+
+type defaultedLabelResponse struct {
+	Empty labelCode `json:"empty" validate:"required|length:1" default:"{\"text\":\"\"}"`
+	Named labelCode `json:"named" validate:"required|length:1" default:"{\"text\":\"EU\"}"`
+}
+
+type requiredLabelResponse struct {
+	Code labelCode `json:"code" validate:"required|length:1"`
+}
+
+type requiredLabelInput struct {
+	binding.Input
+	Code labelCode `json:"code" validate:"required|length:1"`
+}
+
+func TestTextStructResponseKeepsObjectFieldRules(t *testing.T) {
+	registry, err := openapi.NewRegistry(openapi3.Info{Title: "物流标签", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := testkit.New(t, testkit.Options{Register: func(app *framework.App) error {
+		return app.RegisterRouteLoader(func(app *framework.App) error {
+			router := app.Route()
+			if err := openapi.Handle(router, registry, openapi.Operation{Method: http.MethodGet, Path: "/defaults", OperationID: "defaults"}, func() defaultedLabelResponse {
+				return defaultedLabelResponse{Named: labelCode{Text: "EU"}}
+			}); err != nil {
+				return err
+			}
+			return openapi.Handle(router, registry, openapi.Operation{Method: http.MethodPost, Path: "/label", OperationID: "label"}, func(input requiredLabelInput) requiredLabelResponse {
+				return requiredLabelResponse{Code: input.Code}
+			})
+		})
+	}})
+	document, err := registry.JSON(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := openapi3.NewLoader().LoadFromData(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseSchema := func(operation *openapi3.Operation) *openapi3.Schema {
+		return operation.Responses.Status(http.StatusOK).Value.Content["application/json"].Schema.Value
+	}
+	get := responseSchema(spec.Paths.Value("/defaults").Get)
+	post := spec.Paths.Value("/label").Post
+	visit := openapi3.EnableJSONSchema2020()
+	for name, want := range map[string]any{"empty": "", "named": "EU"} {
+		field := get.Properties[name].Value
+		if !field.Type.Is("string") || field.Default != want || field.Extensions["x-thinkgo-validation"] != "required|length:1" {
+			t.Errorf("响应字段 %s 未保留文本默认值或原验证规则: %#v", name, field)
+		}
+	}
+	assertResponse := func(method, path string, body any, wire string, schema *openapi3.Schema) {
+		t.Helper()
+		resp, err := host.JSON(method, path, body)
+		if err != nil || resp.Code != http.StatusOK || resp.Body.String() != wire {
+			t.Fatalf("实际响应=%v 错误=%v 预期=%s", resp, err, wire)
+		}
+		var actual any
+		if err := json.Unmarshal(resp.Body.Bytes(), &actual); err != nil {
+			t.Fatal(err)
+		}
+		if err := schema.VisitJSON(actual, visit); err != nil {
+			t.Errorf("响应契约拒绝 %s: %v", wire, err)
+		}
+	}
+	assertResponse(http.MethodGet, "/defaults", nil, `{"empty":"","named":"EU"}`, get)
+	out := responseSchema(post)
+	if out.Properties["code"].Value.Default != nil || out.VisitJSON(map[string]any{}, visit) == nil ||
+		out.VisitJSON(map[string]any{"code": nil}, visit) == nil {
+		t.Errorf("无默认值的响应字段仍须存在且非 null: %#v", out)
+	}
+
+	request := post.RequestBody.Value.Content["application/json"].Schema.Value
+	for _, value := range []string{"", "EU"} {
+		object := map[string]any{"code": map[string]any{"text": value}}
+		if err := request.VisitJSON(object, visit); err != nil {
+			t.Errorf("请求契约拒绝对象: %v", err)
+		}
+		assertResponse(http.MethodPost, "/label", object, fmt.Sprintf(`{"code":%q}`, value), out)
+	}
+	for _, invalid := range []struct {
+		body   map[string]any
+		status int
+		rule   string
+	}{
+		{map[string]any{}, http.StatusUnprocessableEntity, "required"},
+		{map[string]any{"code": nil}, http.StatusBadRequest, "null"},
+		{map[string]any{"code": "EU"}, http.StatusBadRequest, "type"},
+	} {
+		if err := request.VisitJSON(invalid.body, visit); err == nil {
+			t.Errorf("请求契约错误接受了 %#v", invalid.body)
+		}
+		resp, err := host.JSON(http.MethodPost, "/label", invalid.body)
+		if err != nil || resp.Code != invalid.status || !strings.Contains(resp.Body.String(), `"rule":"`+invalid.rule+`"`) {
+			t.Errorf("绑定应以 %s 拒绝 %#v: %v %v", invalid.rule, invalid.body, resp, err)
+		}
 	}
 }

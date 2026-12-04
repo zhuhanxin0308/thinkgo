@@ -111,7 +111,7 @@ err := openapi.Handle(router, registry, openapi.Operation{
 
 `router` 可使用 `*route.Router`、`*route.Group` 或现有 `app.Route()` 门面，分组前缀与中间件均保留。处理器支持具体数据返回、`(数据, error)`、`error` 和无返回值。`SuccessStatus` 默认按签名选择：数据返回为 200，空返回为 204；创建接口可设为 `http.StatusCreated`。数据统一编码为 JSON，包括字符串和空指针。错误继续进入框架异常处理，不会被成功状态码覆盖。
 
-对可自动推导的非递归输出结构体，值类型若实现 `encoding.TextMarshaler`，生成的响应 Schema 描述 JSON 字符串，而不是结构体字段；这不改变请求绑定。仅在指针接收者上声明的文本编码不属于此规则。自定义 `MarshalJSON` 输出保持原有自动推导限制；通过 `Register` 显式登记的 Schema 以手写契约为准。
+对可自动推导的非递归输出结构体，值类型若实现 `encoding.TextMarshaler`，生成的响应 Schema 描述 JSON 字符串，而不是结构体字段；这不改变请求绑定。结构体的 `required` 仍描述字段是否存在及非 null，不要求编码后的字符串非空；其他对象验证规则也不会自动转换成字符串约束。仅在指针接收者上声明的文本编码不属于此规则。自定义 `MarshalJSON` 输出保持原有自动推导限制；通过 `Register` 显式登记的 Schema 以手写契约为准。
 
 路径变量必须与请求结构体的 `path` 字段一一对应。JSON 接口完整匹配声明路径，不自动追加框架默认 URL 后缀，避免列表路径吞掉详情路径。动态顶层 `any`、原始 `*Response`、独立标量参数、可变参数，以及为 204/205 声明响应体会在注册时返回错误。流式或自定义响应使用普通路由和显式文档注册。域名分组与可选路径需要单独建模，不能直接通过此入口注册。
 

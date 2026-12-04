@@ -67,6 +67,7 @@ type node struct {
 	wrappedOptional bool
 	text            bool
 	schemaText      bool
+	wireTextStruct  bool // 仅用于响应表示；不把结构体的验证规则转换为字符串约束。
 	addressable     bool
 	binary          bool
 	number          bool

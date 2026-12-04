@@ -77,7 +77,7 @@ func (compiler *nodeCompiler) projectResponseValueTextStructs() {
 	}
 	for _, plan := range compiler.nodes {
 		if responseValueTextStruct(plan) && !containsCycle(plan) {
-			plan.schemaText = true
+			plan.wireTextStruct = true
 		}
 	}
 }
@@ -121,7 +121,7 @@ func hasResponseProjectedCodec(plan *node, seen map[*node]bool) bool {
 	}
 	seen[plan] = true
 	if scalarJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) ||
-		plan.schemaText && responseValueTextStruct(plan) || hasResponseProjectedCodec(plan.elem, seen) {
+		plan.wireTextStruct || hasResponseProjectedCodec(plan.elem, seen) {
 		return true
 	}
 	for _, item := range plan.fields {

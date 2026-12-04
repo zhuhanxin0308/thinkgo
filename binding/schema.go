@@ -155,7 +155,7 @@ func (builder *schemaBuilder) schemaValue(plan *node) map[string]any {
 	if plan.binarySchema() {
 		return map[string]any{"type": []string{"string", "null"}, "contentEncoding": "base64"}
 	}
-	if plan.schemaText {
+	if plan.schemaText || plan.wireTextStruct {
 		result := map[string]any{"type": "string"}
 		if plan.typ.PkgPath() == "time" && plan.typ.Name() == "Time" {
 			result["format"] = "date-time"
