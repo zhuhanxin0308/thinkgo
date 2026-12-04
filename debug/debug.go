@@ -14,7 +14,9 @@ const (
 	defaultMemStatsSampleInterval = 5 * time.Second
 	unsupportedDebugVariable      = "[无法安全复制的调试值]"
 
-	// RequestKey 是请求上下文中存放调试 collector 的统一键。
+	// RequestKey 是旧版请求调试数据使用的字符串键。
+	//
+	// Deprecated: 使用 AttachToRequest 和 FromRequest。此键不再绑定调试对象。
 	RequestKey = "_debug"
 	// MaxLogEntries 是单个请求保留的最大日志条数。
 	MaxLogEntries = 200
@@ -198,12 +200,17 @@ func (d *Debug) nowLocked() time.Time {
 	return now().In(location)
 }
 
-// FromRequest 返回请求私有的调试 collector；请求为空、未挂载或类型错误时返回 nil。
+var requestCollectorKey = new(context.RequestValueKey[*Debug])
+
+// AttachToRequest 为当前请求绑定调试对象，不占用业务字符串键。
+// 空请求不做操作；传入 nil 后 FromRequest 不再返回调试对象。
+func AttachToRequest(request *context.Request, collector *Debug) {
+	requestCollectorKey.Store(request, collector)
+}
+
+// FromRequest 返回请求绑定的调试对象；请求为空、未绑定或已解除绑定时返回 nil。
 func FromRequest(request *context.Request) *Debug {
-	if request == nil {
-		return nil
-	}
-	collector, _ := request.GetData(RequestKey).(*Debug)
+	collector, _ := requestCollectorKey.Load(request)
 	return collector
 }
 

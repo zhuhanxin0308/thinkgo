@@ -12,11 +12,13 @@ Trace 使用 `debug.NewRequestDebug(true)` 为每个请求创建私有 collector
 - `X-Forwarded-For`、`X-Real-IP` 和 `Forwarded` 中出现的每个地址都能解析为回环地址。
 - 代理头中的地址不能是未知值、非法值或远程地址。
 
-开启 Trace 不会放宽这些请求来源条件。请求未通过门禁时仍会继续业务处理，但 `_debug` 数据会被清理，不会注入面板。
+开启 Trace 不会放宽这些请求来源条件。请求未通过门禁时仍会继续业务处理，但 Trace 不会挂载 collector 或注入面板，也不会修改业务请求数据。
 
 ## 响应注入
 
-Trace 把请求级调试对象写入 `_debug`，记录处理开始时间和耗时。只有响应 `Content-Type` 明确声明为 `text/html` 时才考虑注入；未声明类型、JSON、二进制和其他类型不注入。框架使用 HTML tokenizer 按原始字节位置定位真实的正文结束标签，不把 script、textarea、注释或 template 内的 `</body>` 当作插入点，也不对全文做会改变字节长度的 Unicode 大小写转换。找到安全位置时在标签前插入，标签名不区分 ASCII 大小写；没有安全插入点时完整保留响应。Html 与 Console 两种 Trace 模式都遵守这一规则。
+Trace 在请求上私有绑定调试对象，记录处理开始时间和耗时。自定义中间件使用 `debug.FromRequest(req)` 读取，确需主动绑定时使用 `debug.AttachToRequest(req, collector)`。不再通过 `req.Set(debug.RequestKey, collector)` 或 `req.GetData(debug.RequestKey)` 存取；字符串 `_debug` 是普通业务数据，不影响 Trace。
+
+只有响应 `Content-Type` 明确声明为 `text/html` 时才考虑注入；未声明类型、JSON、二进制和其他类型不注入。框架使用 HTML tokenizer 按原始字节位置定位真实的正文结束标签，不把 script、textarea、注释或 template 内的 `</body>` 当作插入点，也不对全文做会改变字节长度的 Unicode 大小写转换。找到安全位置时在标签前插入，标签名不区分 ASCII 大小写；没有安全插入点时完整保留响应。Html 与 Console 两种 Trace 模式都遵守这一规则。
 
 面板中的请求 URI、IP、SQL、缓存键、日志消息、文件路径和变量键值都先经过 HTML 转义。调试资源不内联，而是使用：
 

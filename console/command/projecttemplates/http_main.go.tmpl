@@ -1,0 +1,53 @@
+package main
+
+import (
+    "errors"
+    "fmt"
+    "os"
+    "path/filepath"
+    _ "time/tzdata" // 内置时区，发布包无需依赖系统时区文件。
+
+    "github.com/zhuhanxin0308/thinkgo/v3"
+    "github.com/zhuhanxin0308/thinkgo/v3/db/connector"
+    fwhttp "github.com/zhuhanxin0308/thinkgo/v3/http"
+)
+
+func main() {
+    if err := runHTTP(); err != nil {
+        fmt.Fprintln(os.Stderr, err)
+        os.Exit(1)
+    }
+}
+
+// runHTTP 装配原生多应用内核，由 App 管理启动与关闭生命周期。
+func runHTTP() error {
+    connector.RegisterBuiltins()
+    app := framework.NewApp(runtimeBasePath())
+    if err := registerApplications(app); err != nil {
+        return errors.Join(err, app.Close())
+    }
+    kernel, err := fwhttp.NewHttp(app)
+    if err != nil {
+        return errors.Join(err, app.Close())
+    }
+    app.Kernel = fwhttp.NewServer(kernel)
+    return app.Run()
+}
+
+// runtimeBasePath 允许发布包从其他工作目录启动。
+func runtimeBasePath() string {
+    executable, err := os.Executable()
+    if err == nil {
+        if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
+            executable = resolved
+        }
+        base := filepath.Dir(executable)
+        config, configErr := os.Stat(filepath.Join(base, "config"))
+        app, appErr := os.Stat(filepath.Join(base, "app"))
+        if configErr == nil && appErr == nil && config.IsDir() && app.IsDir() {
+            return base
+        }
+    }
+    base, _ := os.Getwd()
+    return base
+}
