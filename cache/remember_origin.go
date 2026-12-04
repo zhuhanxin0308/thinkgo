@@ -62,7 +62,7 @@ func (c *Cache) commitRememberAtOrigin(ctx context.Context, key string, value in
 	}
 	defer release()
 	c.trace("SET", key)
-	return c.mutateWithTagRepairContext(ctx, driver, key, func() error {
+	return c.mutateWithTagRepairContext(ctx, driver, key, func(ctx context.Context) error {
 		invalidation, err := c.invalidationForKey(ctx, driver, key)
 		if err != nil {
 			return err

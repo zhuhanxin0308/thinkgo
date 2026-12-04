@@ -17,7 +17,7 @@ func (c *Cache) GetManyContext(ctx context.Context, keys []string) (map[string]i
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, err
 	}
 	if len(keys) > maxCacheBatchEntries {
@@ -33,6 +33,12 @@ func (c *Cache) GetManyContext(ctx context.Context, keys []string) (map[string]i
 		return nil, err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, false)
+	if err != nil {
+		return nil, err
+	}
+	defer endEpoch()
 	for _, key := range keys {
 		c.trace("GET", key)
 	}
@@ -40,7 +46,7 @@ func (c *Cache) GetManyContext(ctx context.Context, keys []string) (map[string]i
 	if contextual, ok := driver.(ContextualBatchGetter); ok {
 		values, err = contextual.GetManyContext(ctx, keys)
 	} else if batch, ok := driver.(BatchGetter); ok {
-		if err := ctx.Err(); err != nil {
+		if err := cacheOperationContextError(ctx); err != nil {
 			return nil, err
 		}
 		values, err = batch.GetMany(keys)
@@ -67,6 +73,11 @@ func (c *Cache) GetManyContext(ctx context.Context, keys []string) (map[string]i
 	if err != nil {
 		return nil, err
 	}
+	verify := needsEpochReadVerification(ctx, driver)
+	var visibleVersions map[string]interface{}
+	if verify {
+		visibleVersions = make(map[string]interface{}, len(values))
+	}
 	for key, raw := range values {
 		value, visible, unwrapErr := visibleCacheValueAtFence(raw, func() (uint64, error) {
 			return watermark(key)
@@ -76,8 +87,16 @@ func (c *Cache) GetManyContext(ctx context.Context, keys []string) (map[string]i
 		}
 		if visible {
 			values[key] = value
+			if verify {
+				visibleVersions[key] = raw
+			}
 		} else {
 			delete(values, key)
+		}
+	}
+	if verify {
+		if err := c.confirmEpochBatchVersions(ctx, driver, values, visibleVersions); err != nil {
+			return nil, err
 		}
 	}
 	if err = c.repairBatchMissesContext(ctx, driver, keys, values); err != nil {
@@ -96,7 +115,7 @@ func (c *Cache) SetManyContext(ctx context.Context, values map[string]interface{
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if len(values) > maxCacheBatchEntries {
@@ -122,10 +141,16 @@ func (c *Cache) SetManyContext(ctx context.Context, values map[string]interface{
 		return err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return err
+	}
+	defer endEpoch()
 	for _, key := range keys {
 		c.trace("SET", key)
 	}
-	writeValues := func() error {
+	writeValues := func(ctx context.Context) error {
 		if cacheDriverUsesFencing(driver, fenceBatchWrite) {
 			return c.writeFencedCacheValuesContext(ctx, driver, keys, values, resolvedTTL)
 		}
@@ -133,7 +158,7 @@ func (c *Cache) SetManyContext(ctx context.Context, values map[string]interface{
 		if contextual, ok := driver.(ContextualBatchSetter); ok {
 			writeErr = contextual.SetManyContext(ctx, values, resolvedTTL)
 		} else if batch, ok := driver.(BatchSetter); ok {
-			if err := ctx.Err(); err != nil {
+			if err := cacheOperationContextError(ctx); err != nil {
 				return err
 			}
 			writeErr = batch.SetMany(values, resolvedTTL)
@@ -158,7 +183,7 @@ func (c *Cache) SetManyContext(ctx context.Context, values map[string]interface{
 		}
 	}
 	if !needsMetadataLock {
-		return writeValues()
+		return writeValues(ctx)
 	}
 	return c.withTagMutationLockContext(ctx, driver, func(ctx context.Context) error {
 		c.state.tagMu.Lock()
@@ -168,6 +193,6 @@ func (c *Cache) SetManyContext(ctx context.Context, values map[string]interface{
 				return err
 			}
 		}
-		return writeValues()
+		return writeValues(ctx)
 	})
 }

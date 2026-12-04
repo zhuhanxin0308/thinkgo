@@ -65,7 +65,7 @@ func (call *rememberCall) unsubscribe(done <-chan struct{}) {
 func (s *cacheState) doRememberContext(ctx context.Context, key string, load func(*rememberCall) (interface{}, error)) (interface{}, error) {
 	done := ctx.Done()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := cacheOperationContextError(ctx); err != nil {
 			return nil, err
 		}
 		s.rememberMu.Lock()
@@ -87,9 +87,9 @@ func (s *cacheState) doRememberContext(ctx context.Context, key string, load fun
 			if joined {
 				call.unsubscribe(done)
 			}
-			return nil, ctx.Err()
+			return nil, cacheOperationContextError(ctx)
 		case <-call.done:
-			if err := ctx.Err(); err != nil {
+			if err := cacheOperationContextError(ctx); err != nil {
 				return nil, err
 			}
 			if joined {
@@ -127,7 +127,7 @@ func (s *cacheState) runRemember(ctx context.Context, key string, call *remember
 			}
 		})
 	}()
-	if ctxErr := ctx.Err(); ctxErr != nil && !call.callbackFailed {
+	if ctxErr := cacheOperationContextError(ctx); ctxErr != nil && !call.callbackFailed {
 		return nil, ctxErr
 	}
 	return call.value, call.err

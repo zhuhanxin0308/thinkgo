@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 var errConditionalClearPreserved = errors.New("条件清理保留当前 Redis 值")
@@ -19,10 +20,15 @@ func (c *Redis) ValidateClearPrefix(prefix string) error {
 }
 
 // ClearPrefixIfContext 使用 WATCH 保护每次条件删除，SCAN 后发生的新写入必须重新检查。
-func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, match func(string) bool, remove func(interface{}) (bool, error)) error {
+func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, match func(string) bool, remove func(interface{}) (bool, error)) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if err := c.ValidateClearPrefix(prefix); err != nil {
 		return err
 	}
@@ -32,6 +38,13 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 	ctx, cancel := context.WithTimeout(parent, c.opTimeout*5)
 	defer cancel()
 	scope := c.dataScope(prefix)
+	op, pinned := c.epochOperation(parent)
+	if pinned {
+		if !op.permission.available() {
+			return ErrRedisWritePermissionLost
+		}
+		scope = redisDataScope{lane: op.view.dataKey(""), physical: op.view.dataKey(prefix)}
+	}
 	physicalPrefix := scope.physical
 	var cursor uint64
 	for {
@@ -40,7 +53,11 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 			return err
 		}
 		for _, key := range keys {
-			eligible, scopeErr := c.clearKeyEligible(key, physicalPrefix)
+			eligible := strings.HasPrefix(key, physicalPrefix)
+			var scopeErr error
+			if !pinned {
+				eligible, scopeErr = c.clearKeyEligible(key, physicalPrefix)
+			}
 			if !eligible && scopeErr == nil {
 				continue
 			}
@@ -69,6 +86,10 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 		}
 		cursor = next
 		if cursor == 0 {
+			if pinned {
+				const operationStillAuthorized = redisCheckEpochPermission + "return 1"
+				return redisEpochPermissionResult(c.client.Eval(ctx, operationStillAuthorized, op.permission.keys(), op.view.id))
+			}
 			return nil
 		}
 	}

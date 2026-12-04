@@ -37,6 +37,20 @@ func isRedisIsolatedKey(key string) bool {
 		return false
 	}
 	switch lane {
+	case "e":
+		digest, body, hasBody := strings.Cut(tail, ":")
+		if !isCanonicalRedisHex(digest, 64) {
+			return false
+		}
+		if !hasBody {
+			return true
+		}
+		kind, rest, ok := strings.Cut(body, ":")
+		if !ok || (kind != "data" && kind != "lock" && kind != "ticket") {
+			return false
+		}
+		epoch, _, ok := strings.Cut(rest, ":")
+		return ok && isCanonicalRedisHex(epoch, 32)
 	case "l":
 		return true // lock methods accept arbitrary caller-supplied names
 	case "f":
@@ -117,4 +131,16 @@ func (c *Redis) clearKeyEligible(key, scopePrefix string) (bool, error) {
 		return redisClearKeyEligible(key, c.prefix, scopePrefix)
 	}
 	return strings.HasPrefix(key, scopePrefix), nil
+}
+
+func isCanonicalRedisHex(value string, n int) bool {
+	if len(value) != n {
+		return false
+	}
+	for _, ch := range value {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
 }

@@ -93,6 +93,45 @@ func (c *Cache) readBatchWatermarks(ctx context.Context, driver Driver, values m
 			return c.readKeyInvalidation(ctx, driver, key, ticket, ticket)
 		}, nil
 	}
+	if backend, ok := driver.(cacheEpochExactWatermarks); ok {
+		business := make([]string, 0, len(values))
+		for key := range values {
+			business = append(business, key)
+		}
+		exacts, used, err := backend.ReadEpochKeyInvalidation(ctx, business)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			if len(exacts) != len(business) {
+				return nil, ErrCacheFenceUnavailable
+			}
+			prefixKey, globalKey := c.scopedInvalidationKey(), c.fenceInvalidationKey()
+			fences, err := batch.GetManyStrictContext(ctx, []string{prefixKey, globalKey})
+			if err != nil {
+				return nil, err
+			}
+			raw, found := fences[prefixKey]
+			prefixes, err := scopeWatermarks(raw, found)
+			if err != nil {
+				return nil, err
+			}
+			var global uint64
+			if raw, found = fences[globalKey]; found {
+				global, err = parseFenceGenerationValue(raw)
+				if err != nil {
+					return nil, err
+				}
+			}
+			index := make(map[string]uint64, len(business))
+			for i, key := range business {
+				index[key] = exacts[i]
+			}
+			return func(key string) (keyInvalidationState, error) {
+				return summarizeKeyInvalidation(key, index[key], global, prefixes, ticket, ticket), nil
+			}, nil
+		}
+	}
 	var buckets [cacheInvalidationBuckets]bool
 	keys := make([]string, 0, min(len(values), cacheInvalidationBuckets)+2)
 	for key := range values {

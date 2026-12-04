@@ -15,12 +15,12 @@ const maxCacheAtomicRebaseAttempts = 64
 
 // withFreshAtomicFence 仅在后端尚未提交且票据过时时重入；真实失效与业务错误直接返回。
 // 领取全局票据必须在单键原子锁之外，避免内存互斥锁或文件分片锁的嵌套死锁。
-func (c *Cache) withFreshAtomicFence(ctx context.Context, driver Driver, key string, operation cacheFenceOperation, run func(uint64, uint64, uint64) error) (generation, origin uint64, err error) {
+func (c *Cache) withFreshAtomicFence(ctx context.Context, driver Driver, key string, operation cacheFenceOperation, run func(context.Context, uint64, uint64, uint64) error) (generation, origin uint64, err error) {
 	if !cacheDriverUsesFencing(driver, operation) {
-		return 0, 0, run(0, 0, 0)
+		return 0, 0, run(ctx, 0, 0, 0)
 	}
 	for attempt := 0; attempt < maxCacheAtomicRebaseAttempts; attempt++ {
-		if err = ctx.Err(); err != nil {
+		if err = cacheOperationContextError(ctx); err != nil {
 			return generation, origin, err
 		}
 		generation, err = c.nextFenceGenerationContext(ctx, driver)
@@ -30,11 +30,15 @@ func (c *Cache) withFreshAtomicFence(ctx context.Context, driver Driver, key str
 		if origin == 0 {
 			origin = generation
 		}
-		invalidation, readErr := c.invalidationForKey(ctx, driver, key)
+		guarded, err := guardEpochInvalidation(ctx, driver)
+		if err != nil {
+			return generation, origin, err
+		}
+		invalidation, readErr := c.invalidationForKey(guarded, driver, key)
 		if readErr != nil {
 			return generation, origin, readErr
 		}
-		if err = run(generation, origin, invalidation); !errors.Is(err, errCacheAtomicFenceStale) {
+		if err = run(guarded, generation, origin, invalidation); !errors.Is(err, errCacheAtomicFenceStale) && !errors.Is(err, contract.ErrCacheInvalidationChanged) {
 			return generation, origin, err
 		}
 	}

@@ -71,7 +71,7 @@ func liveRedisConfigFromEnv() (map[string]interface{}, bool, error) {
 }
 
 // connectLiveRedis 创建唯一命名空间，并在测试结束时只清理该命名空间。
-func connectLiveRedis(tb testing.TB) *Redis {
+func connectLiveRedis(tb testing.TB, layouts ...string) *Redis {
 	tb.Helper()
 	config, configured, err := liveRedisConfigFromEnv()
 	if err != nil {
@@ -81,13 +81,18 @@ func connectLiveRedis(tb testing.TB) *Redis {
 		tb.Skip("THINKGO_LIVE_REDIS_* 未配置")
 	}
 	config["prefix"] = fmt.Sprintf("thinkgo:live:%d:%d:%d:", os.Getpid(), time.Now().UnixNano(), liveRedisSequence.Add(1))
+	if len(layouts) > 0 {
+		config["key_layout"] = layouts[0]
+	}
 	driver, err := NewRedis(config)
 	if err != nil {
 		tb.Fatalf("创建真实 Redis 驱动失败: %v", err)
 	}
 	tb.Cleanup(func() {
-		if clearErr := driver.Clear(); clearErr != nil {
-			tb.Errorf("清理真实 Redis 测试前缀失败: %v", clearErr)
+		if !driver.epochProfile {
+			if clearErr := driver.Clear(); clearErr != nil {
+				tb.Errorf("清理真实 Redis 测试前缀失败: %v", clearErr)
+			}
 		}
 		if closeErr := driver.Close(); closeErr != nil {
 			tb.Errorf("关闭真实 Redis 驱动失败: %v", closeErr)
@@ -103,6 +108,40 @@ func connectLiveRedis(tb testing.TB) *Redis {
 
 // TestLiveRedisOperationContract 验证真实 Redis 的序列化、TTL、原子计数、分布式锁和命名空间清理。
 func TestLiveRedisOperationContract(t *testing.T) {
+	// The required native CI runs this exact top-level name. Keep one
+	// execution of each epoch scenario, rather than duplicate top-level
+	// tests in every integration run.
+	for _, check := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{"EpochPermissionLifecycle", testLiveRedisEpochPermissionLifecycle},
+		{"EpochRenewalCauseAcrossFacade", testLiveRedisEpochRenewalCauseAcrossFacade},
+		{"EpochInFlightCancellationCause", testLiveRedisEpochInFlightCancellationCause},
+		{"EpochWatermarkRetirement", testLiveRedisEpochWatermarkCapacityAndRetirement},
+		{"EpochScopedColdStart", testLiveRedisEpochFacadeScopedClearAndColdStart},
+		{"IsolatedV2PublicOperations", testLiveRedisIsolatedV2PublicOperations},
+		{"EpochExpiredUpdateAndRollback", testLiveRedisEpochFacadeExpiredUpdateAndRollback},
+		{"EpochIntegerBatchRollback", func(t *testing.T) {
+			d := connectLiveRedis(t, "isolated-v2")
+			cleanupEpochLivePrefix(t, d)
+			testEpochFacadeIntegerBatchRollback(t, d)
+		}},
+		{"EpochRestoredVersionHeaderFormats", func(t *testing.T) {
+			d := connectLiveRedis(t, "isolated-v2")
+			cleanupEpochLivePrefix(t, d)
+			testEpochRestoredVersionHeaderFormats(t, d)
+		}},
+		{"EpochExpiredTagGuard", testLiveRedisEpochExpiredTagGuardDoesNotSetValue},
+		{"EpochSingleAndBatchReadsDuringRetirement", testLiveRedisEpochReadDuringWatermarkRetirement},
+		{"EpochRMWInvalidationRevision", testLiveRedisEpochRMWCannotCrossWatermarkRevision},
+		{"EpochTaggedFlush16400", testLiveRedisEpochTaggedFlush16400},
+		{"EpochSustainedAdmissionBudget", testLiveRedisEpochSustainedAdmissionBudget},
+		{"EpochPermissionAdmissionBudget", testLiveRedisEpochPermissionAdmissionBudget},
+	} {
+		t.Run(check.name, check.run)
+	}
+
 	t.Run("IsolatedKeyLayout", testLiveRedisIsolatedKeyLayout)
 
 	driver := connectLiveRedis(t)
@@ -313,4 +352,16 @@ func testLiveRedisIsolatedKeyLayout(t *testing.T) {
 		t.Skip("THINKGO_LIVE_REDIS_* 未配置")
 	}
 	testIsolatedRedisKeyLayout(t, config, fmt.Sprintf("thinkgo:layout:%d:%d:", os.Getpid(), time.Now().UnixNano()))
+}
+
+func testLiveRedisEpochPermissionLifecycle(t *testing.T) {
+	testEpochPermissionLifecycle(t, connectLiveRedis(t), time.Sleep)
+}
+
+func testLiveRedisEpochFacadeScopedClearAndColdStart(t *testing.T) {
+	testEpochFacadeScopedClearAndColdStart(t, connectLiveRedis(t))
+}
+
+func testLiveRedisEpochWatermarkCapacityAndRetirement(t *testing.T) {
+	testEpochScopedWatermarkCapacityAndRetirement(t, connectLiveRedis(t), time.Sleep)
 }

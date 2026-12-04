@@ -181,7 +181,7 @@ func (c *Cache) nextFenceGenerationContext(ctx context.Context, driver Driver) (
 	if ctx == nil {
 		return 0, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return 0, err
 	}
 	var generation int64
@@ -261,7 +261,7 @@ func atomicUpdateCacheValueContext(ctx context.Context, driver Driver, key strin
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if contextual, ok := driver.(ContextualAtomicUpdater); ok {
