@@ -495,17 +495,17 @@ func requestPathPartsWithOptions(req *context.Request, removeSlash bool) ([]stri
 	if trimmed == "" {
 		return []string{}, "/", false, nil
 	}
-	escapedParts := strings.Split(trimmed, "/")
-	if len(escapedParts) > maxRouteSegments {
+	parts := strings.Split(trimmed, "/")
+	if len(parts) > maxRouteSegments {
 		return nil, "", false, fmt.Errorf("%w: %w: 路径段超过 %d", ErrInvalidRequestPath, ErrRouteTooComplex, maxRouteSegments)
 	}
-	parts := make([]string, 0, len(escapedParts))
-	for _, escapedPart := range escapedParts {
+	// Split 返回本次解析私有的切片；逐段验证后可在原位替换，不另分配结果切片。
+	for index, escapedPart := range parts {
 		part, err := url.PathUnescape(escapedPart)
 		if err != nil || !validDecodedRoutePathPart(part) {
 			return nil, "", false, fmt.Errorf("%w: 路径段 %q 非法", ErrInvalidRequestPath, escapedPart)
 		}
-		parts = append(parts, part)
+		parts[index] = part
 	}
 	normalized := "/" + strings.Join(parts, "/")
 	if trailingSlash {
@@ -853,8 +853,11 @@ func normalizeAndValidateRouteDomain(rawDomain string) (string, error) {
 
 func normalizeRequestHost(rawHost string) string {
 	host := strings.TrimSpace(rawHost)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
+	// 没有冒号无法承载端口，跳过只会返回错误的主机端口解析。
+	if strings.IndexByte(host, ':') >= 0 {
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
 	}
 	return strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
 }
