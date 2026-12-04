@@ -386,7 +386,6 @@ func (q *Query) clone() *Query {
 		return nil
 	}
 	cloned := *q
-	var err error
 	if q.complexWhereArgs {
 		where, args := q.sqlParts()
 		if _, err := cloneDatabaseValues(args); err != nil {
@@ -396,9 +395,14 @@ func (q *Query) clone() *Query {
 			cloned.setError(err)
 		}
 	}
-	cloned.havingArgs, err = cloneDatabaseValues(q.havingArgs)
-	if err != nil {
-		cloned.setError(err)
+	// 原生标量和字节等已隔离且满足节点预算；复杂值保留整组派生时的预算检查。
+	if q.complexHavingArgs {
+		var err error
+		cloned.havingArgs, err = cloneDatabaseValues(q.havingArgs)
+		if err != nil {
+			cloned.complexHavingArgs = false
+			cloned.setError(err)
+		}
 	}
 	cloned.setExprs = append([]setExpression(nil), q.setExprs...)
 	if q.aggregateExpression != nil {

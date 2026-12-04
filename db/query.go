@@ -17,6 +17,7 @@ type Query struct {
 	table               string
 	rawTableName        bool // true 表示 table 已包含前缀，不再自动拼接（对应 ThinkPHP 的 Db::table()）
 	complexWhereArgs    bool
+	complexHavingArgs   bool
 	limit               int
 	offset              int
 	order               string
@@ -24,7 +25,7 @@ type Query struct {
 	joins               []joinClause // 已发布的 JOIN 列表只读；追加统一经过 appendJoin。
 	group               string
 	having              string
-	havingArgs          []interface{}
+	havingArgs          []interface{} // 已发布的快照只读，BuildSelectSQL 在返回时隔离参数。
 	distinct            bool
 	autoTimestamp       bool
 	createTimeField     string
@@ -550,7 +551,7 @@ func (q *Query) HavingField(field string, op string, value interface{}) *Query {
 	if err != nil {
 		return q.setError(fmt.Errorf("unsafe havingField: %w", err))
 	}
-	if !q.appendQueryArguments(&q.havingArgs, compiledArgs) {
+	if !q.appendHavingArguments(compiledArgs) {
 		return q
 	}
 	clause := q.quoteSafeClause(normalized)

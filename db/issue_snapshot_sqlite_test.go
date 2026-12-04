@@ -82,3 +82,26 @@ func TestSQLConnectionRejectsInvalidSnapshot(t *testing.T) {
 		t.Fatalf("事务条件未拒绝: %v", err)
 	}
 }
+
+// TestSQLiteHavingFieldSelectOwnsBlobBinding verifies original bytes reach the database through public Select.
+func TestSQLiteHavingFieldSelectOwnsBlobBinding(t *testing.T) {
+	database, connection := newSQLiteQuoteDatabase(t)
+	if _, err := connection.DB.Exec("CREATE TABLE items (label BLOB, amount INTEGER); INSERT INTO items VALUES (X'6d', 2), (X'6d', 7), (X'61', 20)"); err != nil {
+		t.Fatal(err)
+	}
+	value := []byte("m")
+	query := database.Table("items").Field("label").Group("label").
+		Having("SUM(amount) > ?", 5).HavingField("label", "=", value)
+	value[0] = 'a'
+	_, args, err := query.BuildSelectSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args[1].([]byte)[0] = 'z'
+	for range 2 {
+		rows, err := query.Order("label").Select()
+		if err != nil || len(rows) != 1 || string(rows[0]["label"].([]byte)) != "m" {
+			t.Fatalf("实际 HAVING 执行未绑定构造时的值: %v %v", rows, err)
+		}
+	}
+}

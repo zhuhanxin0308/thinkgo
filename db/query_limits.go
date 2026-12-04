@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 )
@@ -110,13 +111,23 @@ func (q *Query) validateQueryArgumentAppend(additional int) error {
 	return validateArgumentBudget(q.argumentCount()+len(q.havingArgs), additional, limit)
 }
 
-// appendQueryArguments 接收条件编译器已经隔离的参数，在追加前执行统一预算检查。
-func (q *Query) appendQueryArguments(target *[]interface{}, values []interface{}) bool {
+// appendHavingArguments 在发布前隔离编译器透传的用户参数。空条件无需复制绑定前缀。
+func (q *Query) appendHavingArguments(values []interface{}) bool {
 	if err := q.validateQueryArgumentAppend(len(values)); err != nil {
 		q.setError(err)
 		return false
 	}
-	*target = append(*target, values...)
+	if len(values) == 0 {
+		return true
+	}
+	cloned, err := cloneDatabaseValues(values)
+	if err != nil {
+		q.setError(err)
+		return false
+	}
+	// 必须先限制容量，否则对共享只读前缀的 append 可能覆盖兄弟查询的绑定。
+	q.havingArgs = append(slices.Clip(q.havingArgs), cloned...)
+	q.complexHavingArgs = q.complexHavingArgs || !databaseSingleNodeValues(cloned)
 	return true
 }
 
@@ -166,5 +177,6 @@ func (q *Query) replaceHavingArguments(values []interface{}) bool {
 		return false
 	}
 	q.havingArgs = cloned
+	q.complexHavingArgs = !databaseSingleNodeValues(cloned)
 	return true
 }
