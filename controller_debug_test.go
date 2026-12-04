@@ -142,7 +142,7 @@ func TestAppRootCacheAndViewDoNotCollectRequestData(t *testing.T) {
 
 func newDebugTestController(app *App, collector *debug.Debug) *Controller {
 	request := frameworkContext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com", nil))
-	request.Set(debug.RequestKey, collector)
+	debug.AttachToRequest(request, collector)
 	return &Controller{App: app, Request: request}
 }
 

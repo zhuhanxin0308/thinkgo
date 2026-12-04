@@ -81,8 +81,8 @@ func TestTraceEscapesDebugPanelContent(t *testing.T) {
 	req := newLocalTraceRequest(http.MethodGet, "http://example.com/search?q=ok")
 
 	resp := trace.Handle(req, func(req *fwcontext.Request) *fwcontext.Response {
-		reqDebug, ok := req.GetData(debug.RequestKey).(*debug.Debug)
-		if !ok || reqDebug == nil {
+		reqDebug := debug.FromRequest(req)
+		if reqDebug == nil {
 			t.Fatal("Trace 中间件应向请求上下文写入调试实例")
 		}
 
@@ -443,10 +443,18 @@ func TestTraceCollectorResponseBoundaries(t *testing.T) {
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			request := newLocalTraceRequest(http.MethodGet, "http://example.com/"+testCase.name)
+			request.Set("_debug", "application metadata")
 			response := trace.Handle(request, func(request *fwcontext.Request) *fwcontext.Response {
 				collector := debug.FromRequest(request)
 				if collector == nil || !collector.Enabled {
 					t.Fatalf("授权请求处理期间应挂载启用的 collector，实际为 %#v", collector)
+				}
+				if got := request.GetData("_debug"); got != "application metadata" {
+					t.Fatalf("Trace 不应覆盖业务数据，实际为 %#v", got)
+				}
+				request.Set("_debug", "updated metadata")
+				if debug.FromRequest(request) != collector {
+					t.Fatal("业务数据不应替换当前请求的 collector")
 				}
 				collector.AddLog("info", testCase.name)
 				return testCase.response
@@ -459,6 +467,9 @@ func TestTraceCollectorResponseBoundaries(t *testing.T) {
 			}
 			if response != nil && strings.Contains(string(response.GetBody()), "tg-debug-bar") {
 				t.Fatalf("边界响应不应注入调试面板，响应为 %s", response.GetBody())
+			}
+			if got := request.GetData("_debug"); got != "updated metadata" {
+				t.Fatalf("请求清理不应修改业务数据，实际为 %#v", got)
 			}
 			collector := debug.FromRequest(request)
 			if collector == nil {

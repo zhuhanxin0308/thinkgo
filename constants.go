@@ -67,6 +67,8 @@ const (
 	// LangRequestKey 语言上下文键
 	LangRequestKey = "_lang"
 	// DebugRequestKey 是 debug.RequestKey 的兼容别名。
+	//
+	// Deprecated: 使用 debug.AttachToRequest 和 debug.FromRequest。
 	DebugRequestKey = debug.RequestKey
 	// SessionRequestKey 会话实例上下文键
 	SessionRequestKey = "_session"

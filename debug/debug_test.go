@@ -2,8 +2,6 @@ package debug
 
 import (
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"sync"
@@ -301,22 +299,26 @@ func TestDebugBoundsRemainSafeUnderConcurrency(t *testing.T) {
 	}
 }
 
-// TestDebugFromRequestUsesCanonicalKey 验证请求 collector 只通过 debug 包的统一键读取。
-func TestDebugFromRequestUsesCanonicalKey(t *testing.T) {
-	request := frameworkContext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com", nil))
-	if collector := FromRequest(request); collector != nil {
-		t.Fatalf("未挂载 collector 时应返回 nil，实际为 %#v", collector)
-	}
+func TestRequestCollectorBinding(t *testing.T) {
+	var request, other frameworkContext.Request
 	collector := NewRequestDebug(true)
-	request.Set(RequestKey, collector)
-	if got := FromRequest(request); got != collector {
-		t.Fatalf("请求 collector 读取错误，期望 %#v，实际为 %#v", collector, got)
+	AttachToRequest(nil, collector)
+	if FromRequest(nil) != nil || FromRequest(&request) != nil {
+		t.Fatal("空请求和未绑定的请求不应有 collector")
 	}
-	request.Set(RequestKey, "invalid")
-	if got := FromRequest(request); got != nil {
-		t.Fatalf("错误类型不得被当作 collector，实际为 %#v", got)
+
+	AttachToRequest(&request, collector)
+	if FromRequest(&request) != collector || FromRequest(&other) != nil {
+		t.Fatal("collector 应仅绑定到当前请求")
 	}
-	if got := FromRequest(nil); got != nil {
-		t.Fatalf("空请求应返回 nil，实际为 %#v", got)
+	if fields := request.Middleware().(map[string]interface{}); len(fields) != 0 {
+		t.Fatalf("业务快照不应包含 collector: %#v", fields)
+	}
+
+	second := NewRequestDebug(true)
+	AttachToRequest(&other, second)
+	AttachToRequest(&request, nil)
+	if FromRequest(&request) != nil || FromRequest(&other) != second {
+		t.Fatal("解除绑定不应影响其他请求")
 	}
 }

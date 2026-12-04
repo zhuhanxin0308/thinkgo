@@ -155,7 +155,7 @@ func (t *Trace) Handle(req *context.Request, next func(*context.Request) *contex
 	reqDebug := debug.NewRequestDebug(true)
 	reqDebug.SetLocation(t.location())
 	reqDebug.SetLogChannel(t.Channel)
-	req.Set(debug.RequestKey, reqDebug)
+	debug.AttachToRequest(req, reqDebug)
 	defer reqDebug.Clear()
 
 	start := time.Now().In(t.location())
