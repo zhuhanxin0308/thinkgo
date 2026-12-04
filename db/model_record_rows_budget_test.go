@@ -1,7 +1,11 @@
 package db
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"regexp"
 	"strconv"
 	"testing"
 	"time"
@@ -17,12 +21,36 @@ func TestModelRecordRowsAvoidCopiesWithoutTransformations(t *testing.T) {
 			"payload": []byte{1, 2}, "created": time.Unix(0, 0), "note": nil,
 		}
 	}
-	allocations := testing.AllocsPerRun(20, func() {
+	prepare := func() {
 		mapped, raw, err := query.prepareRecordRows(rows, true)
 		if err != nil || len(mapped) != rowsPerPage || len(raw) != rowsPerPage {
 			t.Fatalf("准备模型行失败: %v", err)
 		}
-	})
+	}
+
+	const child = "THINKGO_MODEL_RECORD_ROWS_ALLOC_CHILD"
+	if os.Getenv(child) != "1" {
+		// 主进程仍验证结果并记录常规覆盖率，分配计数只在独立进程中完成。
+		prepare()
+		binary, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		// AllocsPerRun 读取进程级分配计数；仅运行这个用例，避免计入其他测试的后台工作。
+		command := exec.CommandContext(ctx, binary, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+		// 只取消子进程退出后的 race 等待，不改变竞态检测或错误退出。
+		command.Env = append(os.Environ(), child+"=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("隔离的模型行分配检查失败: %v\n%s", err, output)
+		}
+		t.Logf("%s", output)
+		return
+	}
+
+	allocations := testing.AllocsPerRun(20, prepare)
 	t.Logf("准备 %d 条无变换模型行分配 %.0f 次", rowsPerPage, allocations)
 	if allocations != 0 {
 		t.Fatalf("无变换的驱动标量行应直接交给模型扫描，实际分配 %.0f 次", allocations)
