@@ -1,7 +1,6 @@
 package framework
 
 import (
-	"github.com/zhuhanxin0308/thinkgo/v3/debug"
 	frameworkVersion "github.com/zhuhanxin0308/thinkgo/v3/version"
 )
 
@@ -66,10 +65,10 @@ const (
 const (
 	// LangRequestKey 语言上下文键
 	LangRequestKey = "_lang"
-	// DebugRequestKey 是 debug.RequestKey 的兼容别名。
+	// DebugRequestKey 保留旧版调试键的字符串值，不再绑定调试对象。
 	//
 	// Deprecated: 使用 debug.AttachToRequest 和 debug.FromRequest。
-	DebugRequestKey = debug.RequestKey
+	DebugRequestKey = "_debug"
 	// SessionRequestKey 会话实例上下文键
 	SessionRequestKey = "_session"
 )
