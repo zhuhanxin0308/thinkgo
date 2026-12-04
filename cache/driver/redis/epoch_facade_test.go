@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -54,6 +55,50 @@ func TestEpochFacadeExpiredUpdateAndRollback(t *testing.T) {
 	}
 	assertValue("a", "valid first commit")
 	assertValue("z", "")
+}
+
+// Exercise the same public rollback with the in-process and native Redis fixtures.
+func TestEpochFacadeIntegerBatchRollback(t *testing.T) {
+	testEpochFacadeIntegerBatchRollback(t, newEpochCoverageStore(t))
+}
+
+func testEpochFacadeIntegerBatchRollback(t *testing.T, driver *Redis) {
+	t.Helper()
+	c := cache.NewCache(nil, driver)
+	const initial int64 = 1 << 60
+	const wide = json.Number("18446744073709551617")
+	if err := c.SetMany(map[string]any{"a": initial, "b": wide}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// Make the receipt and origin distinct as well as retaining the int64 type.
+	if got, err := c.Inc("a", 1); err != nil || got != initial+1 {
+		t.Fatal(got, err)
+	}
+	encodeErr := errors.New("cannot serialize last entry")
+	err := c.SetMany(map[string]any{
+		"a": "changed", "b": "changed",
+		"z": afterMarshalingPause(func() ([]byte, error) {
+			// Make a preflight-only failure incapable of passing this test.
+			if v, found, err := c.Get("b"); err != nil || !found || v != "changed" {
+				t.Errorf("before rollback: b=%v found=%t err=%v", v, found, err)
+			}
+			return nil, encodeErr
+		}),
+	}, time.Minute)
+	if !errors.Is(err, encodeErr) || errors.Is(err, cache.ErrCacheLockLost) {
+		t.Fatalf("batch error: %v", err)
+	}
+	for key, want := range map[string]any{"a": initial + 1, "b": wide} {
+		if got, found, err := c.Get(key); err != nil || !found || got != want {
+			t.Errorf("Get(%q) after rollback: %v (%T), found=%t err=%v", key, got, got, found, err)
+		}
+		if found, err := c.Has(key); err != nil || !found {
+			t.Errorf("Has(%q) after rollback: found=%t err=%v", key, found, err)
+		}
+	}
+	if got, err := c.GetMany([]string{"a", "b", "z"}); err != nil || len(got) != 2 || got["a"] != initial+1 || got["b"] != wide {
+		t.Errorf("GetMany after rollback: %v, err=%v", got, err)
+	}
 }
 
 func TestEpochFacadeScopedClearAndColdStart(t *testing.T) {

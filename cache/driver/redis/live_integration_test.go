@@ -122,6 +122,16 @@ func TestLiveRedisOperationContract(t *testing.T) {
 		{"EpochScopedColdStart", testLiveRedisEpochFacadeScopedClearAndColdStart},
 		{"IsolatedV2PublicOperations", testLiveRedisIsolatedV2PublicOperations},
 		{"EpochExpiredUpdateAndRollback", testLiveRedisEpochFacadeExpiredUpdateAndRollback},
+		{"EpochIntegerBatchRollback", func(t *testing.T) {
+			d := connectLiveRedis(t, "isolated-v2")
+			cleanupEpochLivePrefix(t, d)
+			testEpochFacadeIntegerBatchRollback(t, d)
+		}},
+		{"EpochRestoredVersionHeaderFormats", func(t *testing.T) {
+			d := connectLiveRedis(t, "isolated-v2")
+			cleanupEpochLivePrefix(t, d)
+			testEpochRestoredVersionHeaderFormats(t, d)
+		}},
 		{"EpochExpiredTagGuard", testLiveRedisEpochExpiredTagGuardDoesNotSetValue},
 		{"EpochSingleAndBatchReadsDuringRetirement", testLiveRedisEpochReadDuringWatermarkRetirement},
 		{"EpochRMWInvalidationRevision", testLiveRedisEpochRMWCannotCrossWatermarkRevision},

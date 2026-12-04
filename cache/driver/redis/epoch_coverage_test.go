@@ -257,14 +257,27 @@ func TestEpochVersionVerificationAcrossBatchBoundary(t *testing.T) {
 	if err != nil || v == 0 {
 		t.Fatalf("expected facade write receipt: %q %v", envelope.Generation, err)
 	}
-	// A missing value, the first candidate of the next page, and a mismatched
-	// generation must not shift the other correspondence marks.
-	keys, versions, want := make([]string, 66), make([]uint64, 66), make([]bool, 66)
+	// A rolled-back wide integer has the longest sorted-map header. Compare
+	// the whole receipt as text: neighboring uint64s round to the same float.
+	const maxTicket = ^uint64(0)
+	wide, err := json.Marshal(map[string]any{
+		"__thinkgo_cache_envelope": "thinkgo-cache-value-v1", "encoding": "integer:json-number-wide",
+		"generation": strconv.FormatUint(maxTicket, 10), "value": "18446744073709551616",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.client.Set(ctx, op.view.dataKey("wide"), wide, time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	keys, versions, want := make([]string, 67), make([]uint64, 67), make([]bool, 67)
 	for i := range keys {
 		keys[i], versions[i], want[i] = "one", v, true
 	}
 	keys[63], want[63] = "missing", false
-	versions[65], want[65] = v+1, false
+	keys[64], versions[64] = "wide", maxTicket
+	keys[65], versions[65], want[65] = "wide", maxTicket-1, false
+	versions[66], want[66] = v+1, false
 	if flags, used, err := d.VerifyCacheEpochVersions(read, keys, versions); !used || err != nil || !slices.Equal(flags, want) {
 		t.Fatalf("verification across pages: %v %t %v", flags, used, err)
 	}
@@ -276,5 +289,64 @@ func TestEpochVersionVerificationAcrossBatchBoundary(t *testing.T) {
 	}
 	if flags, used, err := d.VerifyCacheEpochVersions(read, keys, versions); !used || !errors.Is(err, ErrRedisWritePermissionLost) || flags != nil {
 		t.Fatalf("retired epoch yielded usable receipts: %v %t %v", flags, used, err)
+	}
+}
+
+func TestEpochRestoredVersionHeaderFormats(t *testing.T) {
+	testEpochRestoredVersionHeaderFormats(t, newEpochCoverageStore(t))
+}
+
+func testEpochRestoredVersionHeaderFormats(t *testing.T, d *Redis) {
+	t.Helper()
+	ctx := t.Context()
+	read, end, err := d.BeginCacheEpochOperation(ctx, "version-headers", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	op, ok := d.epochOperation(read)
+	if !ok {
+		t.Fatal("missing pinned epoch")
+	}
+
+	const ticket = ^uint64(0)
+	cases := []struct {
+		name, encoding, next string
+		match                bool
+	}{
+		{"int", "int", "value", true},
+		{"int64", "int64", "origin", true},
+		{"uint", "uint", "origin", true},
+		{"uint64", "uint64", "value", true},
+		{"json-number", "json-number", "value", true},
+		{"wide-int", "json-number-wide", "origin", true},
+		{"unknown-kind", "int128", "value", false},
+		{"variant", "uint64-extra", "value", false},
+		{"unknown-field", "int64", "revision", false},
+		{"similarly-named-field", "int", "values", false},
+	}
+	for _, row := range cases {
+		t.Run(row.name, func(t *testing.T) {
+			// json.Marshal sorts the keys, as when restoring a decoded snapshot.
+			envelope := map[string]string{
+				"__thinkgo_cache_envelope": "thinkgo-cache-value-v1",
+				"encoding":                 "integer:" + row.encoding,
+				"generation":               strconv.FormatUint(ticket, 10),
+				row.next:                   "42",
+			}
+			if row.next == "origin" {
+				envelope["value"] = "42"
+			}
+			payload, err := json.Marshal(envelope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.client.Set(ctx, op.view.dataKey(row.name), payload, time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if flags, used, err := d.VerifyCacheEpochVersions(read, []string{row.name}, []uint64{ticket}); !used || err != nil || !slices.Equal(flags, []bool{row.match}) {
+				t.Fatalf("header verification: %v %t %v; want %t", flags, used, err, row.match)
+			}
+		})
 	}
 }

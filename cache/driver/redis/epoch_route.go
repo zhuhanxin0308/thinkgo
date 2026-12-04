@@ -163,21 +163,37 @@ func readRedisAtomicValue(ctx context.Context, tx *redis.Tx, physical string, ro
 	return value, err == nil, err
 }
 
+// Normal writes put generation immediately after the marker; rollback marshals
+// a decoded map whose optional encoding sorts before generation. Inspect
+// only the bounded header through the following field name, not the entire
+// envelope. The receipt stays textual to preserve full uint64 precision.
 const redisVerifyEpochVersions = `
 if redis.call("HGET",KEYS[1],"epoch") ~= ARGV[1] then return 0 end
+local marker='{"__thinkgo_cache_envelope":"thinkgo-cache-value-v1",'
+local maxHeader=#marker+#'"encoding":"integer:json-number-wide","generation":"18446744073709551615","origin":'
+local function preciseIntegerEncoding(encoding)
+	return encoding == "integer:int" or encoding == "integer:int64"
+	    or encoding == "integer:uint" or encoding == "integer:uint64"
+	    or encoding == "integer:json-number" or encoding == "integer:json-number-wide"
+end
 local matches={}
 for i=2,#KEYS do
-	local prefix=ARGV[i]
-	local header=redis.call("GETRANGE",KEYS[i],0,string.len(prefix)-1)
-	if header == prefix then matches[i-1]=1 else matches[i-1]=0 end
+	local header=redis.call("GETRANGE",KEYS[i],0,maxHeader-1)
+	local ticket=nil
+	if string.sub(header,1,#marker) == marker then
+		local fields=string.sub(header,#marker+1)
+		ticket=string.match(fields,'^"generation":"(%d+)",')
+		if not ticket then
+			local encoding, restored, nextField=string.match(fields,'^"encoding":"(integer:[a-z0-9%-]+)","generation":"(%d+)","([a-z]+)":')
+			if (nextField == "origin" or nextField == "value") and preciseIntegerEncoding(encoding) then
+				ticket=restored
+			end
+		end
+	end
+	if ticket == ARGV[i] then matches[i-1]=1 else matches[i-1]=0 end
 end
 return matches
 `
-
-// The facade emits this versioned envelope in stdlib struct-field order.
-// A short header read checks the unique commit receipt without returning a
-// second copy of the payload. An unknown record format is a mismatch.
-const epochEnvelopeTicketHeader = `{"__thinkgo_cache_envelope":"thinkgo-cache-value-v1","generation":"`
 
 func (c *Redis) VerifyCacheEpochVersions(parent context.Context, keys []string, versions []uint64) (versionsResult []bool, used bool, resultErr error) {
 	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
@@ -197,7 +213,7 @@ func (c *Redis) VerifyCacheEpochVersions(parent context.Context, keys []string, 
 		args := []any{op.view.id}
 		for j := i; j < end; j++ {
 			physical = append(physical, op.view.dataKey(keys[j]))
-			args = append(args, epochEnvelopeTicketHeader+strconv.FormatUint(versions[j], 10)+`",`)
+			args = append(args, strconv.FormatUint(versions[j], 10))
 		}
 		reply, err := c.client.Eval(ctx, redisVerifyEpochVersions, physical, args...).Result()
 		if err != nil {
