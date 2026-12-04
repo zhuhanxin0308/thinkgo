@@ -20,6 +20,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/apppath"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/operational"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/probe"
 	"github.com/zhuhanxin0308/thinkgo/v3/migration"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 	"github.com/zhuhanxin0308/thinkgo/v3/telemetry"
@@ -193,27 +194,21 @@ func (auditor *Auditor) runCheckWithDeadline(ctx context.Context, app *framework
 	if err := ctx.Err(); err != nil {
 		return Result{Name: checkName, Level: LevelFail, Message: "部署检查超时或上下文已取消"}
 	}
-	select {
-	case auditor.executionSlots <- struct{}{}:
-		// 获取执行槽后才启动 goroutine，避免上下文已取消时创建无效后台任务。
-	default:
-		return Result{Name: checkName, Level: LevelBusy, Message: "执行槽已满，本项未运行；请在容量恢复后重试"}
-	}
-	resultChannel := make(chan Result, 1)
-	go func() {
-		result := Result{Name: checkName, Level: LevelFail, Message: "部署检查在返回结果前退出"}
-		defer func() { <-auditor.executionSlots; resultChannel <- result }()
-		result = cleanup.Catch(func() Result {
+	aborted := Result{Name: checkName, Level: LevelFail, Message: "部署检查在返回结果前退出"}
+	result, outcome := probe.TryRun(ctx, auditor.executionSlots, aborted, func() Result {
+		return cleanup.Catch(func() Result {
 			return normalizeCheckResult(checkName, check.Run(ctx, app))
 		}, func(value any) Result {
 			return Result{Name: checkName, Level: LevelFail, Message: fmt.Sprintf("检查 panic: %v", value)}
 		})
-	}()
-	select {
-	case result := <-resultChannel:
-		return result
-	case <-ctx.Done():
+	})
+	switch outcome {
+	case probe.Busy:
+		return Result{Name: checkName, Level: LevelBusy, Message: "执行槽已满，本项未运行；请在容量恢复后重试"}
+	case probe.Canceled:
 		return Result{Name: checkName, Level: LevelFail, Message: "部署检查超时或上下文已取消"}
+	default:
+		return result
 	}
 }
 
