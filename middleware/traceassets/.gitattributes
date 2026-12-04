@@ -1,0 +1,3 @@
+# Preserve the response bytes when Git checks out the embedded assets.
+*.css text eol=lf
+*.js text eol=lf

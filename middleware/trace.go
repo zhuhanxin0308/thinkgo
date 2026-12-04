@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -40,96 +41,11 @@ const (
 	traceScriptPath     = "/__thinkgo_debug__/trace.js"
 )
 
-const traceStylesheetContent = `
-#tg-debug-bar { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; line-height: 1.5; color: #333; }
-#tg-debug-bar * { box-sizing: border-box; }
-#tg-bar-toggle { position: fixed; bottom: 0; right: 20px; background: #333; color: #fff; padding: 5px 10px; border-radius: 4px 4px 0 0; cursor: pointer; z-index: 999999; font-weight: bold; font-size: 12px; box-shadow: 0 -2px 5px rgba(0,0,0,0.1); }
-#tg-bar-container { position: fixed; bottom: 0; left: 0; right: 0; height: 300px; background: #fff; border-top: 1px solid #ccc; z-index: 999998; display: none; flex-direction: column; box-shadow: 0 -5px 20px rgba(0,0,0,0.1); }
-#tg-bar-header { display: flex; background: #f5f5f5; border-bottom: 1px solid #ddd; height: 36px; align-items: center; padding: 0 10px; }
-.tg-tab { padding: 0 15px; height: 36px; line-height: 36px; cursor: pointer; border-right: 1px solid #e0e0e0; color: #666; transition: all 0.2s; }
-.tg-tab:hover, .tg-tab.active { background: #fff; color: #42b983; font-weight: 600; }
-.tg-tab-logo { font-weight: bold; color: #333; margin-right: 10px; border: none; }
-.tg-tab-close { margin-left: auto; border: none; font-size: 18px; padding: 0 10px; }
-#tg-bar-content { flex: 1; overflow: auto; padding: 0; position: relative; }
-.tg-panel { display: none; padding: 15px; }
-.tg-panel.active { display: block; }
-.tg-table { width: 100%; border-collapse: collapse; }
-.tg-table th, .tg-table td { text-align: left; padding: 8px; border-bottom: 1px solid #eee; vertical-align: top; }
-.tg-table th { background: #f9f9f9; color: #888; font-weight: 600; }
-.tg-badge { display: inline-block; padding: 2px 6px; border-radius: 3px; font-size: 11px; color: #fff; }
-.tg-badge-info { background: #2196F3; }
-.tg-badge-error { background: #F44336; }
-#tg-debug-bar pre { margin: 0; white-space: pre-wrap; word-break: break-all; }
-`
+//go:embed traceassets/trace.css
+var traceStylesheetContent string
 
-const traceScriptContent = `
-window.TgDebug = window.TgDebug || {
-	toggle: function() {
-		var container = document.getElementById('tg-bar-container');
-		var toggle = document.getElementById('tg-bar-toggle');
-		if (!container || !toggle) {
-			return;
-		}
-		if (container.style.display === 'flex') {
-			container.style.display = 'none';
-			toggle.style.display = 'block';
-			toggle.setAttribute('aria-expanded', 'false');
-		} else {
-			container.style.display = 'flex';
-			toggle.style.display = 'none';
-			toggle.setAttribute('aria-expanded', 'true');
-		}
-	},
-	tab: function(el, name) {
-		if (!el || el.classList.contains('tg-tab-close') || el.classList.contains('tg-tab-logo')) {
-			return;
-		}
-
-		var tabs = document.querySelectorAll('.tg-tab');
-		tabs.forEach(function(tab) { tab.classList.remove('active'); });
-		el.classList.add('active');
-
-		var panels = document.querySelectorAll('.tg-panel');
-		panels.forEach(function(panel) { panel.classList.remove('active'); });
-
-		var panel = document.getElementById('tg-panel-' + name);
-		if (panel) {
-			panel.classList.add('active');
-		}
-	}
-};
-(function() {
-	var bar = document.getElementById('tg-debug-bar');
-	function bindAction(element, action) {
-		element.addEventListener('click', action);
-		element.addEventListener('keydown', function(event) {
-			if (event.key === 'Enter' || event.key === ' ') {
-				event.preventDefault();
-				action();
-			}
-		});
-	}
-	if (bar) {
-		bar.querySelectorAll('[data-tg-action="toggle"]').forEach(function(element) {
-			bindAction(element, function() { window.TgDebug.toggle(); });
-		});
-		bar.querySelectorAll('[data-tg-panel]').forEach(function(element) {
-			bindAction(element, function() { window.TgDebug.tab(element, element.getAttribute('data-tg-panel')); });
-		});
-	}
-	var data = document.getElementById('tg-trace-data');
-	if (data) {
-		try {
-			var info = JSON.parse(data.textContent);
-			console.group('ThinkGo Trace');
-			console.log(info);
-			console.groupEnd();
-		} catch (error) {
-			console.warn('ThinkGo Trace data could not be decoded');
-		}
-	}
-})();
-`
+//go:embed traceassets/trace.js
+var traceScriptContent string
 
 // Handle 处理请求并在 HTML 响应中注入调试面板。
 // 面板内容全部在服务端完成转义，避免把未转义数据再交给前端 innerHTML 渲染。
