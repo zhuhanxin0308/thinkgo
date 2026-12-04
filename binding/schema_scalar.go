@@ -44,9 +44,51 @@ func (compiler *nodeCompiler) addressChangesEncoding(typ reflect.Type) bool {
 	return sensitive
 }
 
+// 值接收者的文本编码不依赖响应位置的可寻址性。仅在递归契约检查通过后
+// 投影，以保留原有的递归限制和请求方向的对象绑定及默认值检查。
+func (compiler *nodeCompiler) projectResponseValueTextStructs() {
+	const (
+		visiting = iota + 1
+		finite
+		recursive
+	)
+	state := make(map[*node]int)
+	var containsCycle func(*node) bool
+	containsCycle = func(plan *node) bool {
+		if plan == nil || state[plan] == finite {
+			return false
+		}
+		if state[plan] == visiting || state[plan] == recursive {
+			return true
+		}
+		state[plan] = visiting
+		if containsCycle(plan.elem) {
+			state[plan] = recursive
+			return true
+		}
+		for _, item := range plan.fields {
+			if containsCycle(item.node) {
+				state[plan] = recursive
+				return true
+			}
+		}
+		state[plan] = finite
+		return false
+	}
+	for _, plan := range compiler.nodes {
+		if responseValueTextStruct(plan) && !containsCycle(plan) {
+			plan.schemaText = true
+		}
+	}
+}
+
+func responseValueTextStruct(plan *node) bool {
+	return plan.typ.Kind() == reflect.Struct && !plan.optional && !plan.text && plan.typ.Implements(reflect.TypeFor[encoding.TextMarshaler]())
+}
+
 func (plan *node) binarySchema() bool { return plan.binary && plan.elem == nil }
 
-// 默认值先用请求规则绑定一次。类型图完整后，将含有自定义标量的默认值按其响应位置编码，
+// 默认值先用请求规则绑定一次。类型图完整后，将含有自定义编码的默认值按其响应位置编码，
 // 保留复合值内的字段及容器语义，避免为推导契约再次调用业务解码器。
 func (compiler *nodeCompiler) projectResponseDefaults() error {
 	for _, plan := range compiler.nodes {
@@ -57,7 +99,7 @@ func (compiler *nodeCompiler) projectResponseDefaults() error {
 			}
 			value := *item.defaultProbe
 			item.defaultProbe = nil
-			if !hasResponseScalarCodec(item.node, make(map[*node]bool)) {
+			if !hasResponseProjectedCodec(item.node, make(map[*node]bool)) {
 				continue
 			}
 			if item.node.addressable {
@@ -73,16 +115,17 @@ func (compiler *nodeCompiler) projectResponseDefaults() error {
 	return nil
 }
 
-func hasResponseScalarCodec(plan *node, seen map[*node]bool) bool {
+func hasResponseProjectedCodec(plan *node, seen map[*node]bool) bool {
 	if plan == nil || seen[plan] {
 		return false
 	}
 	seen[plan] = true
-	if scalarJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) || hasResponseScalarCodec(plan.elem, seen) {
+	if scalarJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) ||
+		plan.schemaText && responseValueTextStruct(plan) || hasResponseProjectedCodec(plan.elem, seen) {
 		return true
 	}
 	for _, item := range plan.fields {
-		if hasResponseScalarCodec(item.node, seen) {
+		if hasResponseProjectedCodec(item.node, seen) {
 			return true
 		}
 	}
