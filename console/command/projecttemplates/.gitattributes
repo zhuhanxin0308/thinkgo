@@ -1,0 +1,2 @@
+# Keep embedded scaffold source bytes identical on Windows checkouts.
+*.go.tmpl text eol=lf

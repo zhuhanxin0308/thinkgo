@@ -1,0 +1,13 @@
+//go:build thinkgo_runtime
+
+package main
+
+import (
+    "%[1]s/cmd/think/commandautoload"
+)
+
+// init 只在需要业务装配的命令宿主中注册应用。
+func init() {
+    registerBusiness = registerApplications
+    projectCommands = commandautoload.Commands()
+}
