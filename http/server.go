@@ -2,19 +2,16 @@ package http
 
 import (
 	stdcontext "context"
-	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	stdlog "log"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +19,7 @@ import (
 
 	"github.com/quic-go/quic-go/http3"
 	"github.com/zhuhanxin0308/thinkgo/v3"
+	"github.com/zhuhanxin0308/thinkgo/v3/http/internal/serversocket"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -365,54 +363,11 @@ func runHTTPServersContext(
 }
 
 func listenConfiguredServerSockets(address string, config serverConf) (net.Listener, net.PacketConn, error) {
-	tcp, udp, err := listenServerSockets(address, config.EnableHTTP3)
-	if err == nil || !config.EnableHTTP3 || config.Port != 0 {
-		return tcp, udp, err
-	}
-	var listenErr *net.OpError
-	if !errors.As(err, &listenErr) || listenErr.Net != "udp" {
-		return nil, nil, err
-	}
-	return retryDynamicHTTP3Sockets(config.Host, err)
-}
-
-func listenServerSockets(address string, enableHTTP3 bool) (net.Listener, net.PacketConn, error) {
-	tcp, err := net.Listen("tcp", address)
-	if err != nil {
-		return nil, nil, fmt.Errorf("HTTP 服务异常退出: TCP 监听失败: %w", err)
-	}
-	if !enableHTTP3 {
-		return tcp, nil, nil
-	}
-	udp, err := net.ListenPacket("udp", tcp.Addr().String())
-	if err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("HTTP/3 服务异常退出: UDP 监听失败: %w", err), tcp.Close())
-	}
-	return tcp, udp, nil
-}
-
-// retryDynamicHTTP3Sockets 在系统分配的 TCP 端口无法绑定 UDP 时，从
-// IANA 动态端口范围选取候选，避开两个协议连续分配到对方保留区间的情形。
-func retryDynamicHTTP3Sockets(host string, lastErr error) (net.Listener, net.PacketConn, error) {
-	const (
-		firstDynamicPort = 49152
-		lastDynamicPort  = 65535
-		maxAttempts      = 16
-	)
-	portCount := big.NewInt(lastDynamicPort - firstDynamicPort + 1)
-	for range maxAttempts {
-		offset, err := rand.Int(rand.Reader, portCount)
-		if err != nil {
-			return nil, nil, errors.Join(lastErr, fmt.Errorf("选择 HTTP/3 动态端口失败: %w", err))
-		}
-		port := firstDynamicPort + int(offset.Int64())
-		tcp, udp, err := listenServerSockets(net.JoinHostPort(host, strconv.Itoa(port)), true)
-		if err == nil {
-			return tcp, udp, nil
-		}
-		lastErr = err
-	}
-	return nil, nil, lastErr
+	return serversocket.Listen(address, serversocket.Options{
+		Host:        config.Host,
+		HTTP3:       config.EnableHTTP3,
+		DynamicPort: config.Port == 0,
+	})
 }
 
 func validateServerTLS(serverConfig serverConf) error {
