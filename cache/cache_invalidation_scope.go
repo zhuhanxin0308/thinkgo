@@ -164,11 +164,7 @@ func scopeWatermarks(raw interface{}, found bool) (map[string]interface{}, error
 
 func (c *Cache) beginPrefixInvalidation(ctx context.Context, driver Driver, prefix string) (uint64, error) {
 	if prefix == "" {
-		generation, err := c.beginFenceInvalidationContext(ctx, driver)
-		if err != nil {
-			return 0, err
-		}
-		return generation, c.compactScopesAtFence(ctx, driver, generation)
+		return c.beginFenceInvalidationContext(ctx, driver)
 	}
 	generation, err := c.nextFenceGenerationContext(ctx, driver)
 	if err != nil {
@@ -226,6 +222,9 @@ func (c *Cache) compactScopeBucketAtFence(ctx context.Context, driver Driver, ke
 			if generation <= fence {
 				delete(watermarks, scope)
 			}
+		}
+		if len(watermarks) == 0 {
+			return nil, true, nil
 		}
 		return boundedScopeWatermarks(watermarks)
 	})
@@ -409,11 +408,16 @@ func (c *Cache) clearAtFence(ctx context.Context, driver Driver, prefix string) 
 	if err != nil {
 		return err
 	}
-	return clearer.ClearPrefixIfContext(ctx, prefix, nil, func(raw interface{}) (bool, error) {
+	err = clearer.ClearPrefixIfContext(ctx, prefix, nil, func(raw interface{}) (bool, error) {
 		_, generation, _, err := decodeCacheValueAtOrigin(raw)
 		if err != nil {
 			return false, errors.Join(ErrCorruptCacheEnvelope, err)
 		}
 		return generation <= fence, nil
 	})
+	if err != nil || prefix != "" {
+		return err
+	}
+	// 物理扫描完成后才回收精确与前缀水位；失败时保留重试所需的证据。
+	return c.compactScopesAtFence(ctx, driver, fence)
 }

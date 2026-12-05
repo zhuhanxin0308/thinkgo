@@ -12,6 +12,10 @@ func scalarJSONKind(kind reflect.Kind) bool {
 	return kind >= reflect.Bool && kind <= reflect.Float64 && kind != reflect.Uintptr || kind == reflect.String
 }
 
+func collectionJSONKind(kind reflect.Kind) bool {
+	return kind == reflect.Slice || kind == reflect.Array || kind == reflect.Map
+}
+
 func hasScalarTextEncoder(typ reflect.Type) bool {
 	return typ.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || hasTextAppender(typ)
 }
@@ -24,13 +28,15 @@ func (compiler *nodeCompiler) addressChangesEncoding(typ reflect.Type) bool {
 	}
 	sensitive := false
 	switch {
-	case scalarJSONKind(typ.Kind()) || typ.Kind() == reflect.Slice:
+	case scalarJSONKind(typ.Kind()) || collectionJSONKind(typ.Kind()):
 		pointer := reflect.PointerTo(typ)
 		sensitive = !hasScalarTextEncoder(typ) && hasScalarTextEncoder(pointer) ||
 			!hasTextAppender(typ) && hasTextAppender(pointer) ||
 			!hasStreamJSONEncoder(typ) && hasStreamJSONEncoder(pointer)
-	case typ.Kind() == reflect.Array:
-		sensitive = compiler.addressChangesEncoding(typ.Elem())
+		// 定长数组同时继承父值的可寻址性，并将其传给元素。
+		if typ.Kind() == reflect.Array && !sensitive {
+			sensitive = compiler.addressChangesEncoding(typ.Elem())
+		}
 	case typ.Kind() == reflect.Struct && !reflect.PointerTo(typ).Implements(optionalInterface):
 		for field := range typ.Fields() {
 			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
@@ -122,7 +128,7 @@ func hasResponseProjectedCodec(plan *node, seen map[*node]bool) bool {
 		return false
 	}
 	seen[plan] = true
-	if (scalarJSONKind(plan.typ.Kind()) || plan.typ.Kind() == reflect.Slice) && (plan.text || plan.schemaText) ||
+	if (scalarJSONKind(plan.typ.Kind()) || collectionJSONKind(plan.typ.Kind())) && (plan.text || plan.schemaText) ||
 		plan.wireTextStruct || hasResponseProjectedCodec(plan.elem, seen) {
 		return true
 	}

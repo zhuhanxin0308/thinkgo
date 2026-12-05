@@ -375,8 +375,17 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 	result["x-thinkgo-validation"] = item.rules
 	rules, _ := validate.DescribeRules(item.rules)
 	kind := builder.validationKind(underlyingNode(item.node))
+	// 相同关键字通过 allOf 取交集。按规则和上下界的声明顺序追加，
+	// 不经无序 map，使相同契约的导出内容及 ETag 可重现。
+	addConstraint := func(key string, value any) {
+		if _, exists := result[key]; exists {
+			entries, _ := result["allOf"].([]any)
+			result["allOf"] = append(entries, map[string]any{key: value})
+		} else {
+			result[key] = value
+		}
+	}
 	for _, rule := range rules {
-		constraint := make(map[string]any)
 		switch rule.Name {
 		case "length":
 			keys := []string{"minLength", "maxLength"}
@@ -389,23 +398,26 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 			if kind != reflect.String && kind != reflect.Slice && kind != reflect.Array && kind != reflect.Map {
 				continue
 			}
-			constraint[keys[0]], _ = strconv.Atoi(rule.Arguments[0])
-			constraint[keys[1]], _ = strconv.Atoi(rule.Arguments[len(rule.Arguments)-1])
+			lower, _ := strconv.Atoi(rule.Arguments[0])
+			upper, _ := strconv.Atoi(rule.Arguments[len(rule.Arguments)-1])
+			addConstraint(keys[0], lower)
+			addConstraint(keys[1], upper)
 		case "min", "max", "gt", "lt", "egt", "elt", "between":
 			if kind < reflect.Int || kind > reflect.Float64 {
 				continue
 			}
 			switch rule.Name {
 			case "min", "egt":
-				constraint["minimum"] = jsonRuleNumber(rule.Parameter)
+				addConstraint("minimum", jsonRuleNumber(rule.Parameter))
 			case "max", "elt":
-				constraint["maximum"] = jsonRuleNumber(rule.Parameter)
+				addConstraint("maximum", jsonRuleNumber(rule.Parameter))
 			case "gt":
-				constraint["exclusiveMinimum"] = jsonRuleNumber(rule.Parameter)
+				addConstraint("exclusiveMinimum", jsonRuleNumber(rule.Parameter))
 			case "lt":
-				constraint["exclusiveMaximum"] = jsonRuleNumber(rule.Parameter)
+				addConstraint("exclusiveMaximum", jsonRuleNumber(rule.Parameter))
 			case "between":
-				constraint["minimum"], constraint["maximum"] = jsonRuleNumber(rule.Arguments[0]), jsonRuleNumber(rule.Arguments[1])
+				addConstraint("minimum", jsonRuleNumber(rule.Arguments[0]))
+				addConstraint("maximum", jsonRuleNumber(rule.Arguments[1]))
 			}
 		case "in":
 			// 数值集合规则使用原始十进制文本比较，不能无损转换为 JSON Schema 的数值相等。
@@ -423,25 +435,17 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 				}
 			}
 			if len(values) == len(rule.Arguments) {
-				constraint["enum"] = values
-			}
-		}
-		for key, value := range constraint {
-			if _, exists := result[key]; exists {
-				entries, _ := result["allOf"].([]any)
-				result["allOf"] = append(entries, map[string]any{key: value})
-			} else {
-				result[key] = value
+				addConstraint("enum", values)
 			}
 		}
 	}
 	return quotedSchema(result, item)
 }
 
-// 自定义切片编码无法保证绑定时的长度、枚举等规则仍适用于响应值。
+// 自定义集合编码无法保证绑定时的长度、枚举等规则仍适用于响应值。
 // 保留原始规则扩展及 required 的非空约束，不为另一种表示推断规则。
 func (builder *schemaBuilder) validationKind(plan *node) reflect.Kind {
-	if builder.output && plan.typ.Kind() == reflect.Slice && (plan.text || plan.schemaText) {
+	if builder.output && collectionJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) {
 		return reflect.Invalid
 	}
 	if plan.binarySchema() || plan.schemaText {

@@ -30,3 +30,29 @@ func TestStreamSliceMethodOnlyRejectsEffectiveReceiver(t *testing.T) {
 		}
 	}
 }
+
+type streamingMap map[string]int
+
+func (*streamingMap) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteToken(jsontext.Int(7))
+}
+
+type streamingArray [1]int
+
+func (*streamingArray) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteToken(jsontext.Int(7))
+}
+
+func TestStreamMapArrayOnlyRejectEffectiveReceiver(t *testing.T) {
+	input := reflect.TypeFor[Input]()
+	for _, typ := range []reflect.Type{reflect.TypeFor[streamingMap](), reflect.TypeFor[map[string]streamingArray](), reflect.TypeFor[[1]streamingMap]()} {
+		if _, _, err := Operation(input, typ, "collection", http.StatusOK); err != nil {
+			t.Errorf("%s: %v", typ, err)
+		}
+	}
+	for _, typ := range []reflect.Type{reflect.TypeFor[*streamingMap](), reflect.TypeFor[[]streamingArray](), reflect.TypeFor[*[1]streamingMap]()} {
+		if _, _, err := Operation(input, typ, "collection", http.StatusOK); !errors.Is(err, ErrDefinition) {
+			t.Errorf("%s: %v", typ, err)
+		}
+	}
+}

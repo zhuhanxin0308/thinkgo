@@ -45,8 +45,8 @@ func lookupModelScanColumn(row map[string]any, column string, projection bool, o
 
 // normalizeOracleModelRecordRow 为 Oracle 连接上嵌入 *Model 的活动记录补齐由大写列返回的逻辑列键，
 // 非 Oracle 方言直接返回原始行，避免大小写敏感别名绕过缺失主键守卫。
-func normalizeOracleModelRecordRow(mq *ModelQuery, metadata modelMetadata, raw map[string]any) map[string]any {
-	if raw == nil || !mq.isOracleDialect() || metadata.modelPath == nil {
+func normalizeOracleModelRecordRow(mq *ModelQuery, metadata modelMetadata, raw map[string]any, oracleDialect bool) map[string]any {
+	if raw == nil || !oracleDialect {
 		return raw
 	}
 	var normalized map[string]any

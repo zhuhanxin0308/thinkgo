@@ -69,6 +69,17 @@ func liveScopedRedis(tb testing.TB) (*Cache, *Cache) {
 	return managers[0], managers[1]
 }
 
+// TestLiveRedisFlushDropsCoveredPhysicalScopes checks the namespace's real metadata, not just logical misses.
+func TestLiveRedisFlushDropsCoveredPhysicalScopes(t *testing.T) {
+	manager, _ := liveScopedRedis(t)
+	driver, release, err := manager.driver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	assertCoveredScopeCleanup(t, manager, driver)
+}
+
 // TestLiveRedisScopedInvalidation 验证实际 Redis namespace、标签失效、旧写者读取边界以及 Flush 保留活动锁。
 func TestLiveRedisScopedInvalidation(t *testing.T) {
 	t.Run("stored-ticket", func(t *testing.T) {
