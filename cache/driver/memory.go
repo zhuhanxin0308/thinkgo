@@ -26,7 +26,7 @@ type Memory struct {
 	locks       map[string]memoryLock
 	order       *list.List
 	maxEntries  int
-	budget      *MemoryBudget
+	budget      *memoryBudgetPolicy
 	budgetBytes uint64
 	// Serializes strict snapshot allocations, including callback input and output.
 	snapshotLock sync.Mutex
@@ -94,7 +94,7 @@ func (c *Memory) Get(key string) (interface{}, bool, error) {
 		return nil, false, err
 	}
 	if c.budget != nil {
-		cloned, _, err := budgetSnapshot(value, c.budget.MaxValueBytes)
+		cloned, _, err := c.budget.snapshot(value)
 		return cloned, err == nil, err
 	}
 	cloned, err := cloneMemoryValue(value)

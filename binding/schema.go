@@ -344,11 +344,8 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 	}
 	if ruleRequired(item.rules) {
 		result["not"] = map[string]any{"type": "null"}
-		kind := underlyingNode(item.node).typ.Kind()
+		kind := builder.validationKind(underlyingNode(item.node))
 		nonEmpty := make(map[string]any)
-		if underlyingNode(item.node).binarySchema() || underlyingNode(item.node).schemaText {
-			kind = reflect.String
-		}
 		switch kind {
 		case reflect.String:
 			if !underlyingNode(item.node).number {
@@ -377,13 +374,7 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 	}
 	result["x-thinkgo-validation"] = item.rules
 	rules, _ := validate.DescribeRules(item.rules)
-	kind := underlyingNode(item.node).typ.Kind()
-	if underlyingNode(item.node).number {
-		kind = reflect.Float64
-	}
-	if underlyingNode(item.node).binarySchema() || underlyingNode(item.node).schemaText {
-		kind = reflect.String
-	}
+	kind := builder.validationKind(underlyingNode(item.node))
 	for _, rule := range rules {
 		constraint := make(map[string]any)
 		switch rule.Name {
@@ -445,6 +436,21 @@ func (builder *schemaBuilder) fieldSchemaWithDocumentation(item field, docs Type
 		}
 	}
 	return quotedSchema(result, item)
+}
+
+// 自定义切片编码无法保证绑定时的长度、枚举等规则仍适用于响应值。
+// 保留原始规则扩展及 required 的非空约束，不为另一种表示推断规则。
+func (builder *schemaBuilder) validationKind(plan *node) reflect.Kind {
+	if builder.output && plan.typ.Kind() == reflect.Slice && (plan.text || plan.schemaText) {
+		return reflect.Invalid
+	}
+	if plan.binarySchema() || plan.schemaText {
+		return reflect.String
+	}
+	if plan.number {
+		return reflect.Float64
+	}
+	return plan.typ.Kind()
 }
 
 // 输入已经由验证器判定为有限十进制。这里只修正 JSON 的书写形式，保留有效数字和指数。

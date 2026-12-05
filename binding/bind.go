@@ -292,7 +292,7 @@ func (state *bindState) assign(plan *node, target reflect.Value, raw any, path s
 		state.assign(plan.elem, target.Elem(), raw, path, depth+1)
 		return
 	}
-	if plan.binary {
+	if plan.binary && !plan.text {
 		text, ok := raw.(string)
 		if !ok {
 			state.fail(path, "type", "字节字段必须是 base64 字符串")

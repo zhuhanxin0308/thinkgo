@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
@@ -99,9 +100,10 @@ type appLifecycle struct {
 	state                  ApplicationState
 	running                bool
 	runLeases              uint32
-	admissionClosed        bool
-	closeOnce              sync.Once
-	closeErr               error
+	// 在生命周期锁内封闭准入；请求任务只读取此标志，无需争用该锁。
+	admissionClosed atomic.Bool
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // RunLease 表示应用运行资源的一个持有者。
@@ -136,7 +138,7 @@ func (app *App) lockStartupTransition() error {
 // initializeLocked 执行初始化主体；调用方必须持有应用转换锁。
 func (app *App) initializeLocked() error {
 	app.lifecycle.lock.Lock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		app.lifecycle.lock.Unlock()
 		return ErrApplicationClosed
 	}
@@ -193,7 +195,7 @@ func (app *App) State() ApplicationState {
 
 // currentStateLocked 在子应用已有启动或租约操作收尾时，仍对外保持已封闭的准入状态。
 func (lifecycle *appLifecycle) currentStateLocked() ApplicationState {
-	if lifecycle.admissionClosed && lifecycle.state != ApplicationStateClosing && lifecycle.state != ApplicationStateClosed {
+	if lifecycle.admissionClosed.Load() && lifecycle.state != ApplicationStateClosing && lifecycle.state != ApplicationStateClosed {
 		return ApplicationStateDraining
 	}
 	if lifecycle.state == ApplicationStateInvalid {
@@ -273,7 +275,7 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	}
 	defer app.lifecycle.transitionLock.Unlock()
 	app.lifecycle.lock.Lock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		app.lifecycle.lock.Unlock()
 		return nil, ErrApplicationClosed
 	}
@@ -290,7 +292,7 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	defer app.serviceMutationMu.Unlock()
 	app.lifecycle.lock.Lock()
 	defer app.lifecycle.lock.Unlock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		return nil, ErrApplicationClosed
 	}
 	if app.lifecycle.state == ApplicationStateFailed {
@@ -383,7 +385,7 @@ func (app *App) closeInternal() error {
 	app.lifecycle.lock.Lock()
 	running := app.lifecycle.running
 	if !running {
-		app.lifecycle.admissionClosed = true
+		app.lifecycle.admissionClosed.Store(true)
 	}
 	app.lifecycle.lock.Unlock()
 	app.lifecycle.transitionLock.Unlock()

@@ -24,7 +24,7 @@ func (compiler *nodeCompiler) addressChangesEncoding(typ reflect.Type) bool {
 	}
 	sensitive := false
 	switch {
-	case scalarJSONKind(typ.Kind()):
+	case scalarJSONKind(typ.Kind()) || typ.Kind() == reflect.Slice:
 		pointer := reflect.PointerTo(typ)
 		sensitive = !hasScalarTextEncoder(typ) && hasScalarTextEncoder(pointer) ||
 			!hasTextAppender(typ) && hasTextAppender(pointer) ||
@@ -88,7 +88,7 @@ func responseValueTextStruct(plan *node) bool {
 		plan.typ.Implements(reflect.TypeFor[encoding.TextMarshaler]()) && !hasStreamJSONEncoder(reflect.PointerTo(plan.typ))
 }
 
-func (plan *node) binarySchema() bool { return plan.binary && plan.elem == nil }
+func (plan *node) binarySchema() bool { return plan.binary && plan.elem == nil && !plan.schemaText }
 
 // 默认值先用请求规则绑定一次。类型图完整后，将含有自定义编码的默认值按其响应位置编码，
 // 保留复合值内的字段及容器语义，避免为推导契约再次调用业务解码器。
@@ -122,7 +122,7 @@ func hasResponseProjectedCodec(plan *node, seen map[*node]bool) bool {
 		return false
 	}
 	seen[plan] = true
-	if scalarJSONKind(plan.typ.Kind()) && (plan.text || plan.schemaText) ||
+	if (scalarJSONKind(plan.typ.Kind()) || plan.typ.Kind() == reflect.Slice) && (plan.text || plan.schemaText) ||
 		plan.wireTextStruct || hasResponseProjectedCodec(plan.elem, seen) {
 		return true
 	}

@@ -79,7 +79,7 @@ func (c *Memory) updateAtomicExpiryLocked(key string, ttl time.Duration, update 
 	if found {
 		if c.budget != nil {
 			var err error
-			current, _, err = budgetSnapshot(stored.value, c.budget.MaxValueBytes)
+			current, _, err = c.budget.snapshot(stored.value)
 			if err != nil {
 				return err
 			}
