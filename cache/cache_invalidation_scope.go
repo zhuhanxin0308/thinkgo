@@ -67,9 +67,27 @@ func boundedScopeWatermarks(watermarks map[string]interface{}) (interface{}, boo
 
 // beginKeyInvalidation 只发布实际被删除键的水位，商品失效不会误伤会话等其他业务键。
 func (c *Cache) beginKeyInvalidation(ctx context.Context, driver Driver, keys []string) (uint64, error) {
+	// 非 epoch 单键删除先观察已存信封。领票后才看到的较新值可能是正常并发写入。
+	var commit, origin uint64
+	if len(keys) == 1 && getEpochIdentity(ctx, driver) == "" {
+		raw, found, err := getCacheValueContext(ctx, driver, keys[0])
+		if err != nil {
+			return 0, err
+		}
+		if found {
+			_, commit, origin, _, err = decodeCacheValueFence(raw)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	generation, err := c.nextFenceGenerationContext(ctx, driver)
 	if err != nil {
 		return 0, err
+	}
+	// 有效的新提交身份不改变旧来源。只有此前观察到的重号票、或不晚于来源的票，不能发起删除。
+	if generation <= origin || generation == commit {
+		return 0, ErrCacheLockLost
 	}
 	if err := c.publishKeyInvalidation(ctx, driver, keys, generation, tagMutationLease{}); err != nil {
 		return 0, err
@@ -83,6 +101,14 @@ func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys 
 		if used, err := backend.PublishEpochKeyInvalidation(ctx, keys, generation, lease.key, lease.owner); used || err != nil {
 			return err
 		}
+	}
+	// 普通单键发布仅写一个桶，容量或格式错误均可由同一次原子更新拒绝。
+	// 多键发布仍先检查全部桶；显式租约及 epoch 驱动保持原有路径。
+	if len(keys) == 1 && lease.owner == "" && getEpochIdentity(ctx, driver) == "" {
+		bucket := c.keyInvalidationBucketKey(keyInvalidationBucket(keys[0]))
+		return atomicUpdateCacheValueContext(ctx, driver, bucket, 0, func(raw interface{}, found bool) (interface{}, bool, error) {
+			return keyScopeWatermarks(raw, found, keys, generation)
+		})
 	}
 	groups := [cacheInvalidationBuckets][]string{}
 	for _, key := range keys {
@@ -130,8 +156,13 @@ func keyScopeWatermarks(raw interface{}, found bool, keys []string, generation u
 	}
 	for _, key := range keys {
 		scope := keyInvalidationScope(key)
-		current, _ := parseFenceGenerationValue(watermarks[scope])
+		prior, exists := watermarks[scope]
+		current, _ := parseFenceGenerationValue(prior)
 		if current < generation {
+			// 只按真正新增的范围扣额度；一旦不可接受，不再为剩余键构造必弃的摘要和条目。
+			if !exists && len(watermarks) >= maxCacheInvalidationScopes {
+				return nil, false, ErrCacheInvalidationCapacity
+			}
 			watermarks[scope] = strconv.FormatUint(generation, 10)
 		}
 	}
