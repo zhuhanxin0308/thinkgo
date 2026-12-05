@@ -2,6 +2,17 @@
 
 框架的 `openapi` 包使用完整的 OpenAPI 3.1 数据模型和校验器。注册表要求每个操作具有唯一 `operationId` 和至少一个响应，首次导出后冻结，调用方在注册后修改原始结构不会改变最终文档。
 
+## 绑定的对外契约
+
+使用类型化路由时，`binding` 的字段来源、名称、缺省值、必填和可空语义，以及实际 JSON 响应形状，都是客户端可依赖的公开契约。请求和响应不一定同形，例如字段可以只实现文本解码或只实现文本编码。调整推导逻辑时，应同时核对真实请求/响应和生成的文档；文档与既有运行行为不一致时，应说明哪一边作了修正。
+
+仓库用代表性的 PATCH 操作保存一份完整导出快照：`openapi/testdata/typed-binding-contract.golden.json`。它覆盖路径、请求头、查询列表、Optional、默认值、校验、字符串编码的大整数和标准错误响应，但不代替其他运行时用例。默认测试只读。只有确认对外差异是预期行为后，才显式更新并审查改动：
+
+```bash
+go test ./openapi -run '^TestTypedBindingContractGolden$' -args -update-binding-contract
+git diff -- openapi/testdata/typed-binding-contract.golden.json
+```
+
 ## 一次注册处理器与契约
 
 ### 从普通 Go 注释生成

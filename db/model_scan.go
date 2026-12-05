@@ -34,8 +34,10 @@ func (mq *ModelQuery) Find(target any) (bool, error) {
 	if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
 		return false, err
 	}
-	if err := mq.bindScannedRecord(candidate, destination, normalizeOracleModelRecordRow(mq, metadata, raw)); err != nil {
-		return false, err
+	if metadata.modelPath != nil {
+		if err := mq.bindScannedRecord(candidate, destination, normalizeOracleModelRecordRow(mq, metadata, raw, oracleDialect)); err != nil {
+			return false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -95,10 +97,10 @@ func (mq *ModelQuery) scanModelRows(ctx context.Context, sliceType reflect.Type,
 		if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
 			return reflect.Value{}, fmt.Errorf("第 %d 条模型结果映射失败: %w", index+1, err)
 		}
-		if err := mq.bindScannedRecord(candidate, record, normalizeOracleModelRecordRow(mq, metadata, rawRows[index])); err != nil {
-			return reflect.Value{}, fmt.Errorf("第 %d 条模型记录绑定失败: %w", index+1, err)
-		}
 		if metadata.modelPath != nil {
+			if err := mq.bindScannedRecord(candidate, record, normalizeOracleModelRecordRow(mq, metadata, rawRows[index], oracleDialect)); err != nil {
+				return reflect.Value{}, fmt.Errorf("第 %d 条模型记录绑定失败: %w", index+1, err)
+			}
 			record.Set(candidate.value)
 		}
 	}

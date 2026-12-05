@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -87,15 +88,19 @@ func (mq *ModelQuery) selectRecordRows(bindRecord bool) ([]map[string]any, []map
 // prepareRecordRows 在关联和获取器执行前隔离可保存记录的原值，并完成整批驱动值的校验。
 func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) ([]map[string]any, []map[string]any, error) {
 	transformed := len(mq.relations) > 0 || mq.model.hasGetters()
-	raw := rows
-	if (bindRecord && transformed) || !reusableModelRows(rows) {
-		var err error
+	var raw []map[string]any
+	var err error
+	if bindRecord && transformed {
+		// 获取器和关联可能修改每一行，活动记录需要保存所有原始行。
 		raw, err = cloneDatabaseRows(rows)
-		if err != nil {
-			return nil, nil, err
-		}
-	} else if !transformed {
-		return rows, rows, nil
+	} else {
+		raw, err = snapshotCustomModelRows(rows)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !transformed {
+		return rows, raw, nil
 	}
 	if len(mq.relations) > 0 {
 		rows = separateRelationParents(rows)
@@ -109,13 +114,26 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) 
 	return rows, raw, nil
 }
 
-func reusableModelRows(rows []map[string]any) bool {
-	for _, row := range rows {
-		if !reusableModelRow(row) {
-			return false
+// snapshotCustomModelRows 保留原生行；仅在遇到需校验的自定义行时复制行索引及相应的原值。
+func snapshotCustomModelRows(rows []map[string]any) ([]map[string]any, error) {
+	var raw []map[string]any
+	for i, row := range rows {
+		if reusableModelRow(row) {
+			continue
 		}
+		snapshot, err := cloneDatabaseMap(row)
+		if err != nil {
+			return nil, err
+		}
+		if raw == nil {
+			raw = slices.Clone(rows)
+		}
+		raw[i] = snapshot
 	}
-	return true
+	if raw == nil {
+		return rows, nil
+	}
+	return raw, nil
 }
 
 // reusableModelRow 仅复用驱动的标准标量。扫描到目标和绑定记录身份时仍会隔离字节切片。
