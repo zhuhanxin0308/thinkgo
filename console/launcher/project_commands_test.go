@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,47 +192,86 @@ func TestProjectCommandCancellationStopsExecution(t *testing.T) {
 	writeProjectCommandFixture(t, base, "app/register.go", projectRegistrationSource)
 	writeProjectCommandFixture(t, base, "app/index/command/wait.go", `package command
 import (
+    "io"
+    "net"
     "os"
-    "time"
     "github.com/zhuhanxin0308/thinkgo/v3/console"
 )
 type Wait struct { console.Command }
 func (c *Wait) Configure() { c.Signature = "audit:wait"; c.Description = "等待取消" }
 func (*Wait) Execute(*console.Input, *console.Output) error {
-    if err := os.WriteFile("started", []byte("started"), 0600); err != nil { return err }
-    time.Sleep(500 * time.Millisecond)
-    return os.WriteFile("finished", []byte("finished"), 0600)
+    conn, err := net.Dial("tcp4", os.Getenv("THINKGO_TEST_WAIT_ADDR"))
+    if err != nil { return err }
+    defer conn.Close()
+    if _, err := conn.Write([]byte("R")); err != nil { return err }
+    var permission [1]byte
+    if _, err := io.ReadFull(conn, permission[:]); err != nil { return err }
+    if permission[0] != 'G' { return io.ErrUnexpectedEOF }
+    if err := os.WriteFile("finished", []byte("finished"), 0600); err != nil { return err }
+    _, err = conn.Write([]byte("F"))
+    return err
 }
 `)
 	temporary := t.TempDir()
 	t.Setenv("TMP", temporary)
 	t.Setenv("TEMP", temporary)
 	t.Setenv("TMPDIR", temporary)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	finished := make(chan error, 1)
-	go func() { finished <- Run(ctx, base, []string{"audit:wait"}, io.Discard, io.Discard, nil) }()
-	deadline := time.After(90 * time.Second)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-finished:
-			t.Fatalf("业务启动前提前退出: %v", err)
-		case <-deadline:
-			t.Fatal("业务宿主没有启动")
-		case <-ticker.C:
-			if _, err := os.Stat(filepath.Join(base, "started")); err == nil {
-				cancel()
-				goto canceled
-			}
+	// The child cannot finish on its own: it announces readiness and then waits
+	// for a byte on a private loopback connection owned by this test.
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(90 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("THINKGO_TEST_WAIT_ADDR", listener.Addr().String())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = Run(ctx, base, []string{"audit:wait"}, io.Discard, io.Discard, nil)
+		_ = listener.Close() // Unblock Accept on an early build/launch error.
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		if t.Failed() {
+			t.Logf("host: %v", runErr)
 		}
+	})
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("业务宿主未就绪: %v", err)
 	}
-canceled:
-	if err := <-finished; !errors.Is(err, context.Canceled) {
-		t.Fatalf("取消错误未传播: %v", err)
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(600 * time.Millisecond)
+	var state [1]byte
+	if _, err := io.ReadFull(conn, state[:]); err != nil || state[0] != 'R' {
+		t.Fatalf("业务宿主未确认就绪: %q %v", state, err)
+	}
+	cancel()
+	select {
+	case <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("取消错误未传播: %v", runErr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("业务宿主未响应取消")
+	}
+	// Only a surviving child can accept the permit, write its side effect,
+	// and acknowledge it. A killed host closes the connection even on slow CI.
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = conn.Write([]byte("G")) // A closed peer may reject this write immediately.
+	if n, err := conn.Read(state[:]); n != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) {
+		t.Fatalf("已取消宿主仍活动或未确认断开: n=%d 状态=%q err=%v", n, state, err)
+	}
 	if _, err := os.Stat(filepath.Join(base, "finished")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("取消后业务进程继续执行: %v", err)
 	}
