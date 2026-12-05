@@ -14,7 +14,10 @@ import (
 )
 
 // Debug 设置应用调试模式并返回当前 App，对应 ThinkPHP App::debug。
-// 不传参数时默认开启调试模式。
+// 不传参数时默认开启调试模式。请在应用初始化前调用，以便启动时应用到调试收集器和 Trace。
+//
+// 初始化后，调用 Debug 仍可改变 IsDebug 的返回值，但不会重新配置已装配的 Trace
+// 或修改其正在使用的调试收集器，不能用作统一的运行期开关。
 func (app *App) Debug(debug ...bool) *App {
 	if app == nil {
 		return nil
