@@ -2,6 +2,8 @@ package driver
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"reflect"
 	"testing"
 	"time"
@@ -85,5 +87,79 @@ func TestStrictMemoryConfiguredTimeLocationAdmission(t *testing.T) {
 	}
 	if err = defaultMemory.Set("x", at, 0); !errors.Is(err, ErrUnsupportedMemoryValue) {
 		t.Fatalf("default was widened: %v", err)
+	}
+}
+
+func TestDefaultMemoryBudgetAcceptsLocalNow(t *testing.T) {
+	now := time.Now()
+	size := uint64(reflect.TypeFor[time.Time]().Size())
+	budget := MemoryBudget{MaxEntries: 1, MaxLocks: 1, MaxValueBytes: size, MaxBytes: size + memoryEntryCharge + 1}
+	m, err := NewMemoryWithBudget(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Set("t", now, 0); err != nil {
+		t.Fatalf("exact-size local timestamp: %v", err)
+	}
+	if v, ok, err := m.Get("t"); err != nil || !ok || v != now {
+		t.Fatalf("lost location or monotonic reading: %#v, %v, %v", v, ok, err)
+	}
+	onlyUTC, err := NewMemoryWithBudgetInLocation(budget, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = onlyUTC.Set("t", now.UTC(), 0); err != nil {
+		t.Fatalf("canonical UTC rejected: %v", err)
+	}
+	if now != now.UTC() {
+		if err = onlyUTC.Set("t", now, 0); !errors.Is(err, ErrUnsupportedMemoryValue) {
+			t.Fatalf("nil location admitted noncanonical time: %v", err)
+		}
+	}
+	budget.MaxValueBytes--
+	m, err = NewMemoryWithBudget(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Set("t", now, 0); !errors.Is(err, ErrMemoryValueTooLarge) {
+		t.Fatalf("undersized budget: %v", err)
+	}
+}
+
+func TestDefaultMemoryBudgetDoesNotFollowTimeLocalReplacement(t *testing.T) {
+	// Isolate the process-wide setting from other tests.
+	const child = "THINKGO_TEST_REPLACE_BUDGET_TIME_LOCAL"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDefaultMemoryBudgetDoesNotFollowTimeLocalReplacement$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated test: %v\n%s", err, out)
+		}
+		return
+	}
+	budget := MemoryBudget{MaxEntries: 4, MaxLocks: 1, MaxValueBytes: 512, MaxBytes: 4096}
+	original := time.Now()
+	makeStore := func() *Memory {
+		m, err := NewMemoryWithBudget(budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	first := makeStore()
+	oldLocal := time.Local
+	time.Local = time.FixedZone("replaced", 19800)
+	defer func() { time.Local = oldLocal }()
+	newNow := time.Now()
+	for _, m := range []*Memory{first, makeStore()} {
+		if err := m.Set("key", original, 0); err != nil {
+			t.Fatalf("rejected original location after replacement: %v", err)
+		}
+		if err := m.Set("key", newNow, 0); !errors.Is(err, ErrUnsupportedMemoryValue) {
+			t.Fatalf("admitted replacement: %v", err)
+		}
+		if got, ok, err := m.Get("key"); err != nil || !ok || got != original {
+			t.Fatalf("original lost: %v, %v, %v", got, ok, err)
+		}
 	}
 }

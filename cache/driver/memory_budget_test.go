@@ -135,7 +135,7 @@ func TestMemoryBudgetRejectsUnaccountableGraphsBeforeCommit(t *testing.T) {
 	}
 	unsupported := []interface{}{
 		make(chan int), (func())(nil), unsafe.Pointer(&integer), uintptr(1),
-		hidden{value: "hidden"}, time.Now(), map[*int]int{&integer: 1}, map[interface{}]int{1: 1}, map[float64]int{1: 1}, map[complex128]int{1: 1},
+		hidden{value: "hidden"}, time.Now().In(time.FixedZone("foreign", 0)), map[*int]int{&integer: 1}, map[interface{}]int{1: 1}, map[float64]int{1: 1}, map[complex128]int{1: 1},
 	}
 	m := testBudgetMemory(t, 2, 2048, 4096, 2)
 	if err := m.Set("existing", "keep", 0); err != nil {

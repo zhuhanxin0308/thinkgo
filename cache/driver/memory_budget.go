@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"weak"
 )
 
 var (
@@ -26,10 +27,18 @@ type MemoryBudget struct {
 	MaxLocks      int
 }
 
+// Take the process location identity once; never admit new locations simply
+// because another cache was created or the application reassigned time.Local.
+// Importing this package alone must not keep an application location alive.
+var initialMemoryLocation = weak.Make(time.Local)
+
 // NewMemoryWithBudget creates a strict cache without changing the legacy FIFO
-// constructors. Unsupported graphs fail before being retained or copied.
+// constructors. It accepts canonical UTC times and the process-local location
+// at package initialization, so ordinary time.Now values round-trip unchanged.
+// The single shared configuration location is not charged to individual entries.
+// For canonical UTC only use NewMemoryWithBudgetInLocation(budget, nil).
 func NewMemoryWithBudget(budget MemoryBudget) (*Memory, error) {
-	return NewMemoryWithBudgetInLocation(budget, nil)
+	return NewMemoryWithBudgetInLocation(budget, initialMemoryLocation.Value())
 }
 
 // NewMemoryWithBudgetInLocation also admits time.Time values pointing to loc.
@@ -37,7 +46,7 @@ func NewMemoryWithBudget(budget MemoryBudget) (*Memory, error) {
 // lifetime, outside per-entry charges. It compares location identity, not zone
 // names or offsets; no value can add another location. Pass time.Local to
 // preserve ordinary time.Now values (including their monotonic reading), or
-// nil for the standard canonical-UTC-only policy.
+// nil for a canonical-UTC-only policy.
 func NewMemoryWithBudgetInLocation(budget MemoryBudget, loc *time.Location) (*Memory, error) {
 	if budget.MaxEntries <= 0 || budget.MaxLocks <= 0 || budget.MaxValueBytes == 0 || budget.MaxBytes < budget.MaxValueBytes {
 		return nil, ErrInvalidMemoryBudget
