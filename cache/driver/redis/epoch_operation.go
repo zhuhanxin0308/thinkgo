@@ -110,7 +110,7 @@ func (c *Redis) beginEpochOperation(ctx context.Context, scope string, write boo
 }
 
 // BeginCacheEpochOperation is the facade's optional operation capability.
-// There is no user-facing Redis setting for the experimental path yet.
+// Only the explicitly configured isolated-v2 layout pins an epoch here.
 func (c *Redis) BeginCacheEpochOperation(ctx context.Context, scope string, write bool) (operation context.Context, end func(), resultErr error) {
 	defer func() { resultErr = c.cacheLeaseError(ctx, resultErr) }()
 	if c == nil || !c.epochProfile {
