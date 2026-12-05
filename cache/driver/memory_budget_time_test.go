@@ -25,10 +25,10 @@ func TestStrictMemoryCanonicalUTCTime(t *testing.T) {
 		}
 	}
 	size := uint64(reflect.TypeFor[time.Time]().Size())
-	if _, charge, err := budgetSnapshot(now, size); err != nil || charge != size {
+	if _, charge, err := testMemoryBudget(size).snapshot(now); err != nil || charge != size {
 		t.Fatalf("static charge: %d %v", charge, err)
 	}
-	if _, _, err := budgetSnapshot(now, size-1); !errors.Is(err, ErrMemoryValueTooLarge) {
+	if _, _, err := testMemoryBudget(size - 1).snapshot(now); !errors.Is(err, ErrMemoryValueTooLarge) {
 		t.Fatalf("undersized budget: %v", err)
 	}
 	// Equal instants need not be equal values: a custom zone, even at UTC+0,
@@ -43,5 +43,47 @@ func TestStrictMemoryCanonicalUTCTime(t *testing.T) {
 	}
 	if got, found, err := m.Get("event"); err != nil || !found || !reflect.DeepEqual(got, map[string]any{"event": now}) {
 		t.Fatalf("failed admission replaced existing value: %v %v %v", got, found, err)
+	}
+}
+
+func TestStrictMemoryConfiguredTimeLocationAdmission(t *testing.T) {
+	const offset = 8 * 60 * 60
+	trusted := time.FixedZone("Department", offset)
+	other := time.FixedZone("Department", offset)
+	at := time.Date(2026, 12, 5, 12, 34, 56, 789, trusted)
+	size := uint64(reflect.TypeFor[time.Time]().Size())
+	budget := MemoryBudget{MaxEntries: 4, MaxLocks: 1, MaxValueBytes: size, MaxBytes: size + memoryEntryCharge + 1}
+	m, err := NewMemoryWithBudgetInLocation(budget, trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Set("x", at, 0); err != nil {
+		t.Fatalf("exact budget: %v", err)
+	}
+	if err := m.Update("x", 0, func(v any, ok bool) (any, bool, error) {
+		if !ok || v != at {
+			t.Fatalf("atomic read: %v, %v", v, ok)
+		}
+		return at.In(other), false, nil
+	}); !errors.Is(err, ErrUnsupportedMemoryValue) {
+		t.Fatalf("admitted equal-name different zone: %v", err)
+	}
+	if v, ok, err := m.Get("x"); err != nil || !ok || v != at {
+		t.Fatalf("failed write lost timestamp: %v, %v, %v", v, ok, err)
+	}
+	budget.MaxValueBytes--
+	m, err = NewMemoryWithBudgetInLocation(budget, trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Set("x", at, 0); !errors.Is(err, ErrMemoryValueTooLarge) {
+		t.Fatalf("undersized time budget: %v", err)
+	}
+	defaultMemory, err := NewMemoryWithBudget(MemoryBudget{MaxEntries: 4, MaxLocks: 1, MaxValueBytes: 4096, MaxBytes: 8192})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = defaultMemory.Set("x", at, 0); !errors.Is(err, ErrUnsupportedMemoryValue) {
+		t.Fatalf("default was widened: %v", err)
 	}
 }

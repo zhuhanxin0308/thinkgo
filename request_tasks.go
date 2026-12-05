@@ -33,7 +33,9 @@ type requestTaskRegistry struct {
 	mu       sync.Mutex
 	snapshot RequestTasksSnapshot
 	idle     chan struct{}
-	budgets  map[time.Duration]int
+	// 以每批首个在途任务的预算为基准；仅其他预算需要计数，均由 mu 保护。
+	primaryBudget time.Duration
+	extraBudgets  map[time.Duration]int
 }
 
 // RequestTask 绑定请求执行和真实收尾的同一租约。复制句柄后调用 Release 也只归还一次。
@@ -64,10 +66,7 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 	registry := &app.lifecycle.tasks
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	app.lifecycle.lock.Lock()
-	closed := app.lifecycle.admissionClosed
-	app.lifecycle.lock.Unlock()
-	if closed {
+	if app.lifecycle.admissionClosed.Load() {
 		registry.snapshot.Rejected++
 		return nil, ErrApplicationClosed
 	}
@@ -79,10 +78,14 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 		registry.snapshot.Rejected++
 		return nil, ErrRequestTaskCapacity
 	}
-	if registry.budgets == nil {
-		registry.budgets = make(map[time.Duration]int)
+	if registry.snapshot.Active == 0 {
+		registry.primaryBudget = timeout
+	} else if timeout != registry.primaryBudget {
+		if registry.extraBudgets == nil {
+			registry.extraBudgets = make(map[time.Duration]int)
+		}
+		registry.extraBudgets[timeout]++
 	}
-	registry.budgets[timeout]++
 	registry.snapshot.Active++
 	if operational {
 		registry.snapshot.Operational++
@@ -106,9 +109,12 @@ func (task *RequestTask) Release() {
 		registry.mu.Lock()
 		defer registry.mu.Unlock()
 		registry.snapshot.Active--
-		registry.budgets[task.timeout]--
-		if registry.budgets[task.timeout] == 0 {
-			delete(registry.budgets, task.timeout)
+		if task.timeout != registry.primaryBudget {
+			if n := registry.extraBudgets[task.timeout]; n == 1 {
+				delete(registry.extraBudgets, task.timeout)
+			} else {
+				registry.extraBudgets[task.timeout] = n - 1
+			}
 		}
 		if task.operational {
 			registry.snapshot.Operational--
@@ -193,13 +199,16 @@ func (app *App) drainRequestTasksForClose() error {
 		registry := &candidate.lifecycle.tasks
 		registry.mu.Lock()
 		candidate.lifecycle.lock.Lock()
-		candidate.lifecycle.admissionClosed = true
+		candidate.lifecycle.admissionClosed.Store(true)
 		candidate.lifecycle.lock.Unlock()
 		// 只采集仍在途的租约预算，避免最后接纳或历史任务支配关闭窗口。
-		for budget := range registry.budgets {
-			if budget > timeout {
-				timeout = budget
-			}
+		primaryActive := registry.snapshot.Active
+		for budget, count := range registry.extraBudgets {
+			primaryActive -= count
+			timeout = max(timeout, budget)
+		}
+		if primaryActive > 0 {
+			timeout = max(timeout, registry.primaryBudget)
 		}
 		registry.mu.Unlock()
 	}

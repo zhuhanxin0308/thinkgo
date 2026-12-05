@@ -159,7 +159,7 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 	}
 	result.text = typ.Kind() != reflect.Pointer && reflect.PointerTo(typ).Implements(textUnmarshalerInterface)
 	result.schemaText = result.text
-	if compiler.output && scalarJSONKind(typ.Kind()) {
+	if compiler.output && (scalarJSONKind(typ.Kind()) || typ.Kind() == reflect.Slice) {
 		receiver := typ
 		if addressable {
 			receiver = reflect.PointerTo(typ)
@@ -169,7 +169,13 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 		}
 		result.schemaText = hasScalarTextEncoder(receiver)
 	}
-	if result.text || result.schemaText {
+	// 切片的请求和响应形状可以不同。保留元素计划，供未使用文本的方向
+	// 描述数组或绑定字段默认值；双向文本编码则不必展开元素。
+	if compiler.output && typ.Kind() == reflect.Slice {
+		if result.text && result.schemaText {
+			return result, nil
+		}
+	} else if result.text || result.schemaText {
 		return result, nil
 	}
 	if typ.Kind() == reflect.Slice && typ.Elem().Kind() == reflect.Uint8 {
