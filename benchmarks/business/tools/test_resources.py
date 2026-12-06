@@ -1,6 +1,7 @@
 """资源证据测试覆盖共享子进程、读取失败、进程变化和真实psutil采样。"""
 
 import contextlib
+import math
 import os
 import time
 import types
@@ -19,6 +20,8 @@ class FakeProcess:
         self.rss = rss
         self.pss = pss
         self.created = time.time() - 100 if created is None else created
+        age = time.time() - self.created
+        self.start_ticks = math.ceil((time.clock_gettime(time.CLOCK_BOOTTIME) - age) * os.sysconf("SC_CLK_TCK"))
         self.descendants = []
         self.denied = {}
 
@@ -68,6 +71,16 @@ def process_lookup(processes):
 
 
 class ResourceTests(unittest.TestCase):
+    def setUp(self):
+        read_start = resources._process_start_ticks
+
+        def start_ticks(process):
+            if isinstance(process, FakeProcess):
+                return process.value("start_ticks", process.start_ticks)
+            return read_start(process)
+
+        self.enterContext(mock.patch.object(resources, "_process_start_ticks", side_effect=start_ticks))
+
     def test_existing_process_cpu_delta_and_shared_descendants_are_counted_once(self):
         parent = FakeProcess(101, cpu=10, rss=100, pss=80)
         child = FakeProcess(102, cpu=4, rss=80, pss=40)
@@ -143,6 +156,7 @@ class ResourceTests(unittest.TestCase):
         with mock.patch.object(resources.psutil, "Process", return_value=process):
             sampler = resources.Sampler({"application": [502]}, 60).start()
             process.created += 10
+            process.start_ticks += 10 * os.sysconf("SC_CLK_TCK")
             report = sampler.stop()
         self.assertFalse(report["groups"]["application"]["cpu_complete"])
         self.assertEqual(report["groups"]["application"]["missing_samples"], 1)

@@ -67,5 +67,36 @@ class ResourceClockTests(unittest.TestCase):
         self.assertIn("ProcessDisappeared", {error["error"] for error in group["errors"]})
 
 
+class KernelProcessIdentityTests(unittest.TestCase):
+    # 进程名允许空格、右括号和非 UTF-8 字节；启动计数仍必须正确解析。
+    STAT = b"901 (worker ) name \xff) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 12345 99"
+
+    def test_kernel_identity_handles_arbitrary_process_names(self):
+        with mock.patch.object(resources.pathlib.Path, "read_bytes", return_value=self.STAT):
+            self.assertEqual(resources._process_start_ticks(FakeProcess(901)), 12345)
+
+    def test_malformed_or_mismatched_kernel_identity_is_rejected(self):
+        for raw in (b"", b"901 worker S 1", b"901 (worker) S 1", self.STAT.replace(b"901", b"902", 1),
+                    self.STAT.replace(b"12345", b"-1"), self.STAT.replace(b"12345", b"unknown")):
+            with self.subTest(raw=raw), mock.patch.object(resources.pathlib.Path, "read_bytes", return_value=raw):
+                with self.assertRaises(OSError):
+                    resources._process_start_ticks(FakeProcess(901))
+
+    def test_identity_change_during_snapshot_invalidates_resource_evidence(self):
+        with mock.patch.object(resources, "_process_start_ticks", side_effect=[12345, 12346]):
+            row = resources._process_snapshot(FakeProcess(901))
+        self.assertIsNone(row["start_ticks"])
+        self.assertIn("ProcessIdentityChanged", {error["error"] for error in row["errors"]})
+
+    def test_failed_identity_read_leaves_metrics_unknown(self):
+        process = FakeProcess(901)
+        with mock.patch.object(resources.psutil, "Process", return_value=process), \
+                mock.patch.object(resources, "_process_start_ticks", side_effect=PermissionError):
+            group = resources.Sampler({"application": [901]}, 60).start().stop()["groups"]["application"]
+        self.assertFalse(group["cpu_complete"])
+        self.assertIsNone(group["peak_pss_bytes"])
+        self.assertEqual(group["missing_samples"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
