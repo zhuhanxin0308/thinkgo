@@ -57,6 +57,16 @@ class ResourceClockTests(unittest.TestCase):
         self.assertEqual(group["missing_samples"], 1)
         self.assertIn("RootPIDReused", {error["error"] for error in group["errors"]})
 
+    def test_preexisting_child_does_not_gain_historical_cpu_after_clock_step(self):
+        self.parent.descendants = []
+        sampler = resources.Sampler({"application": [self.parent.pid]}, 60).start()
+        self.child.created = sampler._started_wall + 3600
+        self.parent.descendants = [self.child]
+        self.parent.cpu += 1
+        group = sampler.stop()["groups"]["application"]
+        self.assertTrue(group["cpu_complete"])
+        self.assertEqual(group["cpu_seconds"], 1)
+
     def test_child_pid_reuse_does_not_merge_cpu_counters(self):
         sampler = resources.Sampler({"application": [self.parent.pid]}, 60).start()
         self.ticks[self.child.pid] += 1
@@ -96,6 +106,15 @@ class KernelProcessIdentityTests(unittest.TestCase):
         self.assertFalse(group["cpu_complete"])
         self.assertIsNone(group["peak_pss_bytes"])
         self.assertEqual(group["missing_samples"], 2)
+
+    def test_root_replaced_after_discovery_is_not_attributed_to_old_root(self):
+        process = FakeProcess(901)
+        sampler = resources.Sampler({"application": [901]}, 60)
+        sampler._started_monotonic = resources.time.monotonic()
+        with mock.patch.object(resources.psutil, "Process", return_value=process), \
+                mock.patch.object(resources, "_process_start_ticks", side_effect=[12345, 12346, 12346]):
+            sample = sampler._capture()
+        self.assertIn("RootPIDReused", {error["error"] for error in sample["groups"]["application"]["errors"]})
 
 
 if __name__ == "__main__":
