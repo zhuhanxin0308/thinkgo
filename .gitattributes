@@ -19,5 +19,5 @@ go.sum text eol=lf
 *.so binary
 *.dylib binary
 
-# 本批性能证据保留原始字节，避免自动换行转换破坏归档校验值。
-docs/benchmarks/2026-12-07-main/** -text
+# 本批性能证据保留原始字节与导出空白，避免格式化破坏归档校验值。
+docs/benchmarks/2026-12-07-main/** -text -whitespace
