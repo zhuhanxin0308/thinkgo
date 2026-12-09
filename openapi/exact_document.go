@@ -35,7 +35,7 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 	// 64 位上仅当已有浮点预筛命中时才可能发生计数损失；32 位还须识别能被浮点精确表示的宽计数。
 	counts := (needsExact || strconv.IntSize == 32) && containsExactCount(source)
 	if !needsExact && !counts {
-		return document.Validate(ctx, openapi3.EnableMultiError())
+		return validateNativeStructure(ctx, document)
 	}
 	plan := exactDocumentPlan{
 		ctx: ctx, source: source, seen: make(map[exactDocumentVisit]bool), counts: counts,
@@ -45,7 +45,7 @@ func validateOpenAPIDocument(ctx context.Context, encoded []byte) error {
 		return err
 	}
 	if !plan.precise {
-		return document.Validate(ctx, openapi3.EnableMultiError())
+		return validateNativeStructure(ctx, document)
 	}
 	plan.mute(true)
 	structure := document.Validate(ctx, openapi3.EnableMultiError())
@@ -103,13 +103,19 @@ func loadValidationDocument(ctx context.Context, encoded []byte, source map[stri
 		return nil, err
 	}
 	projection, changed := loadableOpenAPINumbers(projection)
+	original := encoded
 	if changed || len(counts) != 0 {
 		if encoded, err = json.Marshal(projection); err != nil {
 			return nil, err
 		}
 	}
 	if len(counts) == 0 {
-		return loader.LoadFromData(encoded)
+		document, err := loader.LoadFromData(encoded)
+		if err != nil {
+			return nil, err
+		}
+		snapshotRestorer{bounds: true}.restore(reflect.ValueOf(document).Elem(), source)
+		return document, nil
 	}
 	// 注册表输出 JSON。先恢复被投影的计数，再让同一加载器解析引用，引用到的子树也能读到原值。
 	var document openapi3.T
@@ -117,10 +123,15 @@ func loadValidationDocument(ctx context.Context, encoded []byte, source map[stri
 		// 复用加载器的 YAML 兼容解码与默认的无来源设置。两条路径都须先恢复计数，
 		// 否则引用的同级关键字触发浅复制时，会把临时下限写入独立的 Schema。
 		if _, err := yaml.Unmarshal(encoded, &document, yaml.DecodeOpts{DisableTimestamps: true}); err != nil {
+			// 结构错误的组合诊断逐字交还原生加载器；投影只改写计数与越界数字，
+			// 原始数据的结构错误与其一致，且保留原文的行号定位。
+			if _, nativeErr := loader.LoadFromData(original); nativeErr != nil {
+				return nil, nativeErr
+			}
 			return nil, fmt.Errorf("failed to unmarshal data: json error: %v, yaml error: %v", jsonErr, err)
 		}
 	}
-	snapshotRestorer{counts: counts}.restore(reflect.ValueOf(&document).Elem(), source)
+	snapshotRestorer{counts: counts, bounds: true}.restore(reflect.ValueOf(&document).Elem(), source)
 	if err := loader.ResolveRefsIn(&document, nil); err != nil {
 		return nil, err
 	}
