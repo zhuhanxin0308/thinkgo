@@ -92,7 +92,7 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) 
 	var err error
 	if bindRecord && transformed {
 		// 获取器和关联可能修改每一行，活动记录需要保存所有原始行。
-		raw, err = cloneDatabaseRows(rows)
+		raw, err = snapshotTransformedModelRows(rows)
 	} else {
 		raw, err = snapshotCustomModelRows(rows)
 	}
@@ -112,6 +112,65 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) 
 		mq.model.applyGetters(row)
 	}
 	return rows, raw, nil
+}
+
+// snapshotTransformedModelRows keeps every original column: a getter may
+// change model configuration before binding, including which column is the
+// primary key. Native driver values do not need a reflective graph traversal.
+func snapshotTransformedModelRows(rows []map[string]any) ([]map[string]any, error) {
+	if rows == nil {
+		return nil, nil
+	}
+	raw := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		if row == nil {
+			continue
+		}
+		if reusableModelRow(row) {
+			raw[i] = cloneNativeModelRow(row)
+			continue
+		}
+		var err error
+		raw[i], err = cloneDatabaseMap(row)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return raw, nil
+}
+
+// cloneNativeModelRow is only called for bounded, reusableModelRow values.
+// The sole mutable type is []byte. As in cloneDatabaseMap, equal byte views
+// share a copy, while different lengths are stored independently with cap=len.
+func cloneNativeModelRow(row map[string]any) map[string]any {
+	type byteView struct {
+		first *byte
+		len   int
+	}
+	out := make(map[string]any, len(row))
+	var copies map[byteView][]byte
+	for key, value := range row {
+		if data, ok := value.([]byte); ok && data != nil {
+			if len(data) == 0 {
+				out[key] = []byte{}
+				continue
+			}
+			view := byteView{first: &data[0], len: len(data)}
+			cloned, seen := copies[view]
+			if !seen {
+				cloned = make([]byte, len(data))
+				copy(cloned, data)
+				if copies == nil {
+					copies = make(map[byteView][]byte)
+				}
+				copies[view] = cloned
+			}
+			out[key] = cloned
+			continue
+		}
+		out[key] = value
+	}
+	return out
 }
 
 // snapshotCustomModelRows 保留原生行；仅在遇到需校验的自定义行时复制行索引及相应的原值。

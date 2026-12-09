@@ -270,7 +270,13 @@ func (compiler *nodeCompiler) compileFields(typ reflect.Type, root, addressable 
 		if spec.Anonymous && (spec.Type == reflect.TypeFor[Input]() || spec.Type == reflect.TypeFor[*Input]()) {
 			continue
 		}
-		jsonName := strings.Split(spec.Tag.Get("json"), ",")[0]
+		jsonTag := spec.Tag.Get("json")
+		// Response planning follows the JSON encoder, even for an
+		// ignored field that remains available as a named request source.
+		if compiler.output && jsonTag == "-" {
+			continue
+		}
+		jsonName := strings.Split(jsonTag, ",")[0]
 		if jsonName == "-" {
 			hasSource := false
 			for _, source := range []string{"path", "query", "header", "cookie", "form"} {
