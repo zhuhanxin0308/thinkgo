@@ -28,7 +28,11 @@ func (r *Router) Match(req *context.Request) (*Route, map[string]string, error) 
 	if err != nil || method == anyMethod {
 		return nil, nil, fmt.Errorf("%w: 请求方法 %q 非法", ErrInvalidRoute, req.Method())
 	}
-	host := normalizeRequestHost(req.Host())
+	// 域名路由和域名 MISS 共用冻结时确定的标记，普通路径不读取主机信息。
+	var host string
+	if r.hasDomains {
+		host = normalizeRequestHost(req.Host())
+	}
 
 	if matched, params := r.matchExplicit(method, requestParts, trailingSlash, host); matched != nil {
 		return matched, params, nil
@@ -282,6 +286,9 @@ func (r *Router) matchDynamic(method string, requestParts []string, trailingSlas
 	}
 	completeMatch := requireComplete || r.completeMatch
 	for _, exactDomain := range []bool{true, false} {
+		if exactDomain && host == "" {
+			continue
+		}
 		candidates := r.dynamicRoutes[method]
 		if r.dynamicIndex != nil {
 			candidates = r.dynamicIndex.candidatesWithOptions(method, host, requestParts, exactDomain, completeMatch)
@@ -500,12 +507,23 @@ func requestPathPartsWithOptions(req *context.Request, removeSlash bool) ([]stri
 		return nil, "", false, fmt.Errorf("%w: %w: 路径段超过 %d", ErrInvalidRequestPath, ErrRouteTooComplex, maxRouteSegments)
 	}
 	// Split 返回本次解析私有的切片；逐段验证后可在原位替换，不另分配结果切片。
+	escaped := strings.IndexByte(escapedPath, '%') >= 0
 	for index, escapedPart := range parts {
-		part, err := url.PathUnescape(escapedPart)
+		part := escapedPart
+		var err error
+		if escaped {
+			part, err = url.PathUnescape(escapedPart)
+		}
 		if err != nil || !validDecodedRoutePathPart(part) {
 			return nil, "", false, fmt.Errorf("%w: 路径段 %q 非法", ErrInvalidRequestPath, escapedPart)
 		}
 		parts[index] = part
+	}
+	if !escaped {
+		if removeSlash {
+			escapedPath = strings.TrimSuffix(escapedPath, "/")
+		}
+		return parts, escapedPath, trailingSlash, nil
 	}
 	normalized := "/" + strings.Join(parts, "/")
 	if trailingSlash {

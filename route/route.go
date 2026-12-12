@@ -133,6 +133,7 @@ type Router struct {
 	staticRoutes  map[string]map[string][]*Route
 	dynamicRoutes map[string][]*Route
 	dynamicIndex  *routeIndex
+	hasDomains    bool
 	namedRoutes   map[string]*Route
 	cachedNames   map[string]*Route
 	missRoute     *Route
@@ -636,6 +637,9 @@ func (r *Router) buildIndexesLocked() error {
 	staticRoutes := make(map[string]map[string][]*Route)
 	dynamicRoutes := make(map[string][]*Route)
 	for _, registered := range r.routes {
+		if registered.domain != "" {
+			r.hasDomains = true
+		}
 		parts, optionalCount, err := parseRoutePath(registered.path)
 		if err != nil {
 			return err
@@ -673,6 +677,9 @@ func (r *Router) buildIndexesLocked() error {
 	for _, miss := range r.missList {
 		if miss == nil || miss.removed {
 			continue
+		}
+		if miss.domain != "" {
+			r.hasDomains = true
 		}
 		if miss.missPrefix != "" {
 			parts, _, err := parseRoutePath(miss.missPrefix)
