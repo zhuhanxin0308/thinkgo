@@ -6,7 +6,7 @@
 
 ## 安装与创建项目
 
-需要 Go 1.27.4 或更新版本。该安全基线包含 [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) 的 `net/http` 修复；已有二进制需要使用修复版本重新构建并部署。将 Go 的可执行文件安装目录加入 PATH：
+当前主分支需要 Go 1.27.5 或更新版本。升级后请重新构建并部署已有二进制，以使用修复后的 HTTP 和 JSON 实现。将 Go 的可执行文件安装目录加入 PATH。
 
 ```bash
 go install github.com/zhuhanxin0308/thinkgo/v3/cmd/thinkgo@v3.0.6
