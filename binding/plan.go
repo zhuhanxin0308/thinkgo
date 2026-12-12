@@ -204,10 +204,13 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 		rules, names := make(map[string]string), make(map[string]bool)
 		// 字段声明在计划发布后保持只读；仅请求体和表单字段进入来源白名单。
 		result.knownFields = make(map[string]bool, len(fields))
+		if root && !compiler.output {
+			result.sources.Fields = &fwcontext.SourceFields{}
+		}
 		for _, item := range fields {
 			result.hasBody = result.hasBody || item.source == "body"
 			result.hasForm = result.hasForm || item.source == "form"
-			if root {
+			if projection := result.sources.Fields; projection != nil {
 				// 来源选择与字段计划一同发布，不在每次绑定时重复扫描声明。
 				switch item.source {
 				case "body":
@@ -216,10 +219,13 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 					result.sources.Form = true
 				case "query":
 					result.sources.Query = true
+					projection.Query = append(projection.Query, item.name)
 				case "header":
 					result.sources.Header = true
+					projection.Header = append(projection.Header, item.name)
 				case "cookie":
 					result.sources.Cookies = true
+					projection.Cookies = append(projection.Cookies, item.name)
 				}
 			}
 			if item.source == "body" || item.source == "form" {

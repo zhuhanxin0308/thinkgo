@@ -270,7 +270,9 @@ func (m *Model) applyGetters(row map[string]interface{}) map[string]interface{} 
 	return row
 }
 
-func (m *Model) hasGetters() bool {
+// HasGetters 判断读取时是否有依赖整行数据的获取器。获取器可以访问其他列，
+// 调用方无法确认其依赖列时，不应按输出结构体裁剪查询。
+func (m *Model) HasGetters() bool {
 	if m == nil {
 		return false
 	}

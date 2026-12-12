@@ -21,7 +21,7 @@
   "gateway_upstream_keepalive": 64,
   "build_provenance": {
     "require_for_nonmeasurement": false,
-    "go_version": "go1.27.4",
+    "go_version": "go1.27.5",
     "module": "github.com/zhuhanxin0308/thinkgo/benchmarks/business",
     "absent_settings": ["-race", "-cover", "-asan", "-msan"],
     "settings": {"-trimpath": "true", "CGO_ENABLED": "1", "GOAMD64": "v1", "GOOS": "linux", "GOARCH": "amd64"}

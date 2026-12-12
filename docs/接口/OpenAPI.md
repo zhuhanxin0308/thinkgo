@@ -110,17 +110,20 @@ type UserOutput struct {
 }
 
 err := openapi.Handle(router, registry, openapi.Operation{
-	Method:      http.MethodGet,
-	Path:        "/api/users/:id",
-	OperationID: "users.show",
-	Summary:     "查询用户",
-	Tags:        []string{"用户"},
+	Method:        http.MethodGet,
+	Path:          "/api/users/:id",
+	OperationID:   "users.show",
+	Summary:       "查询用户",
+	Tags:          []string{"用户"},
+	ErrorStatuses: []int{http.StatusNotFound},
 }, func(input ShowUserInput, service *UserService, request *framework.Request) (UserOutput, error) {
 	return service.Show(request.Context(), input.ID)
 })
 ```
 
 `router` 可使用 `*route.Router`、`*route.Group` 或现有 `app.Route()` 门面，分组前缀与中间件均保留。处理器支持具体数据返回、`(数据, error)`、`error` 和无返回值。`SuccessStatus` 默认按签名选择：数据返回为 200，空返回为 204；创建接口可设为 `http.StatusCreated`。数据统一编码为 JSON，包括字符串和空指针。错误继续进入框架异常处理，不会被成功状态码覆盖。
+
+用户详情查不到记录时，处理器应返回对应的 HTTP 异常。示例中的 `ErrorStatuses` 让文档也列出 404，沿用框架的 JSON 和纯文本错误格式。该字段只影响当前操作的文档，不改变错误处理方式。可填写 400 到 599 的状态码，重复声明合并，超出范围会导致注册失败。
 
 对可自动推导的非递归输出结构体，值类型若实现 `encoding.TextMarshaler`，生成的响应 Schema 描述 JSON 字符串，而不是结构体字段；这不改变请求绑定。结构体的 `required` 仍描述字段是否存在及非 null，不要求编码后的字符串非空；其他对象验证规则也不会自动转换成字符串约束。仅在指针接收者上声明的文本编码不属于此规则。自定义 `MarshalJSON` 输出保持原有自动推导限制；启用 JSON v2 时，包含 `MarshalJSONTo` 的结构体也不会应用此文本推导；通过 `Register` 显式登记的 Schema 以手写契约为准。
 

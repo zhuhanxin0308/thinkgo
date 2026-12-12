@@ -41,25 +41,30 @@ func (h *Http) invokeActionCall(callback reflect.Value, arguments []reflect.Valu
 	} else {
 		results = callback.Call(arguments)
 	}
-	if plan.ErrorOnly {
-		if err := reflectResultError(results[0]); err != nil {
-			return h.responseForRecoveredRequest(request, err)
-		}
-		return callbackEmptyResponse(successStatus)
-	}
-	if plan.ReturnsError {
-		if err := reflectResultError(results[len(results)-1]); err != nil {
-			return h.responseForRecoveredRequest(request, err)
-		}
+	var err error
+	if plan.ErrorOnly || plan.ReturnsError {
+		err = reflectResultError(results[len(results)-1])
 		results = results[:len(results)-1]
 	}
-	if len(results) == 0 {
+	var result reflect.Value
+	if len(results) != 0 {
+		result = results[0]
+	}
+	return h.actionResponse(result, err, request, successStatus, handlerName)
+}
+
+// 生成的动作和反射调用共用异常处理与响应转换，JSON 路由的成功状态只应用于成功出口。
+func (h *Http) actionResponse(result reflect.Value, err error, request *context.Request, successStatus int, handlerName string) *context.Response {
+	if err != nil {
+		return h.responseForRecoveredRequest(request, err)
+	}
+	if !result.IsValid() {
 		return callbackEmptyResponse(successStatus)
 	}
 	if successStatus != 0 {
-		return context.NewResponse().Code(successStatus).Json(results[0].Interface())
+		return context.NewResponse().Code(successStatus).Json(result.Interface())
 	}
-	response, err := h.toResponse(results[0])
+	response, err := h.toResponse(result)
 	if err != nil {
 		return h.dispatchInternalError(handlerName, err)
 	}

@@ -59,7 +59,7 @@ func (mq *ModelQuery) findRecordRow(bindRecord bool) (map[string]any, map[string
 	if err != nil || row == nil {
 		return nil, nil, err
 	}
-	transformed := len(mq.relations) > 0 || mq.model.hasGetters()
+	transformed := len(mq.relations) > 0 || mq.model.HasGetters()
 	raw := row
 	if (bindRecord && transformed) || !reusableModelRow(row) {
 		raw, err = cloneDatabaseMap(row)
@@ -87,7 +87,7 @@ func (mq *ModelQuery) selectRecordRows(bindRecord bool) ([]map[string]any, []map
 
 // prepareRecordRows 在关联和获取器执行前隔离可保存记录的原值，并完成整批驱动值的校验。
 func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) ([]map[string]any, []map[string]any, error) {
-	transformed := len(mq.relations) > 0 || mq.model.hasGetters()
+	transformed := len(mq.relations) > 0 || mq.model.HasGetters()
 	var raw []map[string]any
 	var err error
 	if bindRecord && transformed {

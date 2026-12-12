@@ -266,8 +266,12 @@ func (r *Request) SourcesFor(selection SourceSelection) (SelectedRequestSources,
 	if err := r.Parse(); err != nil {
 		return result, err
 	}
+	var fields SourceFields
+	if selection.Fields != nil {
+		fields = *selection.Fields
+	}
 	var err error
-	result.Query, err = r.selectedQueryValues(selection.Query)
+	result.Query, err = r.selectedQueryValues(selection.Query, fields.Query)
 	if err != nil {
 		return result, err
 	}
@@ -275,31 +279,32 @@ func (r *Request) SourcesFor(selection SourceSelection) (SelectedRequestSources,
 	if err != nil {
 		return result, err
 	}
-	state := r.thinkPHPState()
-	state.mu.RLock()
-	postConfigured := state.postSet
-	if selection.Header {
+	headers := r.raw.Header
+	var postConfigured, inputConfigured bool
+	if state := r.peekThinkPHPState(); state != nil {
+		state.mu.RLock()
+		postConfigured, inputConfigured = state.postSet, state.inputSet
 		if state.headerSet {
-			result.Header = state.headerValues.Clone()
+			headers = state.headerValues
+		}
+		if selection.Cookies && state.cookieSet {
+			result.Cookies = selectedSourceValues(state.cookieValues, fields.Cookies)
+		}
+		if inputConfigured {
+			result.HasBody = len(state.inputValue) > 0
+		}
+		state.mu.RUnlock()
+	}
+	if selection.Header {
+		if fields.Header == nil {
+			result.Header = headers.Clone()
 		} else {
-			result.Header = r.raw.Header.Clone()
+			result.Header = selectedStrings(headers, fields.Header, http.CanonicalHeaderKey)
 		}
 	}
-	if selection.Cookies {
-		if state.cookieSet {
-			result.Cookies = sourceValues(state.cookieValues)
-		} else {
-			result.Cookies = make(url.Values)
-			for _, cookie := range r.raw.Cookies() {
-				result.Cookies.Add(cookie.Name, cookie.Value)
-			}
-		}
+	if selection.Cookies && result.Cookies == nil {
+		result.Cookies = selectedCookies(r.raw, fields.Cookies)
 	}
-	inputConfigured := state.inputSet
-	if inputConfigured {
-		result.HasBody = len(state.inputValue) > 0
-	}
-	state.mu.RUnlock()
 	if !inputConfigured {
 		// Parse 已完成缓存或流式表单解析；空正文的回放流不能被误判为有实体。
 		result.HasBody = r.bodyCacheSize.Load() > 0 || errors.Is(r.originalBodyError(), ErrRequestBodyUnavailable)
@@ -328,7 +333,7 @@ func (r *Request) SourcesFor(selection SourceSelection) (SelectedRequestSources,
 		}
 	} else if isJSONMediaType(result.MediaType) {
 		if selection.Body {
-			result.Body = cloneRequestMap(r.jsonBody)
+			result.Body = cloneParsedObject(r.jsonBody)
 		} else {
 			result.BodyKeys = requestSourceKeys(r.jsonBody)
 		}

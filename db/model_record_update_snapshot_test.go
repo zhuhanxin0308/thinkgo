@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"runtime"
 	"testing"
 )
 
@@ -39,6 +40,48 @@ func newSnapshotUpdateRecord(tb testing.TB) (*recordUpdatePayload, *recordLifecy
 		tb.Fatalf("加载带 BLOB 的记录失败: found=%t err=%v", found, err)
 	}
 	return record, conn
+}
+
+func TestPartialRecordUpdateAvoidsUnselectedBlobCopy(t *testing.T) {
+	record, conn := newSnapshotUpdateRecord(t)
+	record.AutoTimestamp(false)
+	// 预热后取最小值，给其他分配留出半个 BLOB 的余量，仍能检出一次整段复制。
+	const allocationBudget = modelBlobBenchmarkSize / 2
+	saveName := func(name string) {
+		record.Name = name
+		if err := record.SaveFields("name"); err != nil {
+			t.Fatal(err)
+		}
+		if len(conn.lastData) != 1 || conn.lastData["name"] != name {
+			t.Fatal("局部更新没有只写入指定名称")
+		}
+	}
+	saveName("warmup")
+	var before, after runtime.MemStats
+	smallest := ^uint64(0)
+	for _, name := range []string{"first", "second", "third"} {
+		runtime.ReadMemStats(&before)
+		saveName(name)
+		runtime.ReadMemStats(&after)
+		smallest = min(smallest, after.TotalAlloc-before.TotalAlloc)
+	}
+	if smallest > allocationBudget {
+		t.Fatalf("只保存名称时分配了 %d 字节，未选 BLOB 长度为 %d", smallest, len(record.Payload))
+	}
+}
+
+func TestPartialRecordUpdateValidatesIdentityAndUnselectedValueBeforeWrite(t *testing.T) {
+	record, conn := newSnapshotUpdateRecord(t)
+	record.Name = "changed"
+	record.ID++
+	if err := record.SaveFields("name"); !errors.Is(err, ErrModelIdentityChanged) || conn.lastData != nil {
+		t.Fatalf("局部更新未拒绝被修改的主键: %v", err)
+	}
+	record.ID--
+	record.Guard.Invalid = true
+	if err := record.SaveFields("name"); !errors.Is(err, errRecordUpdateGuard) || conn.lastData != nil {
+		t.Fatalf("写入前未校验未选字段: %v", err)
+	}
 }
 
 func TestPartialRecordUpdateStillValidatesUnwrittenValues(t *testing.T) {

@@ -6,7 +6,6 @@ import (
 	"math"
 	"net/http"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -31,6 +30,7 @@ type controllerDispatchPlan struct {
 	controllerType     reflect.Type
 	actionName         string
 	actionFunc         reflect.Value
+	actionInvoke       func(any, []reflect.Value) (any, error)
 	initializeFunc     reflect.Value
 	actionArguments    []controllerActionArgument
 	recursiveContext   bool
@@ -52,6 +52,8 @@ const (
 type controllerActionArgument struct {
 	kind          controllerActionArgumentKind
 	parameterType reflect.Type
+	name          string
+	snakeName     string
 	variadic      bool
 }
 
@@ -372,30 +374,33 @@ func responseWriterStatus(writer http.ResponseWriter) int {
 }
 
 func (h *Http) invokeControllerAction(handlerName string, controller reflect.Value, plan *controllerDispatchPlan, matchedRoute *route.Route, req *context.Request) *context.Response {
-	arguments, err := h.bindControllerActionArguments(controller, plan, matchedRoute, req)
+	// 反射方法把接收者作为首参，生成的调用函数则单独接收控制器实例。
+	var prefix []reflect.Value
+	if plan.actionInvoke == nil {
+		prefix = []reflect.Value{controller}
+	}
+	arguments, err := h.bindActionArguments(prefix, plan.actionArguments, matchedRoute, req)
 	if err != nil {
 		return h.responseForRecoveredRequest(req, err)
 	}
+	if plan.actionInvoke != nil {
+		value, err := plan.actionInvoke(controller.Interface(), arguments)
+		result := reflect.ValueOf(value)
+		// 以接口类型返回的带类型空值仍是非空接口，保持与反射结果相同的响应语义。
+		if result.IsValid() && isNilReflectValue(result) && plan.actionFunc.Type().Out(0).Kind() == reflect.Interface {
+			result = result.Convert(reflect.TypeFor[any]())
+		}
+		return h.actionResponse(result, err, req, 0, handlerName)
+	}
 	compiled := binding.CallPlan{Variadic: plan.actionVariadic, ErrorOnly: plan.actionErrorOnly, ReturnsError: plan.actionReturnsError}
 	return h.invokeActionCall(plan.actionFunc, arguments, compiled, req, 0, handlerName)
-}
-
-// bindControllerActionArguments 按 ThinkPHP action_bind_param 规则绑定动作参数。
-// Go 运行时不保留形参名称，因此显式路由优先使用路由变量声明顺序；自动路由
-// 在没有路由变量时使用稳定排序后的请求参数名。
-func (h *Http) bindControllerActionArguments(controller reflect.Value, plan *controllerDispatchPlan, matchedRoute *route.Route, req *context.Request) ([]reflect.Value, error) {
-	if plan == nil {
-		return nil, errors.New("控制器动作计划为空")
-	}
-	return h.bindActionArguments([]reflect.Value{controller}, plan.actionArguments, matchedRoute, req)
 }
 
 // bindActionArguments 共用控制器与回调的请求取值、依赖解析和 Optional 绑定行为。
 func (h *Http) bindActionArguments(prefix []reflect.Value, planned []controllerActionArgument, matchedRoute *route.Route, req *context.Request) ([]reflect.Value, error) {
 	arguments := make([]reflect.Value, len(prefix), len(prefix)+len(planned))
 	copy(arguments, prefix)
-	parameterNames := h.controllerActionParameterNames(&controllerDispatchPlan{actionArguments: planned}, matchedRoute, req)
-	valueIndex := 0
+	var source actionValueSource
 	for _, argument := range planned {
 		switch argument.kind {
 		case controllerActionArgumentApp:
@@ -421,40 +426,9 @@ func (h *Http) bindActionArguments(prefix []reflect.Value, planned []controllerA
 			}
 			arguments = append(arguments, input)
 		case controllerActionArgumentValue:
-			if argument.variadic {
-				values := reflect.MakeSlice(argument.parameterType, 0, len(parameterNames)-valueIndex)
-				for valueIndex < len(parameterNames) {
-					name := parameterNames[valueIndex]
-					valueIndex++
-					raw, exists := h.controllerActionSourceValue(req, name)
-					if !exists {
-						continue
-					}
-					converted, err := convertControllerActionValue(raw, argument.parameterType.Elem())
-					if err != nil {
-						return nil, actionParameterError(name, "type", "参数类型无效")
-					}
-					values = reflect.Append(values, converted)
-				}
-				arguments = append(arguments, values)
-				continue
-			}
-			if valueIndex >= len(parameterNames) {
-				return nil, actionParameterError("", "required", "缺少动作参数")
-			}
-			name := parameterNames[valueIndex]
-			valueIndex++
-			raw, exists := h.controllerActionSourceValue(req, name)
-			if !exists {
-				if argument.parameterType.Kind() == reflect.Pointer {
-					arguments = append(arguments, reflect.Zero(argument.parameterType))
-					continue
-				}
-				return nil, actionParameterError(name, "required", "缺少动作参数")
-			}
-			converted, err := convertControllerActionValue(raw, argument.parameterType)
+			converted, err := source.bind(h, req, matchedRoute, argument)
 			if err != nil {
-				return nil, actionParameterError(name, "type", "参数类型无效")
+				return nil, err
 			}
 			arguments = append(arguments, converted)
 		default:
@@ -462,84 +436,6 @@ func (h *Http) bindActionArguments(prefix []reflect.Value, planned []controllerA
 		}
 	}
 	return arguments, nil
-}
-
-func (h *Http) controllerActionParameterNames(plan *controllerDispatchPlan, matchedRoute *route.Route, req *context.Request) []string {
-	names := make([]string, 0)
-	if matchedRoute != nil {
-		names = append(names, matchedRoute.ParameterNames()...)
-	}
-	requiredValues := 0
-	hasVariadic := false
-	for _, argument := range plan.actionArguments {
-		if argument.kind != controllerActionArgumentValue {
-			continue
-		}
-		if argument.variadic {
-			hasVariadic = true
-			continue
-		}
-		requiredValues++
-	}
-	if len(names) >= requiredValues && !(len(names) == 0 && hasVariadic) {
-		return names
-	}
-	seen := make(map[string]bool, len(names))
-	for _, name := range names {
-		seen[name] = true
-	}
-	for _, name := range h.availableControllerActionParameterNames(req) {
-		if !seen[name] {
-			names = append(names, name)
-			seen[name] = true
-		}
-	}
-	return names
-}
-
-func (h *Http) availableControllerActionParameterNames(req *context.Request) []string {
-	if req == nil {
-		return nil
-	}
-	mode := h.controllerActionBindMode()
-	if mode == "route" {
-		return nil
-	}
-	keys := make([]string, 0)
-	if mode == "param" {
-		for key := range req.All() {
-			keys = append(keys, key)
-		}
-	} else {
-		keys, _ = req.QueryKeys()
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func (h *Http) controllerActionSourceValue(req *context.Request, name string) (interface{}, bool) {
-	if req == nil {
-		return nil, false
-	}
-	mode := h.controllerActionBindMode()
-	if value, exists := req.RouteValue(name); exists {
-		return value, true
-	}
-	if mode == "route" {
-		return nil, false
-	}
-	if mode == "param" {
-		value, exists := req.All()[name]
-		return value, exists
-	}
-	values, exists, err := req.QueryValuesFor(name)
-	if err != nil || !exists || len(values) == 0 {
-		return nil, false
-	}
-	if len(values) == 1 {
-		return values[0], true
-	}
-	return values, true
 }
 
 func (h *Http) controllerActionBindMode() string {
@@ -559,42 +455,24 @@ func (h *Http) resolveControllerActionService(req *context.Request, parameterTyp
 	if h.app.HasModelType(parameterType) {
 		return h.resolveActionModel(req, parameterType)
 	}
-	candidates := make([]string, 0, 3)
-	if parameterType != nil {
-		candidates = append(candidates, parameterType.String())
-		if parameterType.Kind() == reflect.Pointer {
-			candidates = append(candidates, parameterType.Elem().Name())
-		} else if parameterType.Name() != "" {
-			candidates = append(candidates, parameterType.Name())
+	name, err := h.app.ServiceNameForType(parameterType)
+	var service any
+	if err == nil {
+		service, err = h.resolveController(req, name)
+	}
+	if err == nil {
+		value := reflect.ValueOf(service)
+		switch {
+		case !value.IsValid() || isNilReflectValue(value):
+			err = fmt.Errorf("%w: 服务 %q 返回空实例", framework.ErrServiceUnavailable, name)
+		case !value.Type().AssignableTo(parameterType):
+			err = fmt.Errorf("%w: 服务 %q 期望 %s，实际为 %T", framework.ErrServiceTypeMismatch, name, parameterType, service)
+		default:
+			return value, nil
 		}
 	}
-	seen := make(map[string]bool, len(candidates))
-	var cause error
-	for _, candidate := range candidates {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" || seen[candidate] {
-			continue
-		}
-		seen[candidate] = true
-		service, err := h.resolveController(req, candidate)
-		if err == nil {
-			value := reflect.ValueOf(service)
-			switch {
-			case !value.IsValid() || isNilReflectValue(value):
-				err = fmt.Errorf("%w: 服务 %q 返回空实例", framework.ErrServiceUnavailable, candidate)
-			case !value.Type().AssignableTo(parameterType):
-				err = fmt.Errorf("%w: 服务 %q 期望 %s，实际为 %T", framework.ErrServiceTypeMismatch, candidate, parameterType, service)
-			default:
-				return value, nil
-			}
-		}
-		cause = errors.Join(cause, err)
-		if !framework.IsServiceBindingMissing(err, candidate) {
-			break
-		}
-	}
-	message := fmt.Sprintf("无法从容器解析动作依赖 %s", parameterType)
-	return reflect.Value{}, exception.NewHttpException(http.StatusInternalServerError, message).WithCause(cause)
+	message := fmt.Sprintf("无法从容器解析动作依赖 %v", parameterType)
+	return reflect.Value{}, exception.NewHttpException(http.StatusInternalServerError, message).WithCause(err)
 }
 
 func convertControllerActionValue(raw interface{}, target reflect.Type) (reflect.Value, error) {
@@ -733,6 +611,9 @@ func (h *Http) resolveDispatchPlan(target controllerTarget, actionName string, c
 	plan := &controllerDispatchPlan{controllerType: controllerType, actionName: actionName, actionFunc: actionMethod.Func}
 	if err := validateActionSignature(plan); err != nil {
 		return nil, fmt.Errorf("控制器动作 %s 签名非法: %w", actionName, err)
+	}
+	if action, ok := h.app.ControllerAction(controllerType, actionName); ok {
+		plan.applyControllerAction(action)
 	}
 	if initializeMethod, ok := controllerType.MethodByName("Initialize"); ok {
 		if err := validateInitializeSignature(initializeMethod.Type); err != nil {

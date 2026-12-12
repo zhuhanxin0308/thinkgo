@@ -25,6 +25,8 @@ type Operation struct {
 	Tags          []string
 	Deprecated    bool
 	Security      *openapi3.SecurityRequirements
+	// ErrorStatuses 补充当前接口可能返回的 4xx、5xx 错误，沿用框架的错误响应结构。
+	ErrorStatuses []int
 }
 
 // RouteRegistrar 由 Router 和 Group 实现，关联契约与路由在同一次注册中提交。
@@ -86,6 +88,22 @@ func Handle(target RouteRegistrar, registry *Registry, metadata Operation, callb
 		operation.Summary, operation.Description = metadata.Summary, metadata.Description
 		operation.Tags = append([]string(nil), metadata.Tags...)
 		operation.Deprecated, operation.Security = metadata.Deprecated, metadata.Security
+		// 默认契约为所有接口提供 400 的 JSON 和纯文本格式，新增错误复用相同结构。
+		const maxErrorStatus = 599
+		for _, status := range metadata.ErrorStatuses {
+			if status < http.StatusBadRequest || status > maxErrorStatus {
+				return fmt.Errorf("%w: 错误状态码 %d 超出 4xx、5xx 范围", ErrInvalidOperation, status)
+			}
+			if operation.Responses.Status(status) != nil {
+				continue
+			}
+			description := http.StatusText(status)
+			if description == "" {
+				description = fmt.Sprintf("HTTP %d", status)
+			}
+			content := operation.Responses.Status(http.StatusBadRequest).Value.Content
+			operation.AddResponse(status, openapi3.NewResponse().WithDescription(description).WithContent(content))
+		}
 		// 字符串结果同样输出 JSON，保持实际响应与文档一致。
 		response := operation.Responses.Value(strconv.Itoa(handler.SuccessStatus())).Value
 		if text, exists := response.Content["text/plain"]; exists {

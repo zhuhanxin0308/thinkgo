@@ -35,10 +35,11 @@ var (
 )
 
 type binding struct {
-	concrete   interface{}
-	factory    *factoryPlan
-	lifecycle  LifecycleType
-	generation uint64
+	concrete    interface{}
+	factory     *factoryPlan
+	serviceType reflect.Type
+	lifecycle   LifecycleType
+	generation  uint64
 }
 
 // missingBindingError 保留所在边界的诊断文本，只公开服务未绑定的错误分类。
@@ -66,14 +67,15 @@ type buildState struct {
 
 // containerState 是所有作用域容器共享的并发状态。
 type containerState struct {
-	ownerLock sync.RWMutex
-	owner     *App
-	lock      sync.RWMutex
-	bindings  map[string]binding
-	instances map[string]interface{}
-	building  map[string]*buildState
-	waiting   buildWaitGraph
-	sequence  uint64
+	ownerLock    sync.RWMutex
+	owner        *App
+	lock         sync.RWMutex
+	bindings     map[string]binding
+	serviceNames map[reflect.Type][]string
+	instances    map[string]interface{}
+	building     map[string]*buildState
+	waiting      buildWaitGraph
+	sequence     uint64
 }
 
 // resolution 保存当前依赖解析链；作用域副本共享不可变祖先，已完成构建帧通过原子标记退役。
@@ -111,10 +113,11 @@ func NewContainer() *Container {
 
 func newContainerState() *containerState {
 	return &containerState{
-		bindings:  make(map[string]binding),
-		instances: make(map[string]interface{}),
-		building:  make(map[string]*buildState),
-		waiting:   make(map[string]map[string]struct{}),
+		bindings:     make(map[string]binding),
+		serviceNames: make(map[reflect.Type][]string),
+		instances:    make(map[string]interface{}),
+		building:     make(map[string]*buildState),
+		waiting:      make(map[string]map[string]struct{}),
 	}
 }
 
@@ -135,41 +138,12 @@ func (c *Container) BindScoped(abstract string, concrete interface{}) {
 	mustContainerMutation(c.TryBindScoped(abstract, concrete))
 }
 
-func (c *Container) bindDirect(abstract string, concrete interface{}, lifecycle LifecycleType) {
-	factory := compileFactoryPlan(concrete)
-	state := c.sharedState()
-	state.lock.Lock()
-	state.bindings[abstract] = binding{
-		concrete:   concrete,
-		factory:    factory,
-		lifecycle:  lifecycle,
-		generation: state.nextSequenceLocked(),
-	}
-	delete(state.instances, abstract)
-	// 新调用可以立即开始构建，旧构建与其等待者仍持有原来的完成信号。
-	delete(state.building, abstract)
-	state.lock.Unlock()
-}
-
 // Instance 绑定已经创建的显式实例，后续解析立即取得该实例。
 //
 // 归属应用的容器在生命周期或内置服务契约拒绝变更时会 panic；
 // 需要显式处理错误的调用方应使用 TryInstance。
 func (c *Container) Instance(abstract string, instance interface{}) {
 	mustContainerMutation(c.TryInstance(abstract, instance))
-}
-
-func (c *Container) instanceDirect(abstract string, instance interface{}) {
-	state := c.sharedState()
-	state.lock.Lock()
-	state.bindings[abstract] = binding{
-		concrete:   instance,
-		lifecycle:  Singleton,
-		generation: state.nextSequenceLocked(),
-	}
-	state.instances[abstract] = instance
-	delete(state.building, abstract)
-	state.lock.Unlock()
 }
 
 // Make 解析服务；并发解析同名单例时共享一次构建结果。
@@ -300,15 +274,6 @@ func (c *Container) Has(abstract string) bool {
 // 需要显式处理错误的调用方应使用 TryDelete。
 func (c *Container) Delete(abstract string) {
 	mustContainerMutation(c.TryDelete(abstract))
-}
-
-func (c *Container) deleteDirect(abstract string) {
-	state := c.sharedState()
-	state.lock.Lock()
-	delete(state.bindings, abstract)
-	delete(state.instances, abstract)
-	delete(state.building, abstract)
-	state.lock.Unlock()
 }
 
 // 普通工厂独立交付锁内选定绑定的产物，无需再次解析名称或发布到共享实例表。

@@ -26,11 +26,11 @@ func TestGeneratedBusinessAPI(t *testing.T) {
 	if err != nil { t.Fatal(err) }
 	t.Cleanup(func() { _ = database.Close() })
 	if _, err := database.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, active BOOLEAN NOT NULL, note TEXT NULL, secret TEXT NOT NULL DEFAULT 'private', count INTEGER DEFAULT 0)"); err != nil { t.Fatal(err) }
+	registry, err := openapi.NewRegistry(openapi3.Info{Title: "业务验收", Version: "1"})
+	if err != nil { t.Fatal(err) }
 	host := testkit.New(t, testkit.Options{Database: database, Register: func(app *framework.App) error {
 		if err := app.RegisterModel("User", &model.User{}); err != nil { return err }
 		return app.RegisterRouteLoader(func(app *framework.App) error {
-			registry, err := openapi.NewRegistry(openapi3.Info{Title: "业务验收", Version: "1"})
-			if err != nil { return err }
 			return RegisterUserRoutes(app.Route(), registry)
 		})
 	}})
@@ -51,11 +51,23 @@ func TestGeneratedBusinessAPI(t *testing.T) {
 		{http.MethodPatch, "/users/1", map[string]any{"name":nil}, http.StatusUnprocessableEntity},
 		{http.MethodPatch, "/users/1", map[string]any{"id":2}, http.StatusBadRequest},
 		{http.MethodGet, "/users/999", nil, http.StatusNotFound},
+		{http.MethodPatch, "/users/999", map[string]any{"name":"Ada"}, http.StatusNotFound},
+		{http.MethodDelete, "/users/999", nil, http.StatusNotFound},
 		{http.MethodGet, "/users?page_size=101", nil, http.StatusUnprocessableEntity},
 	} {
 		response, err := host.JSON(test.method, test.path, test.body)
 		if err != nil || response.Code != test.status { t.Fatalf("边界请求失败: %#v %#v %v", test, response, err) }
 	}
+	// 同一份注册表必须能描述客户端刚刚收到的三种资源缺失响应。
+	document, err := registry.JSON(t.Context())
+	if err != nil { t.Fatal(err) }
+	spec, err := openapi3.NewLoader().LoadFromData(document)
+	if err != nil { t.Fatal(err) }
+	for _, method := range []string{http.MethodGet, http.MethodPatch, http.MethodDelete} {
+		op := spec.Paths.Value("/users/{id}").GetOperation(method)
+		if op == nil || op.Responses.Status(http.StatusNotFound) == nil { t.Fatalf("%s 缺少资源不存在的响应契约", method) }
+	}
+	if spec.Paths.Value("/users").Get.Responses.Status(http.StatusNotFound) != nil { t.Fatal("空列表不应声明为资源不存在") }
 	pageResponse, err := host.JSON(http.MethodGet, "/users?page_size=1", nil)
 	if err != nil || pageResponse.Code != http.StatusOK { t.Fatalf("列表失败: %#v %v", pageResponse, err) }
 	page, err := testkit.DecodeJSON[db.Paginator[UserOutput]](pageResponse)

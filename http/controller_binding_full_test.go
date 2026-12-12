@@ -48,17 +48,15 @@ func (controller *NestedControllerBindingController) Index() string {
 	return "injected"
 }
 
-// TestControllerActionQuerySliceAndOptionalPointerBinding 验证 ThinkPHP 的 get
-// 动作绑定会稳定排序参数名、保留同名多值，并把缺失的可选指针绑定为 nil。
+// 按动作声明读取查询中的同名多值，缺失的可选路径指针绑定为 nil。
 func TestControllerActionQuerySliceAndOptionalPointerBinding(t *testing.T) {
-	application := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-	if err := application.BindFactory("FullBinding", func() interface{} { return &fullControllerBindingController{} }); err != nil {
-		t.Fatalf("绑定控制器失败: %v", err)
-	}
+	application := newActionHTTPApp(t, "FullBinding", &fullControllerBindingController{}, map[string]framework.ControllerAction{
+		"Query": {ParameterNames: []string{"first", "values"}},
+	})
 	handler := newTestHTTPHandler(t, application)
 
 	queryRoute := routeForDispatchTest(t, "FullBinding@Query")
-	queryRequest := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com/query?values=1&values=2&first=ThinkPHP", nil))
+	queryRequest := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://example.com/query?extra=ignored&values=1&values=2&first=ThinkPHP", nil))
 	queryResponse := handler.dispatch(queryRoute, queryRequest)
 	if queryResponse.GetStatus() != http.StatusOK || string(queryResponse.GetBody()) != "ThinkPHP:[1 2]" {
 		t.Fatalf("GET 动作参数绑定错误: status=%d body=%q", queryResponse.GetStatus(), queryResponse.GetBody())

@@ -56,9 +56,11 @@ func TestRouteCallbackMatchesThinkPHPReturnAndBindingContract(t *testing.T) {
 // 容器调用语义：App、Request 与业务服务由类型注入，路由标量仍按声明顺序绑定。
 func TestRouteCallbackInjectsFrameworkAndContainerDependencies(t *testing.T) {
 	application := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-	application.BindFactory("thinkPHPRouteCallbackService", func() interface{} {
+	if err := application.BindFactory("orders.formatter", func() *thinkPHPRouteCallbackService {
 		return &thinkPHPRouteCallbackService{Prefix: "order-"}
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	handler := newTestHTTPHandler(t, application)
 	router := route.NewRouter()
 	registered, err := router.Get("/order/:id", func(

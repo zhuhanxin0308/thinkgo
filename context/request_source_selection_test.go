@@ -1,6 +1,7 @@
 package context
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,103 @@ import (
 	"sync"
 	"testing"
 )
+
+// 解析器只会产生无环的对象和数组。每一行只应为可变容器分配副本，标量无需逐个反射装箱。
+func TestParsedBodySnapshotCostAndIsolation(t *testing.T) {
+	const rows, runs = 32, 50
+	const perRowBudget, rootBudget = 6, 8
+	const item = `{"id":18446744073709551616,"values":[true,null,"原值"]}`
+	body := `{"items":[` + strings.TrimSuffix(strings.Repeat(item+",", rows), ",") + `],"empty":[]}`
+	for _, mode := range []string{"raw", "input"} {
+		t.Run(mode, func(t *testing.T) {
+			raw := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			raw.Header.Set("Content-Type", "application/json")
+			request := MustNewRequest(raw)
+			if mode == "input" {
+				request.WithInput(body)
+			}
+			selection := SourceSelection{Body: true}
+			allocations := testing.AllocsPerRun(runs, func() {
+				snapshot, err := request.SourcesFor(selection)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first := snapshot.Body["items"].([]any)[0].(map[string]any)
+				values := first["values"].([]any)
+				if first["id"] != json.Number("18446744073709551616") || values[0] != true || values[1] != nil ||
+					values[2] != "原值" || snapshot.Body["empty"].([]any) == nil {
+					t.Fatalf("正文快照被污染或数值与空集合语义发生变化: %#v", first)
+				}
+				first["id"] = nil
+				values[2] = "修改"
+				snapshot.Body["items"].([]any)[0] = nil
+			})
+			if allocations > rows*perRowBudget+rootBudget {
+				t.Fatalf("复制 %d 行正文分配过多: %.0f 次", rows, allocations)
+			}
+		})
+	}
+}
+
+// 限制元数据字段时仍区分缺失、空值和同名多值，且不能回写请求中的原值。
+func TestProjectedSourceOwnership(t *testing.T) {
+	raw := httptest.NewRequest(http.MethodGet, "/?tag=a&tag=b&omit=x", nil)
+	raw.Header["X-Token"] = []string{"one", "two"}
+	raw.Header.Set("X-Omit", "unused")
+	raw.Header.Add("Cookie", "token=a; omit=x; token=b")
+	raw.Header.Add("Cookie", "empty=")
+	request := MustNewRequest(raw)
+	selection := SourceSelection{Query: true, Header: true, Cookies: true, Fields: &SourceFields{
+		Query: []string{"tag", "missing"}, Header: []string{"x-token"}, Cookies: []string{"token", "empty"},
+	}}
+	for _, override := range []bool{false, true} {
+		if override {
+			request.WithGet(map[string]any{"tag": []string{"a", "b"}, "omit": "x"}).
+				WithHeader(map[string]string{"X-Token": "one", "X-Omit": "other"}).
+				WithCookie(map[string]any{"token": []string{"a", "b"}, "empty": "", "omit": "x"})
+		}
+		for range 2 {
+			got, err := request.SourcesFor(selection)
+			if err != nil || len(got.Query) != 1 || len(got.Header) != 1 || len(got.Cookies) != 2 ||
+				!reflect.DeepEqual(got.Query["tag"], []string{"a", "b"}) || got.Header.Get("X-Token") != "one" ||
+				!reflect.DeepEqual(got.Cookies["token"], []string{"a", "b"}) || !reflect.DeepEqual(got.Cookies["empty"], []string{""}) {
+				t.Fatalf("投影改变了字段及多值: %#v %v", got, err)
+			}
+			if !override && !reflect.DeepEqual(got.Header.Values("X-Token"), []string{"one", "two"}) {
+				t.Fatalf("丢失重复请求头: %#v", got.Header)
+			}
+			got.Query["tag"][0] = "changed"
+			got.Header["X-Token"][0] = "changed"
+			got.Cookies["token"][0] = "changed"
+		}
+	}
+}
+
+// 未声明的原始查询仍须校验，空字段列表和同名 Cookie 也不能退化为全量或单值。
+func TestSourceProjectionBounds(t *testing.T) {
+	raw := httptest.NewRequest(http.MethodGet, "/?tag=a&other=b", nil)
+	raw.Header.Set("X-Omit", "unused")
+	raw.Header.Set("Cookie", "name=first; ignored=x; name=second")
+	request := MustNewRequest(raw)
+	fields := &SourceFields{Query: []string{}, Header: []string{}, Cookies: []string{}}
+	selection := SourceSelection{Query: true, Header: true, Cookies: true, Fields: fields}
+	snapshot, err := request.SourcesFor(selection)
+	if err != nil || len(snapshot.Query)+len(snapshot.Header)+len(snapshot.Cookies) != 0 {
+		t.Fatalf("空投影复制了无关字段: %#v %v", snapshot, err)
+	}
+	fields.Cookies = []string{"name"}
+	snapshot, err = request.SourcesFor(selection)
+	if err != nil || len(snapshot.Cookies) != 1 || !reflect.DeepEqual(snapshot.Cookies["name"], []string{"first", "second"}) {
+		t.Fatalf("单 Cookie 投影未保留同名值: %#v %v", snapshot, err)
+	}
+	raw.URL.RawQuery = "unused=%zz"
+	if _, err := request.SourcesFor(selection); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("投影跳过了非法查询: %v", err)
+	}
+	if request.peekThinkPHPState() != nil {
+		t.Fatal("无覆盖来源的普通请求不应创建覆盖状态")
+	}
+}
 
 // TestSelectedSourcesKeepStrictParsing 验证省略快照不等于省略来源解析或改变错误优先级。
 func TestSelectedSourcesKeepStrictParsing(t *testing.T) {
