@@ -720,7 +720,7 @@ func getClientIP(r *http.Request) string {
 	return strings.Trim(r.RemoteAddr, "[]")
 }
 
-// canExposeDebugPage 仅允许本机回环地址访问 HTML 调试页。
+// canExposeDebugPage 统一保护异常详情、调试面板和调试资源。
 // 即使开启了 debug，也必须同时排除本机反代转发的远程客户端。
 func canExposeDebugPage(r *http.Request) bool {
 	if r == nil {
@@ -729,7 +729,7 @@ func canExposeDebugPage(r *http.Request) bool {
 
 	clientIP := getClientIP(r)
 	parsedIP := net.ParseIP(clientIP)
-	return parsedIP != nil && parsedIP.IsLoopback() && debugProxyHeadersAreLocal(r.Header)
+	return parsedIP.IsLoopback() && localDebugHost(r.Host) && debugProxyHeadersAreLocal(r.Header)
 }
 
 // debugProxyHeadersAreLocal 检查代理头中的真实客户端，未知或非回环地址一律不暴露调试页。
@@ -755,35 +755,26 @@ func debugProxyAddressCandidates(header http.Header) []string {
 
 	candidates := make([]string, 0)
 	for _, value := range header.Values("X-Forwarded-For") {
-		candidates = append(candidates, splitDebugProxyList(value)...)
+		candidates = append(candidates, strings.Split(value, ",")...)
 	}
 	for _, value := range header.Values("X-Real-IP") {
-		candidates = append(candidates, splitDebugProxyList(value)...)
+		candidates = append(candidates, strings.Split(value, ",")...)
 	}
 	for _, value := range header.Values("Forwarded") {
 		for _, segment := range strings.Split(value, ",") {
+			before := len(candidates)
 			for _, part := range strings.Split(segment, ";") {
 				key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
 				if ok && strings.EqualFold(strings.TrimSpace(key), "for") {
 					candidates = append(candidates, strings.TrimSpace(value))
 				}
 			}
+			if len(candidates) == before {
+				candidates = append(candidates, "")
+			}
 		}
 	}
 	return candidates
-}
-
-// splitDebugProxyList 拆分代理头中的地址列表。
-func splitDebugProxyList(value string) []string {
-	parts := strings.Split(value, ",")
-	result := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			result = append(result, part)
-		}
-	}
-	return result
 }
 
 // parseDebugProxyIP 解析代理头地址，兼容带端口、IPv6 方括号和引号的格式。
