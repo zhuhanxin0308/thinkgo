@@ -210,6 +210,10 @@ func (c *Cache) currentInvalidationGeneration(ctx context.Context, driver Driver
 
 func parseFenceGenerationValue(raw interface{}) (uint64, error) {
 	switch typed := raw.(type) {
+	case memoryKeyFence:
+		if typed.Generation > 0 {
+			return typed.Generation, nil
+		}
 	case string:
 		parsed, err := strconv.ParseUint(typed, 10, 64)
 		if err == nil && parsed > 0 {

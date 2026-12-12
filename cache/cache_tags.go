@@ -154,7 +154,7 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 		var provenKeys, liveKeys []string
 		lease := guardedTagLease(ctx, driver)
 		var epochReverse map[string][]string
-		if getEpochIdentity(ctx, driver) != "" {
+		if getEpochIdentity(ctx, driver) != "" || memoryWindow(ctx, driver) != nil {
 			epochReverse = make(map[string][]string, len(keys))
 		}
 		missingKeys := make(map[string][]string)

@@ -43,7 +43,7 @@ func (c *Cache) keyInvalidationBucketKey(bucket int) string {
 
 // boundedScopeWatermarks 同时限制数量与 JSON 转义后的字节数，给文件后端的外层信封保留空间。
 func boundedScopeWatermarks(watermarks map[string]interface{}) (interface{}, bool, error) {
-	if len(watermarks) > maxCacheInvalidationScopes {
+	if !validScopeCount(watermarks) {
 		return nil, false, ErrCacheInvalidationCapacity
 	}
 	encoded, err := json.Marshal(watermarks)
@@ -102,14 +102,22 @@ func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys 
 			return err
 		}
 	}
+	window := memoryWindow(ctx, driver)
 	// 普通单键发布仅写一个桶，容量或格式错误均可由同一次原子更新拒绝。
 	// 多键发布仍先检查全部桶；显式租约及 epoch 驱动保持原有路径。
 	if len(keys) == 1 && lease.owner == "" && getEpochIdentity(ctx, driver) == "" {
 		bucket := c.keyInvalidationBucketKey(keyInvalidationBucket(keys[0]))
-		return atomicUpdateCacheValueContext(ctx, driver, bucket, 0, func(raw interface{}, found bool) (interface{}, bool, error) {
-			return keyScopeWatermarks(raw, found, keys, generation)
+		err := atomicUpdateCacheValueContext(ctx, driver, bucket, 0, func(raw interface{}, found bool) (interface{}, bool, error) {
+			if values, ok := raw.(map[string]any); window != nil && ok && len(values) >= maxCacheInvalidationScopes && window.ActiveCacheOperations() == 1 {
+				return nil, false, errCheckMemoryFences
+			}
+			return updateKeyScopes(raw, found, keys, generation, window != nil, nil)
 		})
+		if !errors.Is(err, errCheckMemoryFences) {
+			return err
+		}
 	}
+	var retired [cacheInvalidationBuckets]map[string]memoryKeyFence
 	groups := [cacheInvalidationBuckets][]string{}
 	for _, key := range keys {
 		bucket := keyInvalidationBucket(key)
@@ -124,7 +132,11 @@ func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys 
 		if err != nil {
 			return err
 		}
-		if _, _, err := keyScopeWatermarks(raw, found, keys, generation); err != nil {
+		retired[bucket], err = retirementCandidates(driver, window, raw)
+		if err != nil {
+			return err
+		}
+		if _, _, err := updateKeyScopes(raw, found, keys, generation, window != nil, retired[bucket]); err != nil {
 			return err
 		}
 	}
@@ -133,7 +145,7 @@ func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys 
 			continue
 		}
 		update := func(raw interface{}, found bool) (interface{}, bool, error) {
-			return keyScopeWatermarks(raw, found, keys, generation)
+			return updateKeyScopes(raw, found, keys, generation, window != nil, retired[bucket])
 		}
 		key := c.keyInvalidationBucketKey(bucket)
 		var err error
@@ -150,9 +162,18 @@ func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys 
 }
 
 func keyScopeWatermarks(raw interface{}, found bool, keys []string, generation uint64) (interface{}, bool, error) {
+	return updateKeyScopes(raw, found, keys, generation, false, nil)
+}
+
+func updateKeyScopes(raw any, found bool, keys []string, generation uint64, memory bool, retired map[string]memoryKeyFence) (any, bool, error) {
 	watermarks, err := scopeWatermarks(raw, found)
 	if err != nil {
 		return nil, false, err
+	}
+	for scope, candidate := range retired {
+		if watermarks[scope] == candidate {
+			delete(watermarks, scope)
+		}
 	}
 	for _, key := range keys {
 		scope := keyInvalidationScope(key)
@@ -160,10 +181,14 @@ func keyScopeWatermarks(raw interface{}, found bool, keys []string, generation u
 		current, _ := parseFenceGenerationValue(prior)
 		if current < generation {
 			// 只按真正新增的范围扣额度；一旦不可接受，不再为剩余键构造必弃的摘要和条目。
-			if !exists && len(watermarks) >= maxCacheInvalidationScopes {
+			if !exists && !memory && len(watermarks) >= maxCacheInvalidationScopes {
 				return nil, false, ErrCacheInvalidationCapacity
 			}
-			watermarks[scope] = strconv.FormatUint(generation, 10)
+			if memory {
+				watermarks[scope] = memoryKeyFence{Key: key, Generation: generation}
+			} else {
+				watermarks[scope] = strconv.FormatUint(generation, 10)
+			}
 		}
 	}
 	return boundedScopeWatermarks(watermarks)
@@ -175,7 +200,7 @@ func scopeWatermarks(raw interface{}, found bool) (map[string]interface{}, error
 		return make(map[string]interface{}), nil
 	}
 	values, ok := raw.(map[string]interface{})
-	if !ok || len(values) > maxCacheInvalidationScopes {
+	if !ok || !validScopeCount(values) {
 		return nil, ErrCacheFenceUnavailable
 	}
 	result := make(map[string]interface{}, len(values))
