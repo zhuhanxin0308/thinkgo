@@ -99,6 +99,10 @@ func TestReadWithGetter(t *testing.T) {
 	if err != nil || output.Name != "首件" {
 		t.Fatalf("获取器没有拿到完整行: %#v %v", output, err)
 	}
+	page, err := items.List(record, 1, 1)
+	if err != nil || len(page.List) != 1 || page.List[0] != output {
+		t.Fatalf("列表和详情的获取器结果不一致: %#v %v", page, err)
+	}
 }
 
 func openItems(t testing.TB) *db.DB {

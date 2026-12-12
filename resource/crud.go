@@ -15,7 +15,6 @@ import (
 // Model 由匿名嵌入 *db.Model 的业务模型指针实现。方法被同名字段遮蔽时编译失败。
 type Model interface {
 	Field(string) *db.ModelQuery
-	Where(any, ...any) *db.ModelQuery
 	HasGetters() bool
 	Create(any) error
 	Save(...any) error
@@ -65,9 +64,19 @@ func (c CRUD[M, K, O]) Register(router openapi.RouteRegistrar, registry *openapi
 	return nil
 }
 
-// List 只查询公开字段，按主键稳定排序。
+// projected 让列表和详情使用相同的获取器输入。获取器能依赖整行，
+// 未注册获取器时才裁剪查询列，接口输出始终受 DTO 限制。
+func projected(model Model, fields string) *db.ModelQuery {
+	const allColumns = "*"
+	if model.HasGetters() {
+		fields = allColumns
+	}
+	return model.Field(fields)
+}
+
+// List 按主键稳定排序，直接映射输出结构体。
 func (c CRUD[M, K, O]) List(model M, page, size int) (*db.Paginator[O], error) {
-	return db.Paginate[O](model.Field(c.ReadFields).Order(c.Key), page, size)
+	return db.Paginate[O](projected(model, c.ReadFields).Order(c.Key), page, size)
 }
 
 // Read 直接映射到输出结构体，不为只读请求建立可保存记录的快照。
@@ -78,12 +87,7 @@ func (c CRUD[M, K, O]) Read(model M, key K) (O, error) {
 }
 
 func (c CRUD[M, K, O]) find(model M, key K, fields string, target any) error {
-	// 获取器会读取整行来计算展示值。只在没有获取器时裁剪查询列，输出始终受 DTO 限制。
-	query := model.Where(c.Key, key)
-	if !model.HasGetters() {
-		query = query.Field(fields)
-	}
-	found, err := query.Find(target)
+	found, err := projected(model, fields).Where(c.Key, key).Find(target)
 	if err == nil && !found {
 		return db.ErrModelRecordMissing
 	}
