@@ -173,20 +173,28 @@ func (m *Model) saveRecord(fields []string, requirePersisted bool) error {
 	if r.deleted {
 		return ErrModelRecordMissing
 	}
-	current, err := snapshotModelFields(r.owner)
-	if err != nil {
-		return err
-	}
 	metadata, err := loadModelMetadata(r.owner.Type())
 	if err != nil {
 		return err
 	}
-	selected := make(map[string]bool, len(fields))
+	// 局部保存仍校验全部业务字段，只为身份检查和本次写入保留独立快照。
+	var selected map[string]bool
+	var keep func(string) bool
+	if len(fields) > 0 {
+		selected = make(map[string]bool, len(fields))
+		for _, column := range fields {
+			selected[column] = true
+		}
+		keep = func(column string) bool { return column == r.primaryKey || selected[column] }
+	}
+	current, err := snapshotModelColumns(r.owner, metadata, keep)
+	if err != nil {
+		return err
+	}
 	for _, column := range fields {
 		if _, ok := current[column]; !ok || column == m.primaryKeyField() {
 			return fmt.Errorf("%w: 不可保存字段 %q", ErrInvalidModel, column)
 		}
-		selected[column] = true
 	}
 	if !r.persisted {
 		if requirePersisted {
