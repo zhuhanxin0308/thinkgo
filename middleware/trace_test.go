@@ -72,6 +72,7 @@ func TestTraceStylesheetScopesPreformattedText(t *testing.T) {
 func newLocalTraceRequest(method, target string) *fwcontext.Request {
 	raw := httptest.NewRequest(method, target, nil)
 	raw.RemoteAddr = "127.0.0.1:54321"
+	raw.Host = "localhost"
 	return fwcontext.MustNewRequest(raw)
 }
 
@@ -479,5 +480,24 @@ func TestTraceCollectorResponseBoundaries(t *testing.T) {
 				t.Fatalf("请求结束后 collector 应释放已渲染数据，实际为 %#v", collector)
 			}
 		})
+	}
+}
+
+// 本机反代省略代理头时，外部域名也不能读取调试脚本或触发采集。
+func TestTraceRejectsExternalHostFromLoopback(t *testing.T) {
+	tr := &Trace{Debug: &debug.Debug{Enabled: true}}
+	for _, path := range []string{traceStylesheetPath, traceScriptPath, "/page"} {
+		raw := httptest.NewRequest(http.MethodGet, "http://public.example.test"+path, nil)
+		raw.RemoteAddr = "127.0.0.1:54321"
+		req := fwcontext.MustNewRequest(raw)
+		resp := tr.Handle(req, func(req *fwcontext.Request) *fwcontext.Response {
+			if debug.FromRequest(req) != nil {
+				t.Error("外部域名不应启用调试采集")
+			}
+			return fwcontext.NewResponse().ContentType("text/html", "utf-8").Content("public")
+		})
+		if string(resp.GetBody()) != "public" {
+			t.Fatalf("外部域名收到调试资源或面板: %s", path)
+		}
 	}
 }

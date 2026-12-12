@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
@@ -19,7 +20,8 @@ func (*measuredQueryController) Fixed(a, b, c, d, e, f, g, h string) string {
 }
 
 func (*measuredQueryController) Many(values ...string) string {
-	return fmt.Sprintf("%d/%s/%s", len(values), values[0], values[len(values)-1])
+	// 计量范围内避开格式化器的共享对象池，竞态检测下池条目会被随机丢弃。
+	return strconv.Itoa(len(values)) + "/" + values[0] + "/" + values[len(values)-1]
 }
 
 // 同一控制器、请求和响应处理，只改变调用方式。计时前完成路由注册和首次解析。

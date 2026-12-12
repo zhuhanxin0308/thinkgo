@@ -53,6 +53,49 @@ func TestRouteMatchHostVariants(t *testing.T) {
 	}
 }
 
+// 不含域名约束时，相同请求切换到大写主机名也不应额外分配字符串。
+func TestMatchWithoutDomainsAvoidsHostCopy(t *testing.T) {
+	router := NewRouter()
+	want, err := router.Get("/orders/:id", "Order@Read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/orders/7", nil))
+	measure := func(host string) float64 {
+		req.SetHost(host)
+		return testing.AllocsPerRun(100, func() {
+			got, params, err := router.Match(req)
+			if err != nil || got != want || params["id"] != "7" {
+				t.Fatalf("主机 %q 的路由结果错误: %v %v", host, params, err)
+			}
+		})
+	}
+	if lower, upper := measure("api.example.test"), measure("API.EXAMPLE.TEST"); upper > lower {
+		t.Fatalf("未指定域名时仍复制主机名: 小写 %.0f，大写 %.0f", lower, upper)
+	}
+}
+
+// 未转义路径只分配用于保存路径段的切片，路径校验和尾斜杠处理仍须一致。
+func TestPlainPathReusesNormalizedText(t *testing.T) {
+	const path = "/shop/orders/42"
+	req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, path+"/", nil))
+	for _, remove := range []bool{false, true} {
+		want := path
+		if !remove {
+			want += "/"
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			parts, normalized, slash, err := requestPathPartsWithOptions(req, remove)
+			if err != nil || len(parts) != 3 || normalized != want || slash == remove {
+				t.Fatalf("路径规范化失败: %q %v %v", normalized, parts, err)
+			}
+		})
+		if allocs > 1 {
+			t.Fatalf("未转义的路径被重新拼接: %.0f 次分配", allocs)
+		}
+	}
+}
+
 // BenchmarkRouteMatchHostVariants 对比普通 DNS、显式端口和 IPv6 请求的完整动态路由匹配。
 func BenchmarkRouteMatchHostVariants(b *testing.B) {
 	router := routerForHostMatchTest(b)

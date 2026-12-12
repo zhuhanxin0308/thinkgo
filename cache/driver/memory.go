@@ -2,10 +2,12 @@ package driver
 
 import (
 	"container/list"
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/cache/contract"
@@ -22,6 +24,8 @@ const (
 
 // Memory 是支持 nil 命中、严格计数和独立锁空间的进程内缓存驱动。
 type Memory struct {
+	// 共享同一驱动的所有缓存实例共同保护尚未结束的读写。
+	operations  atomic.Int64
 	items       map[string]item
 	locks       map[string]memoryLock
 	order       *list.List
@@ -83,6 +87,17 @@ func NewMemoryWithMaxEntries(maxEntries int) (*Memory, error) {
 	}
 	return driver, nil
 }
+
+// BeginCacheEpochOperation 将操作计数覆盖到最后一次校验和可能的回滚。
+func (c *Memory) BeginCacheEpochOperation(ctx context.Context, _ string, _ bool) (context.Context, func(), error) {
+	c.operations.Add(1)
+	return ctx, c.endCacheOperation, nil
+}
+
+func (c *Memory) endCacheOperation() { c.operations.Add(-1) }
+
+// ActiveCacheOperations 仅供进程内缓存判定旧读写是否已经全部退出。
+func (c *Memory) ActiveCacheOperations() int64 { return c.operations.Load() }
 
 func (c *Memory) Get(key string) (interface{}, bool, error) {
 	if c != nil && c.budget != nil {

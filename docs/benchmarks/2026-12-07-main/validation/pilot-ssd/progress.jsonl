@@ -1,0 +1,14 @@
+{"event": "session_start", "mode": "pilot", "time": "2026-12-06T16:22:16.668757+00:00"}
+{"event": "verification_start", "time": "2026-12-06T16:23:06.091590+00:00", "variant": "thinkgo"}
+{"event": "verification_pass", "time": "2026-12-06T16:23:21.923162+00:00", "variant": "thinkgo"}
+{"event": "round_start", "id": "closed-order-thinkgo-1", "number": 1, "time": "2026-12-06T16:23:21.926143+00:00", "total": 5}
+{"event": "round_complete", "id": "closed-order-thinkgo-1", "p99_ms": 397.823, "success_rps": 458, "time": "2026-12-06T16:23:37.776987+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-thinkgo-1", "number": 2, "time": "2026-12-06T16:23:38.780487+00:00", "total": 5}
+{"event": "round_complete", "id": "closed-catalog-thinkgo-1", "p99_ms": 80.703, "success_rps": 2309, "time": "2026-12-06T16:23:50.684160+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkgo-1", "number": 3, "time": "2026-12-06T16:23:51.691438+00:00", "total": 5}
+{"event": "round_complete", "id": "closed-detail-thinkgo-1", "p99_ms": 34.911, "success_rps": 5627, "time": "2026-12-06T16:24:10.239716+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-thinkgo-1", "number": 4, "time": "2026-12-06T16:24:11.243033+00:00", "total": 5}
+{"event": "round_complete", "id": "closed-ticket-thinkgo-1", "p99_ms": 155.135, "success_rps": 1434.3333333333333, "time": "2026-12-06T16:24:23.084941+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkgo-1", "number": 5, "time": "2026-12-06T16:24:24.090488+00:00", "total": 5}
+{"event": "round_complete", "id": "closed-mixed-thinkgo-1", "p99_ms": 171.519, "success_rps": 1440.6666666666667, "time": "2026-12-06T16:24:38.045516+00:00", "unsuccessful": 0}
+{"event": "experiment_complete", "rounds": 5, "time": "2026-12-06T16:24:39.228530+00:00"}

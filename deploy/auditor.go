@@ -115,25 +115,37 @@ func normalizeCheckResult(name string, result Result) Result {
 	return result
 }
 
+// registeredCheck 在注册时冻结扩展名称，后续排序、执行和错误报告均采用同一身份。
+type registeredCheck struct {
+	Check
+	name string
+}
+
+func (check registeredCheck) Name() string { return check.name }
+
 // Auditor 按稳定名称顺序执行一组部署检查。
 type Auditor struct {
-	checks         []Check
+	checks         []registeredCheck
 	executionSlots chan struct{}
 }
 
 // NewAuditor 创建自定义部署审计器，拒绝空检查器和重复名称。
 func NewAuditor(checks ...Check) (*Auditor, error) {
 	seen := make(map[string]struct{}, len(checks))
-	validated := make([]Check, 0, len(checks))
+	validated := make([]registeredCheck, 0, len(checks))
 	for _, check := range checks {
-		if check == nil || strings.TrimSpace(check.Name()) == "" {
+		if check == nil {
 			return nil, errors.New("部署检查器名称不能为空")
 		}
-		if _, exists := seen[check.Name()]; exists {
-			return nil, fmt.Errorf("部署检查器 %q 重复", check.Name())
+		name := check.Name()
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("部署检查器名称不能为空")
 		}
-		seen[check.Name()] = struct{}{}
-		validated = append(validated, check)
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("部署检查器 %q 重复", name)
+		}
+		seen[name] = struct{}{}
+		validated = append(validated, registeredCheck{Check: check, name: name})
 	}
 	sort.Slice(validated, func(left, right int) bool {
 		return validated[left].Name() < validated[right].Name()

@@ -152,8 +152,9 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			}
 		}
 		var provenKeys, liveKeys []string
+		lease := guardedTagLease(ctx, driver)
 		var epochReverse map[string][]string
-		if getEpochIdentity(ctx, driver) != "" {
+		if getEpochIdentity(ctx, driver) != "" || memoryWindow(ctx, driver) != nil {
 			epochReverse = make(map[string][]string, len(keys))
 		}
 		missingKeys := make(map[string][]string)
@@ -183,7 +184,12 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			for _, tag := range requiredTags {
 				if containsString(reverse, tag) {
 					proven = true
-					break
+					if !preserveValue || lease.owner == "" {
+						break
+					}
+				} else if preserveValue && lease.owner != "" {
+					// 新值和真实边保留；仅当提交时能核验同一租约时，回收缺少反向证明的选中边。
+					forwardGhosts[key] = append(forwardGhosts[key], tag)
 				}
 			}
 			if proven {
@@ -203,7 +209,7 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			}
 		}
 		if fence > 0 && len(provenKeys) > 0 {
-			if err := c.cache.publishKeyInvalidation(ctx, driver, provenKeys, fence, guardedTagLease(ctx, driver)); err != nil {
+			if err := c.cache.publishKeyInvalidation(ctx, driver, provenKeys, fence, lease); err != nil {
 				return err
 			}
 		}

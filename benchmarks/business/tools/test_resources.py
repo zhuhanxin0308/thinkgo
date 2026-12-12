@@ -1,6 +1,7 @@
 """资源证据测试覆盖共享子进程、读取失败、进程变化和真实psutil采样。"""
 
 import contextlib
+import math
 import os
 import time
 import types
@@ -13,12 +14,14 @@ import resources
 
 
 class FakeProcess:
-    def __init__(self, pid, cpu=0, rss=100, pss=60, created=None):
+    def __init__(self, pid, cpu=0, rss=100, pss=60, start_ticks=0):
         self.pid = pid
         self.cpu = cpu
         self.rss = rss
         self.pss = pss
-        self.created = time.time() - 100 if created is None else created
+        # 既有进程从开机时计起，新进程由用例指定启动计数。墙钟调整不改变进程身份。
+        self.created = time.time()
+        self.start_ticks = start_ticks
         self.descendants = []
         self.denied = {}
 
@@ -68,6 +71,27 @@ def process_lookup(processes):
 
 
 class ResourceTests(unittest.TestCase):
+    def setUp(self):
+        read_start = resources._process_start_ticks
+
+        def start_ticks(process):
+            if isinstance(process, FakeProcess):
+                return process.value("start_ticks", process.start_ticks)
+            return read_start(process)
+
+        self.enterContext(mock.patch.object(resources, "_process_start_ticks", side_effect=start_ticks))
+
+    def test_existing_process_on_recently_booted_runner(self):
+        # 执行器刚启动时，既有进程的启动计数也必须落在本次开机之后。
+        with mock.patch.object(resources.time, "clock_gettime", return_value=5):
+            process = FakeProcess(100, cpu=3)
+            with mock.patch.object(resources.psutil, "Process", return_value=process):
+                sampler = resources.Sampler({"application": [process.pid]}, 60).start()
+                process.cpu += 1
+                group = sampler.stop()["groups"]["application"]
+        self.assertTrue(group["cpu_complete"])
+        self.assertEqual(group["cpu_seconds"], 1)
+
     def test_existing_process_cpu_delta_and_shared_descendants_are_counted_once(self):
         parent = FakeProcess(101, cpu=10, rss=100, pss=80)
         child = FakeProcess(102, cpu=4, rss=80, pss=40)
@@ -98,7 +122,7 @@ class ResourceTests(unittest.TestCase):
         parent = FakeProcess(201, cpu=10)
         with mock.patch.object(resources.psutil, "Process", return_value=parent):
             sampler = resources.Sampler({"application": [201]}, 60).start()
-            child = FakeProcess(202, cpu=3, created=time.time())
+            child = FakeProcess(202, cpu=3, start_ticks=math.ceil(sampler._started_boot_ticks))
             parent.descendants = [child]
             parent.cpu = 11
             report = sampler.stop()
@@ -143,6 +167,7 @@ class ResourceTests(unittest.TestCase):
         with mock.patch.object(resources.psutil, "Process", return_value=process):
             sampler = resources.Sampler({"application": [502]}, 60).start()
             process.created += 10
+            process.start_ticks += 10 * os.sysconf("SC_CLK_TCK")
             report = sampler.stop()
         self.assertFalse(report["groups"]["application"]["cpu_complete"])
         self.assertEqual(report["groups"]["application"]["missing_samples"], 1)

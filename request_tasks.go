@@ -22,11 +22,12 @@ var (
 
 // RequestTasksSnapshot 暴露实际存活任务和累计拒绝、完成、停机超时数量。
 type RequestTasksSnapshot struct {
-	Active           int
-	Operational      int
-	Completed        uint64
-	Rejected         uint64
-	ShutdownTimeouts uint64
+	ReservedBodyBytes int64
+	Active            int
+	Operational       int
+	Completed         uint64
+	Rejected          uint64
+	ShutdownTimeouts  uint64
 }
 
 type requestTaskRegistry struct {
@@ -41,22 +42,41 @@ type requestTaskRegistry struct {
 // RequestTask 绑定请求执行和真实收尾的同一租约。复制句柄后调用 Release 也只归还一次。
 type RequestTask struct {
 	registry    *requestTaskRegistry
+	bodyBytes   int64
 	operational bool
 	timeout     time.Duration
-	once        *sync.Once
+	released    *bool // 仅在 registry.mu 内访问，句柄副本共享同一标记。
 }
 
 // AcquireRequestTask 在进入业务前预约一个有限槽位，收尾超时不会提前归还槽位。
 func (app *App) AcquireRequestTask(capacity int, shutdownTimeout time.Duration) (*RequestTask, error) {
-	return app.acquireRequestTask(capacity, shutdownTimeout, false)
+	return app.AcquireRequestTaskWithOptions(RequestTaskOptions{Capacity: capacity, ShutdownTimeout: shutdownTimeout})
 }
 
 // AcquireOperationalRequestTask 为框架运维端点提供独立的有限容量，仍然参与相同的停机屏障。
 func (app *App) AcquireOperationalRequestTask(shutdownTimeout time.Duration) (*RequestTask, error) {
-	return app.acquireRequestTask(operationalRequestTaskCapacity, shutdownTimeout, true)
+	return app.AcquireRequestTaskWithOptions(RequestTaskOptions{Operational: true, ShutdownTimeout: shutdownTimeout})
 }
 
-func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operational bool) (*RequestTask, error) {
+// RequestTaskOptions 描述一次准入的并发和请求体预算。无请求体的任务不占用字节。
+type RequestTaskOptions struct {
+	Capacity        int
+	ShutdownTimeout time.Duration
+	Operational     bool
+	BodyBytes       int64
+	BodyBudget      int64
+}
+
+// AcquireRequestTaskWithOptions 在同一把锁下同时预留请求槽和字节，任一不足时均不占用。
+// 运维请求有独立槽位，仍与业务请求共享应用的字节预算。
+func (app *App) AcquireRequestTaskWithOptions(options RequestTaskOptions) (*RequestTask, error) {
+	capacity, timeout, operational := options.Capacity, options.ShutdownTimeout, options.Operational
+	if operational {
+		capacity = operationalRequestTaskCapacity
+	}
+	if options.BodyBytes < 0 || options.BodyBudget < 0 {
+		return nil, fmt.Errorf("请求体字节数和总预算不得为负")
+	}
 	if app == nil {
 		return nil, ErrNilApplication
 	}
@@ -74,7 +94,7 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 	if operational {
 		active = registry.snapshot.Operational
 	}
-	if active >= capacity {
+	if active >= capacity || options.BodyBytes > 0 && options.BodyBytes > options.BodyBudget-registry.snapshot.ReservedBodyBytes {
 		registry.snapshot.Rejected++
 		return nil, ErrRequestTaskCapacity
 	}
@@ -87,15 +107,16 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 		registry.extraBudgets[timeout]++
 	}
 	registry.snapshot.Active++
+	registry.snapshot.ReservedBodyBytes += options.BodyBytes
 	if operational {
 		registry.snapshot.Operational++
 	}
 	// 句柄和本次准入的归还标记共用一次分配，所有副本指向同一标记。
 	var lease struct {
-		task RequestTask
-		once sync.Once
+		task     RequestTask
+		released bool
 	}
-	lease.task = RequestTask{registry: registry, operational: operational, timeout: timeout, once: &lease.once}
+	lease.task = RequestTask{registry: registry, bodyBytes: options.BodyBytes, operational: operational, timeout: timeout, released: &lease.released}
 	return &lease.task, nil
 }
 
@@ -104,27 +125,30 @@ func (task *RequestTask) Release() {
 	if task == nil || task.registry == nil {
 		return
 	}
-	task.once.Do(func() {
-		registry := task.registry
-		registry.mu.Lock()
-		defer registry.mu.Unlock()
-		registry.snapshot.Active--
-		if task.timeout != registry.primaryBudget {
-			if n := registry.extraBudgets[task.timeout]; n == 1 {
-				delete(registry.extraBudgets, task.timeout)
-			} else {
-				registry.extraBudgets[task.timeout] = n - 1
-			}
+	registry := task.registry
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if *task.released {
+		return
+	}
+	*task.released = true
+	registry.snapshot.Active--
+	registry.snapshot.ReservedBodyBytes -= task.bodyBytes
+	if task.timeout != registry.primaryBudget {
+		if n := registry.extraBudgets[task.timeout]; n == 1 {
+			delete(registry.extraBudgets, task.timeout)
+		} else {
+			registry.extraBudgets[task.timeout] = n - 1
 		}
-		if task.operational {
-			registry.snapshot.Operational--
-		}
-		registry.snapshot.Completed++
-		if registry.snapshot.Active == 0 && registry.idle != nil {
-			close(registry.idle)
-			registry.idle = nil
-		}
-	})
+	}
+	if task.operational {
+		registry.snapshot.Operational--
+	}
+	registry.snapshot.Completed++
+	if registry.snapshot.Active == 0 && registry.idle != nil {
+		close(registry.idle)
+		registry.idle = nil
+	}
 }
 
 // RequestTaskSnapshot 返回当前应用的并发安全观测快照。

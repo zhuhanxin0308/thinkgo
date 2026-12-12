@@ -30,9 +30,6 @@ func decodeOpenAPISnapshot[T any](data []byte, generated bool) (T, error) {
 		}
 	}
 	if err := json.Unmarshal(data, &value); err != nil {
-		if !generated {
-			return value, err
-		}
 		structure, changed := loadableOpenAPINumbers(structure)
 		if !changed {
 			return value, err
@@ -50,8 +47,77 @@ func decodeOpenAPISnapshot[T any](data []byte, generated bool) (T, error) {
 	if countErr != nil {
 		return value, countErr
 	}
+	stripRefSiblings(reflect.ValueOf(&value))
 	snapshotRestorer{counts: counts, literals: true}.restore(reflect.ValueOf(&value).Elem(), exact)
 	return value, nil
+}
+
+// stripRefSiblings 还原 0.151 的克隆语义：$ref 旁的标准兄弟字段不进入快照。
+// 0.153 的 UnmarshalJSON 会把它们存进私有的 siblingExtras 并在 Marshal 时重新发布，
+// 这里以仅含导出字段的新值替换引用对象，使这些私有字段归零；扩展只保留 x- 键。
+// 只作用于实际引用结构体，示例/默认值里的业务数据不受影响。
+func stripRefSiblings(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return
+		}
+		switch object := v.Interface().(type) {
+		case *openapi3.Responses:
+			for _, item := range object.Map() {
+				stripRefSiblings(reflect.ValueOf(item))
+			}
+			return
+		case interface {
+			Map() map[string]*openapi3.PathItem
+		}:
+			for _, item := range object.Map() {
+				stripRefSiblings(reflect.ValueOf(item))
+			}
+			return
+		}
+		elem := v.Elem()
+		if elem.Kind() == reflect.Struct {
+			ref, ext := elem.FieldByName("Ref"), elem.FieldByName("Extensions")
+			if ref.IsValid() && ref.Kind() == reflect.String && ref.String() != "" && ext.IsValid() && ext.Kind() == reflect.Map {
+				clean := reflect.New(elem.Type()).Elem()
+				for i := range elem.NumField() {
+					if elem.Type().Field(i).IsExported() {
+						clean.Field(i).Set(elem.Field(i))
+					}
+				}
+				kept := reflect.MakeMap(ext.Type())
+				for _, key := range ext.MapKeys() {
+					if strings.HasPrefix(key.String(), "x-") {
+						kept.SetMapIndex(key, ext.MapIndex(key))
+					}
+				}
+				clean.FieldByName("Extensions").Set(kept)
+				elem.Set(clean)
+			}
+		}
+		stripRefSiblings(elem)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			field := v.Type().Field(i)
+			if field.IsExported() && field.Name != "Extensions" && field.Name != "Origin" {
+				stripRefSiblings(v.Field(i))
+			}
+		}
+	case reflect.Map:
+		if v.Type().Key().Kind() != reflect.String {
+			return
+		}
+		for _, key := range v.MapKeys() {
+			if item := v.MapIndex(key); item.Kind() == reflect.Pointer {
+				stripRefSiblings(item)
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			stripRefSiblings(v.Index(i))
+		}
+	}
 }
 
 // loadableOpenAPINumbers 只为第三方结构解码器投影越界数字，精确来源始终保持独立。
@@ -116,6 +182,7 @@ func projectJSONChildren(value any, visit func(string, any) (any, bool)) (any, b
 type snapshotRestorer struct {
 	counts   inlineCountFields
 	literals bool
+	bounds   bool
 }
 
 func (r snapshotRestorer) restore(target reflect.Value, exact any) {
@@ -154,6 +221,8 @@ func (r snapshotRestorer) restore(target reflect.Value, exact any) {
 			}
 			if r.literals {
 				restoreSchemaBounds(target.Addr().Interface().(*openapi3.Schema), schemaObject(exact))
+			} else if r.bounds {
+				nilLossySchemaBounds(target.Addr().Interface().(*openapi3.Schema), schemaObject(exact))
 			}
 		}
 	case reflect.Map:
@@ -189,6 +258,29 @@ func restoreSchemaBounds(schema *openapi3.Schema, source map[string]any) {
 	restore("exclusiveMinimum", &schema.ExclusiveMin.Value)
 	restore("exclusiveMaximum", &schema.ExclusiveMax.Value)
 	restore("multipleOf", &schema.MultipleOf)
+}
+
+// nilLossySchemaBounds 供校验文档使用：原生加载器会把越界/下溢的标准数值舍入成
+// 另一个数（如 multipleOf 下溢为 0），触发文档库新增的结构断言。精确校验器从来源
+// 原文读取这些边界，这里仅清空失真的字段，避免结构校验先于实例校验报错；不写入
+// 扩展，以免非 x- 键被当作非法扩展。
+func nilLossySchemaBounds(schema *openapi3.Schema, source map[string]any) {
+	drop := func(key string, field **float64) {
+		number, ok := source[key].(json.Number)
+		if !ok || *field == nil || numberRoundTrips(number, **field) {
+			return
+		}
+		*field = nil
+	}
+	drop("minimum", &schema.Min)
+	drop("maximum", &schema.Max)
+	drop("exclusiveMinimum", &schema.ExclusiveMin.Value)
+	drop("exclusiveMaximum", &schema.ExclusiveMax.Value)
+	// 原生校验器要求倍数因子为正。负数即使投影为零也要保留，让无样本的文档同样被拒绝。
+	// 精确的零可以无损往返，drop 会保留它。
+	if factor, ok := source["multipleOf"].(json.Number); ok && !strings.HasPrefix(factor.String(), "-") {
+		drop("multipleOf", &schema.MultipleOf)
+	}
 }
 
 // numberRoundTrips 以 JSON 的十进制数值判断往返是否损失精度，等价的 1、1.0、1e0

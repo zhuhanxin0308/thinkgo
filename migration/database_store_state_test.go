@@ -137,16 +137,58 @@ func TestDatabaseStoreSQLiteSavepointStateWithoutCGO(t *testing.T) {
 	}
 }
 
-// TestDatabaseStoreReadLockSessionStateWithoutCGO 验证只读锁会话也执行方言锁并正确释放。
+// 状态检查同样需要跨进程保护，但不初始化迁移表或推进 fencing token。
 func TestDatabaseStoreReadLockSessionStateWithoutCGO(t *testing.T) {
-	session := &migrationLockSessionProbe{dialect: "postgres", results: map[string]interface{}{"pg_advisory_lock": nil, "pg_advisory_unlock": true}}
-	store := &DatabaseStore{database: db.NewDB(nil), dialect: "postgres"}
-	called := false
-	if err := store.withMigrationReadSession(context.Background(), session, func(Store) error {
-		called = true
-		return nil
-	}); err != nil || !called {
-		t.Fatalf("只读锁会话执行失败: called=%t err=%v", called, err)
+	tests := []struct {
+		dialect, enter, leave string
+		results               map[string]any
+	}{
+		{"mysql", "GET_LOCK(", "RELEASE_LOCK(", map[string]any{"DATABASE()": "team", "GET_LOCK(": 1, "RELEASE_LOCK(": 1}},
+		{"postgres", "pg_advisory_lock(", "pg_advisory_unlock(", map[string]any{"pg_advisory_lock(": nil, "pg_advisory_unlock(": true}},
+		{"sqlserver", "sp_getapplock", "sp_releaseapplock", map[string]any{"sp_getapplock": 0, "sp_releaseapplock": 0}},
+		{"oracle", "DBMS_LOCK.REQUEST(", "DBMS_LOCK.RELEASE(", map[string]any{"SYS_CONTEXT": "db:team", "DBMS_LOCK.REQUEST(": 0, "DBMS_LOCK.RELEASE(": 0}},
+		{"sqlite", "BEGIN DEFERRED", "ROLLBACK", map[string]any{"PRAGMA busy_timeout": int64(351)}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.dialect, func(t *testing.T) {
+			session := &migrationLockSessionProbe{dialect: tc.dialect, results: tc.results}
+			store := &DatabaseStore{database: db.NewDB(nil), dialect: tc.dialect}
+			called := false
+			err := store.withMigrationReadSession(t.Context(), session, func(view Store) error {
+				called = true
+				bound := view.(*DatabaseStore)
+				sql := strings.Join(session.statements, "\n")
+				if bound.session != session || bound.fencingToken != 0 || !strings.Contains(sql, tc.enter) || strings.Contains(sql, tc.leave) {
+					t.Fatalf("只读回调未在已加锁且无写代际的会话中: %s", sql)
+				}
+				if tc.dialect == "sqlite" && !strings.Contains(sql, "FROM sqlite_master") {
+					t.Fatal("读事务尚未建立 SQLite 快照")
+				}
+				return nil
+			})
+			sql := strings.Join(session.statements, "\n")
+			if err != nil || !called || session.invalid || !strings.Contains(sql, tc.leave) {
+				t.Fatalf("只读锁未完整退出: %v, SQL=%s", err, sql)
+			}
+			if strings.Contains(sql, migrationHistoryTable) || strings.Contains(sql, migrationFenceTable) || strings.Contains(sql, "BEGIN IMMEDIATE") {
+				t.Fatalf("只读锁进行了写入准备: %s", sql)
+			}
+			if tc.dialect == "sqlite" && !strings.Contains(sql, "PRAGMA busy_timeout = 351") {
+				t.Fatal("没有恢复 SQLite 连接设置")
+			}
+		})
+	}
+}
+
+// 新增第三方驱动时不能静默退化为无跨进程保证的本地互斥。
+func TestMigrationLockUnknownDialectDoesNotEnterCallback(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		session := &migrationLockSessionProbe{dialect: "unregistered"}
+		store := &DatabaseStore{database: db.NewDB(nil), dialect: session.dialect}
+		err := store.withAcquiredMigrationSession(t.Context(), session, readOnly, func() (bool, error) { t.Fatal("未知方言进入了回调"); return false, nil })
+		if !errors.Is(err, ErrInvalidMigration) || len(session.statements) != 0 {
+			t.Fatalf("只读=%t: 未在任何 SQL 之前拒绝未知方言: %v %v", readOnly, err, session.statements)
+		}
 	}
 }
 

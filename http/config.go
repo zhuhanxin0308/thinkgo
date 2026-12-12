@@ -20,28 +20,30 @@ var ErrInvalidHTTPConfig = errors.New("HTTP 配置非法")
 const defaultRequestEndTimeout = 2 * time.Second
 
 const defaultMaxOutstandingRequests = 2048
+const defaultMaxOutstandingBodyBytes int64 = 256 << 20
 
 type serverConf struct {
-	Host                   string
-	Port                   int
-	EnableTLS              bool
-	CertFile               string
-	KeyFile                string
-	EnableHTTP3            bool
-	MethodOverrideDisabled bool
-	AllowedHosts           []string
-	TrustedProxies         []string
-	TrustedProxySet        *context.TrustedProxySet
-	ReadHeaderTimeout      time.Duration
-	ReadTimeout            time.Duration
-	WriteTimeout           time.Duration
-	IdleTimeout            time.Duration
-	ShutdownTimeout        time.Duration
-	RequestEndTimeout      time.Duration
-	MaxOutstandingRequests int
-	MaxHeaderBytes         int
-	MaxBodyBytes           int64
-	MultipartMemory        int64
+	Host                    string
+	Port                    int
+	EnableTLS               bool
+	CertFile                string
+	KeyFile                 string
+	EnableHTTP3             bool
+	MethodOverrideDisabled  bool
+	AllowedHosts            []string
+	TrustedProxies          []string
+	TrustedProxySet         *context.TrustedProxySet
+	ReadHeaderTimeout       time.Duration
+	ReadTimeout             time.Duration
+	WriteTimeout            time.Duration
+	IdleTimeout             time.Duration
+	ShutdownTimeout         time.Duration
+	RequestEndTimeout       time.Duration
+	MaxOutstandingRequests  int
+	MaxHeaderBytes          int
+	MaxBodyBytes            int64
+	MaxOutstandingBodyBytes int64
+	MultipartMemory         int64
 }
 
 type compressionConf struct {
@@ -100,9 +102,10 @@ func parseHTTPApplicationConfig(raw interface{}) (serverConf, compressionConf, e
 		"domain": true, "host": true, "port": true, "allowed_hosts": true, "trusted_proxies": true,
 		"tls": true, "http3": true, "read_header_timeout_ms": true, "read_timeout_ms": true,
 		"write_timeout_ms": true, "idle_timeout_ms": true, "shutdown_timeout_ms": true,
-		"request_end_timeout_ms":   true,
-		"max_outstanding_requests": true,
-		"max_header_bytes":         true, "max_body_bytes": true, "multipart_max_memory_mb": true, "method_override": true,
+		"request_end_timeout_ms":     true,
+		"max_outstanding_requests":   true,
+		"max_outstanding_body_bytes": true,
+		"max_header_bytes":           true, "max_body_bytes": true, "multipart_max_memory_mb": true, "method_override": true,
 	}); err != nil {
 		return serverConf{}, compressionConf{}, err
 	}
@@ -128,20 +131,21 @@ func parseHTTPApplicationConfig(raw interface{}) (serverConf, compressionConf, e
 
 func parseServerConfig(values map[string]interface{}) (serverConf, error) {
 	config := serverConf{
-		Host:                   framework.DefaultServerHost,
-		Port:                   8000,
-		AllowedHosts:           []string{},
-		TrustedProxies:         []string{},
-		ReadHeaderTimeout:      2 * time.Second,
-		ReadTimeout:            10 * time.Second,
-		WriteTimeout:           15 * time.Second,
-		IdleTimeout:            60 * time.Second,
-		ShutdownTimeout:        5 * time.Second,
-		RequestEndTimeout:      defaultRequestEndTimeout,
-		MaxOutstandingRequests: defaultMaxOutstandingRequests,
-		MaxHeaderBytes:         1 << 20,
-		MaxBodyBytes:           10 << 20,
-		MultipartMemory:        32 << 20,
+		Host:                    framework.DefaultServerHost,
+		Port:                    8000,
+		AllowedHosts:            []string{},
+		TrustedProxies:          []string{},
+		ReadHeaderTimeout:       2 * time.Second,
+		ReadTimeout:             10 * time.Second,
+		WriteTimeout:            15 * time.Second,
+		IdleTimeout:             60 * time.Second,
+		ShutdownTimeout:         5 * time.Second,
+		RequestEndTimeout:       defaultRequestEndTimeout,
+		MaxOutstandingRequests:  defaultMaxOutstandingRequests,
+		MaxHeaderBytes:          1 << 20,
+		MaxBodyBytes:            context.DefaultMaxBodyBytes,
+		MaxOutstandingBodyBytes: defaultMaxOutstandingBodyBytes,
+		MultipartMemory:         32 << 20,
 	}
 
 	var err error
@@ -219,6 +223,9 @@ func parseServerConfig(values map[string]interface{}) (serverConf, error) {
 	}
 	config.MaxHeaderBytes = int(maxHeader)
 	if config.MaxBodyBytes, err = configInteger(values, "max_body_bytes", config.MaxBodyBytes, 1, 1<<30); err != nil {
+		return serverConf{}, err
+	}
+	if config.MaxOutstandingBodyBytes, err = configInteger(values, "max_outstanding_body_bytes", config.MaxOutstandingBodyBytes, 1, math.MaxInt64); err != nil {
 		return serverConf{}, err
 	}
 	multipartMB, err := configInteger(values, "multipart_max_memory_mb", config.MultipartMemory>>20, 1, 1024)

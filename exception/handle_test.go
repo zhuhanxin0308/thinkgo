@@ -252,7 +252,7 @@ func TestRenderDebugPageMasksSensitiveData(t *testing.T) {
 
 	req := httptest.NewRequest(
 		http.MethodPost,
-		"http://example.com/debug",
+		"http://localhost/debug",
 		strings.NewReader(formBody),
 	)
 	req.RemoteAddr = "127.0.0.1:4567"
@@ -422,7 +422,7 @@ func TestRenderDebugPageOmitsBinaryBodyAndRedactsURL(t *testing.T) {
 	}
 	handler := &Handle{App: &mockExceptionApp{debug: true}, TplDir: filepath.Join(workingDir, "tpl")}
 	secret := strings.Join([]string{"query", "and", "binary", "secret"}, "-")
-	req := httptest.NewRequest(http.MethodPost, "http://example.com/debug?token="+secret+"&page=1", strings.NewReader(secret))
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/debug?token="+secret+"&page=1", strings.NewReader(secret))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Content-Type", "application/octet-stream")
 	recorder := httptest.NewRecorder()
@@ -560,7 +560,7 @@ func TestRenderMasksBusinessServerFailure(t *testing.T) {
 // TestRenderLocalDebugJSONIncludesTrace 验证仅本机调试请求能在 JSON 中获得错误消息和结构化堆栈。
 func TestRenderLocalDebugJSONIncludesTrace(t *testing.T) {
 	handler := &Handle{App: &mockExceptionApp{debug: true}}
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/debug", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/debug", nil)
 	req.RemoteAddr = "127.0.0.1:4567"
 	req.Header.Set("Accept", "application/json")
 	recorder := httptest.NewRecorder()
