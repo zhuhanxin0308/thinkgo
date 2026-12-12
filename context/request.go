@@ -903,25 +903,13 @@ func (r *Request) getJSONBodyValue(key string) (interface{}, bool) {
 }
 
 func (r *Request) paramValue(key string) (interface{}, bool) {
-	if r == nil {
-		return nil, false
-	}
-	method := r.Method(true)
-	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch {
-		if value, exists := r.postValue(key); exists {
-			return value, true
-		}
-	}
-	if value, exists := r.getValue(key); exists {
-		return value, true
+	if value, exists := r.inputValue(key); exists || r == nil {
+		return value, exists
 	}
 	r.routeMu.RLock()
 	value, ok := r.routeParams[key]
 	r.routeMu.RUnlock()
-	if ok {
-		return value, true
-	}
-	return nil, false
+	return value, ok
 }
 
 func (r *Request) setBodyError(err error) {

@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 
@@ -413,8 +412,13 @@ func (context *applicationSemanticContext) frameworkType(importPath, name string
 
 func discoverApplicationStructTypesWithContext(context *applicationSemanticContext, directory, packageName string) ([]string, bool, error) {
 	inspected, err := context.inspectApplicationPackage(directory, packageName)
-	if err != nil || !inspected.hasSource {
-		return nil, inspected.hasSource, err
+	return inspected.structTypeNames(), inspected.hasSource, err
+}
+
+// structTypeNames 与动作发现共用已检查的包，避免为读取形参再次解析源码。
+func (inspected applicationPackageSemantics) structTypeNames() []string {
+	if !inspected.hasSource {
+		return nil
 	}
 	typeNames := make([]string, 0)
 	for _, name := range inspected.packageGo.Scope().Names() {
@@ -427,8 +431,7 @@ func discoverApplicationStructTypesWithContext(context *applicationSemanticConte
 		}
 		typeNames = append(typeNames, name)
 	}
-	sort.Strings(typeNames)
-	return typeNames, true, nil
+	return typeNames
 }
 
 func applicationTypeCanUseEmptyComposite(candidate types.Type) bool {

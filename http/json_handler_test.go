@@ -58,7 +58,11 @@ func TestJSONHandlerUsesDeclaredSuccessAndExistingErrors(t *testing.T) {
 // TestJSONHandlerRetainsInputAndServiceInjection 验证统一注册仍使用当前应用和请求的参数绑定计划。
 func TestJSONHandlerRetainsInputAndServiceInjection(t *testing.T) {
 	application := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-	application.BindFactory("thinkPHPRouteCallbackService", func() interface{} { return &thinkPHPRouteCallbackService{Prefix: "user-"} })
+	if err := application.BindFactory("users.formatter", func() *thinkPHPRouteCallbackService {
+		return &thinkPHPRouteCallbackService{Prefix: "user-"}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	host := newTestHTTPHandler(t, application)
 	type input struct {
 		binding.Input

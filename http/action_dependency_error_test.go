@@ -33,13 +33,12 @@ func TestActionDependencyFactoryErrorAcrossHandlers(t *testing.T) {
 	host := newTestHTTPHandler(t, app)
 	recorder := &actionDependencyRecorder{}
 	host.exception = recorder
-	full := reflect.TypeFor[businessRepository]().String()
 	private := exception.NewBusinessException(123, "数据源初始化失败").WithStatus(http.StatusConflict)
-	if err := app.BindFactory(full, func() (businessRepository, error) { return nil, private }); err != nil {
+	if err := app.BindFactory("orders.reader", func() (businessRepository, error) { return nil, private }); err != nil {
 		t.Fatal(err)
 	}
 	shortCalls := 0
-	if err := app.BindFactory("businessRepository", func() businessRepository {
+	if err := app.BindFactory("businessRepository", func() *memoryBusinessRepository {
 		shortCalls++
 		return &memoryBusinessRepository{}
 	}); err != nil {
@@ -86,7 +85,7 @@ func TestActionDependencyFactoryErrorAcrossHandlers(t *testing.T) {
 		}
 	}
 	if shortCalls != 0 {
-		t.Errorf("完整名称绑定失败后调用了短名工厂 %d 次", shortCalls)
+		t.Errorf("接口工厂失败后调用了同名具体类型工厂 %d 次", shortCalls)
 	}
 }
 
@@ -97,8 +96,31 @@ func (resolver actionDependencyResolver) Make(name string, _ ...any) (any, error
 }
 func (actionDependencyResolver) Close() error { return nil }
 
-func TestActionDependencyFallbackRequiresDirectMissingName(t *testing.T) {
+func TestActionDependencyIgnoresTypeSpellingAndShortName(t *testing.T) {
 	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
+	target := reflect.TypeFor[businessRepository]()
+	calls := 0
+	for _, name := range []string{target.String(), target.Name()} {
+		if err := app.BindFactory(name, func() any {
+			calls++
+			return &memoryBusinessRepository{}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := newTestHTTPHandler(t, app)
+	req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil))
+	if _, err := host.resolveControllerActionService(req, target); !errors.Is(err, framework.ErrServiceNotBound) || calls != 0 {
+		t.Fatalf("缺少类型声明时尝试按名称解析，错误 %v，调用 %d 次", err, calls)
+	}
+}
+
+func TestActionDependencyResolvesOnlyDeclaredName(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
+	const registered = "orders.reader"
+	if err := app.BindFactory(registered, func() businessRepository { return &memoryBusinessRepository{} }); err != nil {
+		t.Fatal(err)
+	}
 	host := newTestHTTPHandler(t, app)
 	target := reflect.TypeFor[businessRepository]()
 	unknown := errors.New("第三方解析失败")
@@ -111,7 +133,8 @@ func TestActionDependencyFallbackRequiresDirectMissingName(t *testing.T) {
 		result  error
 		wantErr error
 	}{
-		{"直接缺失", nil, framework.ErrServiceNotBound, nil},
+		{"按注册名解析", &memoryBusinessRepository{}, nil, nil},
+		{"直接缺失", nil, framework.ErrServiceNotBound, framework.ErrServiceNotBound},
 		{"其他名称缺失", nil, differentName, differentName},
 		{"内部缺失", nil, fmt.Errorf("依赖: %w", framework.ErrServiceNotBound), framework.ErrServiceNotBound},
 		{"第三方不透明错误", nil, unknown, unknown},
@@ -121,26 +144,59 @@ func TestActionDependencyFallbackRequiresDirectMissingName(t *testing.T) {
 		{"类型错误", "unexpected", nil, framework.ErrServiceTypeMismatch},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			shortCalls := 0
+			calls := 0
 			resolver := actionDependencyResolver(func(name string) (any, error) {
-				if name == target.String() {
-					return test.value, test.result
+				calls++
+				if name != registered {
+					t.Fatalf("未使用声明的名称，解析了 %q", name)
 				}
-				shortCalls++
-				return &memoryBusinessRepository{}, nil
+				return test.value, test.result
 			})
 			req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil), fwcontext.WithServiceScope(resolver, resolver))
 			service, err := host.resolveControllerActionService(req, target)
-			if test.wantErr == nil {
-				if err != nil || shortCalls != 1 || !service.IsValid() {
-					t.Fatalf("直接缺失未解析短名: %v %v %d", service, err, shortCalls)
-				}
-				return
-			}
-			if shortCalls != 0 || !errors.Is(err, test.wantErr) {
-				t.Fatalf("错误回退或丢失原因: short=%d err=%v want=%v", shortCalls, err, test.wantErr)
+			if calls != 1 || !errors.Is(err, test.wantErr) || service.IsValid() != (test.wantErr == nil) {
+				t.Fatalf("调用次数、返回值或错误不符：calls=%d service=%v err=%v want=%v", calls, service, err, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestActionDependencyUsesTypedScopedFactory(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
+	key, err := framework.NewTypedServiceKey[businessRepository]("orders.reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	builds := 0
+	if err := framework.BindScopedTyped(app, key, func(*framework.Container) (businessRepository, error) {
+		builds++
+		return &memoryBusinessRepository{}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host := newTestHTTPHandler(t, app)
+	target := reflect.TypeFor[businessRepository]()
+	for requestIndex := 1; requestIndex <= 2; requestIndex++ {
+		scope, err := app.NewScope()
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil), fwcontext.WithServiceScope(scope, scope))
+		for range 2 {
+			if _, err := host.resolveControllerActionService(request, target); err != nil || builds != requestIndex {
+				t.Fatalf("作用域未正确复用，构造 %d 次，错误 %v", builds, err)
+			}
+		}
+		if err := request.Cleanup(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := app.Bind("secondary", func() businessRepository { return &memoryBusinessRepository{} }); err != nil {
+		t.Fatal(err)
+	}
+	request := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/", nil))
+	if _, err := host.resolveControllerActionService(request, target); !errors.Is(err, framework.ErrAmbiguousServiceType) {
+		t.Fatalf("多个接口实现未拒绝自动注入：%v", err)
 	}
 }
 

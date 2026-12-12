@@ -2,6 +2,8 @@ package command
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
 )
@@ -26,6 +28,8 @@ func (c *MakeService) Execute(input *console.Input, output *console.Output) erro
 		return fmt.Errorf("invalid service name: %w", err)
 	}
 	name := target.name
+	// 使用完整目录区分同名服务，显式解析时各个平台都使用点分名称。
+	key := strings.ReplaceAll(filepath.ToSlash(filepath.Join("service", target.directory, name)), "/", ".")
 
 	// 模板使用与 ThinkPHP AppService 一致的服务装配会话。
 	content := fmt.Sprintf(`package service
@@ -39,7 +43,7 @@ type %s struct {
 
 // Register 将服务实例注册到容器，供控制器、命令和其它服务复用。
 func (s *%s) Register(registration *framework.ServiceRegistration) error {
-	return registration.Instance("service.%s", s)
+	return registration.Instance(%q, s)
 }
 
 // Boot 确认服务持有当前应用实例。
@@ -49,7 +53,7 @@ func (s *%s) Boot() error {
 	}
 	return nil
 }
-`, name, name, name, name, name)
+`, name, name, name, key, name)
 
 	if err := writeGeneratedAppSource(c.App, target, "service", lowerGoFilename(name), []byte(content)); err != nil {
 		return fmt.Errorf("create service %s: %w", name, err)

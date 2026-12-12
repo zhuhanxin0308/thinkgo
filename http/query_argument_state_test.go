@@ -3,9 +3,11 @@ package http
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/zhuhanxin0308/thinkgo/v3"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 )
@@ -49,39 +51,38 @@ func TestQueryBindingRouteValuesPrecedeStrictQueryFailures(t *testing.T) {
 	}
 }
 
-// 名称只发现一次，取值仍在每个动作形参处执行；中间依赖可替换查询或显式覆盖。
+// 形参名来自生成清单，取值仍在每个动作形参处执行，依赖可以替换查询或显式覆盖。
 func TestQueryActionReadsCurrentValuesAcrossDependency(t *testing.T) {
-	for _, controller := range []bool{false, true} {
+	for _, direct := range []bool{false, true} {
 		for _, override := range []bool{false, true} {
-			app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-			if err := app.BindFactory("Measured", func() interface{} { return &measuredQueryController{} }); err != nil {
-				t.Fatal(err)
+			action := framework.ControllerAction{ParameterNames: []string{"first", "_", "second"}}
+			if direct {
+				action.Invoke = func(controller any, args []reflect.Value) (any, error) {
+					return controller.(*measuredQueryController).Replace(args[0].Interface().(string), args[1].Interface().(*querySwitchDependency), args[2].Interface().([]string)), nil
+				}
 			}
-			req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/query?a=before&b=old", nil))
+			app := newActionHTTPApp(t, "Measured", &measuredQueryController{}, map[string]framework.ControllerAction{"Replace": action})
+			req := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "/query?first=before&second=old", nil))
 			before, after := 0, 0
 			if override {
-				req.WithGet(map[string]any{"a": "before", "b": "old", "unused": countedQueryStringer(func() string { before++; return "unused" })})
+				req.WithGet(map[string]any{"first": "before", "second": "old", "unused": countedQueryStringer(func() string { before++; return "unused" })})
 			}
-			if err := app.BindFactory("querySwitchDependency", func() interface{} {
+			if err := app.BindFactory("query.switch", func() *querySwitchDependency {
 				if override {
-					req.WithGet(map[string]any{"b": []string{"new", "next"}, "unused": countedQueryStringer(func() string { after++; return "unused" })})
+					req.WithGet(map[string]any{"second": []string{"new", "next"}, "unused": countedQueryStringer(func() string { after++; return "unused" })})
 				} else {
-					req.Raw().URL.RawQuery = "b=new&b=next"
+					req.Raw().URL.RawQuery = "second=new&second=next"
 				}
 				return &querySwitchDependency{}
 			}); err != nil {
 				t.Fatal(err)
 			}
 			handler := newTestHTTPHandler(t, app)
-			var target route.HandlerFunc = (&measuredQueryController{}).Replace
-			if controller {
-				target = "Measured@Replace"
-			}
-			response := handler.dispatch(routeForDispatchTest(t, target), req)
+			response := handler.dispatch(routeForDispatchTest(t, "Measured@Replace"), req)
 			if response.GetStatus() != http.StatusOK || response.GetContent() != "before|new,next" {
-				t.Errorf("依赖切换查询未生效: controller=%t override=%t response=%q", controller, override, response.GetContent())
+				t.Errorf("依赖切换查询未生效: direct=%t override=%t response=%q", direct, override, response.GetContent())
 			}
-			if override && (before != 2 || after != 1) {
+			if override && (before != 1 || after != 1) {
 				t.Errorf("未绑定键的自定义格式化时点改变: before=%d after=%d", before, after)
 			}
 		}

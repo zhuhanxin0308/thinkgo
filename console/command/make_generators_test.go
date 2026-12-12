@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -122,6 +123,7 @@ func TestMakeCommandsRejectUnsafeNames(t *testing.T) {
 	}{
 		{name: "controller", cmd: &MakeController{}},
 		{name: "model", cmd: &MakeModel{}},
+		{name: "service", cmd: &MakeService{}},
 		{name: "command", cmd: &MakeCommand{}},
 		{name: "validate", cmd: &MakeValidate{}},
 		{name: "event", cmd: &MakeEvent{}},
@@ -319,6 +321,66 @@ func TestMakeServiceDoesNotEmitCommentOnlyLifecycle(t *testing.T) {
 		!strings.Contains(content, "Boot() error") ||
 		strings.Contains(content, "Register(app *framework.App)") {
 		t.Fatalf("服务模板必须使用显式注册会话并保留无参数 Boot，实际为:\n%s", content)
+	}
+	if err := cmd.Execute(&console.Input{Args: []string{"Billing"}}, generatorTestOutput()); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("重复生成服务应保留已有文件并报告冲突：%v", err)
+	}
+}
+
+// 两层目录下的同名服务具有相同的类型字符串，但 Go 类型和显式服务名都不同。
+func TestMakeServiceInjectsSameNamedTypesAcrossPackages(t *testing.T) {
+	basePath := t.TempDir()
+	writeDiscoveryModuleFixture(t, basePath, "example.com/shop")
+	cmd := &MakeService{}
+	cmd.SetApp(&framework.App{BasePath: basePath})
+	for _, name := range []string{"orders/common/Billing", "refunds/common/Billing"} {
+		if err := cmd.Execute(&console.Input{Args: []string{name}}, generatorTestOutput()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDiscoveryFixture(t, basePath, "billing_test.go", `package shop
+
+import (
+	"net/http"
+	"testing"
+
+	orders "example.com/shop/app/index/service/orders/common"
+	refunds "example.com/shop/app/index/service/refunds/common"
+	"github.com/zhuhanxin0308/thinkgo/v3"
+	"github.com/zhuhanxin0308/thinkgo/v3/testkit"
+)
+
+func TestBilling(t *testing.T) {
+	order, refund := &orders.Billing{}, &refunds.Billing{}
+	host := testkit.New(t, testkit.Options{Register: func(app *framework.App) error {
+		if err := app.Register(order); err != nil { return err }
+		if err := app.Register(refund); err != nil { return err }
+		return app.RegisterRouteLoader(func(app *framework.App) error {
+			app.Route().Get("/billing", func(a *orders.Billing, b *refunds.Billing) string {
+				if a != order || b != refund || a.App() != app || b.App() != app {
+					return "错误的服务实例"
+				}
+				return "ok"
+			})
+			return nil
+		})
+	}})
+	for name, expected := range map[string]any{"service.orders.common.Billing": order, "service.refunds.common.Billing": refund} {
+		if result, err := host.App().Make(name); err != nil || result != expected {
+			t.Fatalf("显式解析 %s 失败：%T %v", name, result, err)
+		}
+	}
+	response, err := host.JSON(http.MethodGet, "/billing", nil)
+	if err != nil || response.Code != http.StatusOK || response.Body.String() != "ok" {
+		t.Fatalf("同名服务注入错误：%v %v", response, err)
+	}
+}
+`)
+	test := exec.Command("go", "test", "-mod=mod", "-count=1", ".")
+	test.Dir = basePath
+	test.Env = append(os.Environ(), "GOWORK=off")
+	if output, err := test.CombinedOutput(); err != nil {
+		t.Fatalf("生成服务的下游 HTTP 测试失败：%v\n%s", err, output)
 	}
 }
 

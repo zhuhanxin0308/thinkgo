@@ -111,10 +111,7 @@ func (s *ServiceRegistration) stage(name string, concrete any, lifetime Lifecycl
 		if _, managed := managedServiceType(name); managed {
 			return fmt.Errorf("%w: %s", ErrProtectedServiceMutation, name)
 		}
-		b := binding{concrete: concrete, lifecycle: lifetime}
-		if !instance {
-			b.factory = compileFactoryPlan(concrete)
-		}
+		b := newBinding(concrete, lifetime, instance, nil)
 		*scope.writes = append(*scope.writes, stagedBusinessBinding{name, b, instance})
 		return nil
 	})
@@ -139,15 +136,7 @@ func (writes serviceBindingWrites) commit(app *App, publish func()) error {
 	state.lock.Lock()
 	defer state.lock.Unlock()
 	for _, change := range writes {
-		b := change.binding
-		b.generation = state.nextSequenceLocked()
-		state.bindings[change.name] = b
-		delete(state.building, change.name)
-		if change.instance {
-			state.instances[change.name] = b.concrete
-		} else {
-			delete(state.instances, change.name)
-		}
+		state.publishBindingLocked(change.name, change.binding, change.instance)
 	}
 	publish()
 	return nil

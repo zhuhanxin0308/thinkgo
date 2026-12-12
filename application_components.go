@@ -2,10 +2,18 @@ package framework
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 )
+
+// ControllerAction 由 service:discover 生成。形参名和实参都不含接收者，
+// 保留请求和服务的位置，变参占最后一个切片。Invoke 为空时仍可按名称绑定。
+type ControllerAction struct {
+	ParameterNames []string
+	Invoke         func(controller any, arguments []reflect.Value) (any, error)
+}
 
 // ApplicationComponents 描述 service:discover 为单个业务应用发现的组件。
 // 生成代码只声明静态清单，排序、错误包装和生命周期校验统一由框架完成。
@@ -15,6 +23,7 @@ type ApplicationComponents struct {
 	Middleware         []middleware.Handler
 	Providers          map[string]interface{}
 	Controllers        map[string]interface{}
+	ControllerActions  map[string]map[string]ControllerAction
 	Models             map[string]interface{}
 	ValidatorFactories map[string]interface{}
 	RouteLoader        RouteLoader
@@ -76,8 +85,13 @@ func (app *App) registerCommonComponents(components GlobalApplicationComponents,
 }
 
 func (app *App) registerTypedApplicationComponents(components ApplicationComponents) error {
+	for name := range components.ControllerActions {
+		if _, ok := components.Controllers[name]; !ok {
+			return fmt.Errorf("%w: 动作清单引用了未注册的控制器 %q", ErrInvalidRegistration, name)
+		}
+	}
 	for _, name := range sortedComponentNames(components.Controllers) {
-		if err := app.RegisterController(name, components.Controllers[name]); err != nil {
+		if err := app.registerController(name, components.Controllers[name], components.ControllerActions[name]); err != nil {
 			return fmt.Errorf("注册控制器 %s 失败: %w", name, err)
 		}
 	}

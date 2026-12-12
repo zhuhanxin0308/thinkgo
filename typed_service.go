@@ -18,7 +18,7 @@ func NewTypedServiceKey[T any](name string) (TypedServiceKey[T], error) {
 	return TypedServiceKey[T]{name: name}, nil
 }
 
-// Name 返回可供旧版容器 API 使用的稳定名称。
+// Name 返回用于显式解析的服务名。
 func (key TypedServiceKey[T]) Name() string {
 	return key.name
 }
@@ -54,7 +54,7 @@ func InstanceTyped[T any](app *App, key TypedServiceKey[T], instance T) error {
 	if isNilServiceInstance(instance) {
 		return fmt.Errorf("%w: 服务 %q 的实例为空", ErrServiceUnavailable, key.name)
 	}
-	return app.Instance(key.name, instance)
+	return key.register(app, containerMutation{typeName: containerMutationInstance, concrete: instance})
 }
 
 // ResolveTyped 从应用、容器、请求或显式作用域解析并校验泛型服务类型。
@@ -101,14 +101,16 @@ func bindTyped[T any](app *App, key TypedServiceKey[T], factory func(*Container)
 		}
 		return instance, nil
 	}
-	switch lifecycle {
-	case Singleton:
-		return app.Bind(key.name, wrapper)
-	case Factory:
-		return app.BindFactory(key.name, wrapper)
-	case Scoped:
-		return app.BindScoped(key.name, wrapper)
-	default:
-		return fmt.Errorf("%w: 服务 %q 的生命周期 %d 无效", ErrServiceUnavailable, key.name, lifecycle)
+	return key.register(app, containerMutation{typeName: containerMutationBind, concrete: wrapper, lifecycle: lifecycle})
+}
+
+// 实例和工厂在相同的应用门禁内发布，声明类型取自键，避免包装函数擦除类型。
+func (key TypedServiceKey[T]) register(app *App, mutation containerMutation) error {
+	container, err := app.ownedContainer()
+	if err != nil {
+		return err
 	}
+	mutation.abstract = key.name
+	mutation.declaredType = reflect.TypeFor[T]()
+	return container.tryMutation(mutation)
 }

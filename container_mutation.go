@@ -3,6 +3,8 @@ package framework
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 )
 
 var (
@@ -22,11 +24,12 @@ const (
 
 // containerMutation 描述一次不可拆分的容器变更，应用门禁据此先校验再提交。
 type containerMutation struct {
-	typeName  containerMutationType
-	abstract  string
-	concrete  interface{}
-	lifecycle LifecycleType
-	internal  bool
+	typeName     containerMutationType
+	abstract     string
+	concrete     interface{}
+	declaredType reflect.Type
+	lifecycle    LifecycleType
+	internal     bool
 }
 
 // TryBind 注册单例绑定，并把归属应用的生命周期拒绝作为错误返回。
@@ -92,16 +95,73 @@ func (c *Container) tryMutation(mutation containerMutation) error {
 }
 
 func (c *Container) applyMutationDirect(mutation containerMutation) {
+	state := c.sharedState()
 	switch mutation.typeName {
-	case containerMutationBind:
-		c.bindDirect(mutation.abstract, mutation.concrete, mutation.lifecycle)
-	case containerMutationInstance:
-		c.instanceDirect(mutation.abstract, mutation.concrete)
+	case containerMutationBind, containerMutationInstance:
+		instance := mutation.typeName == containerMutationInstance
+		b := newBinding(mutation.concrete, mutation.lifecycle, instance, mutation.declaredType)
+		state.lock.Lock()
+		state.publishBindingLocked(mutation.abstract, b, instance)
+		state.lock.Unlock()
 	case containerMutationDelete:
-		c.deleteDirect(mutation.abstract)
+		state.lock.Lock()
+		state.removeBindingLocked(mutation.abstract)
+		state.lock.Unlock()
 	default:
 		panic(fmt.Errorf("未知容器变更类型: %d", mutation.typeName))
 	}
+}
+
+// newBinding 只分析声明，不执行工厂。泛型键的类型优先于包装函数或实例的动态类型。
+func newBinding(concrete any, lifetime LifecycleType, instance bool, declared reflect.Type) binding {
+	b := binding{concrete: concrete, lifecycle: lifetime, serviceType: declared}
+	if !instance {
+		b.factory = compileFactoryPlan(concrete)
+	}
+	if declared == nil {
+		if b.factory != nil {
+			if b.factory.outputError == nil {
+				b.serviceType = b.factory.factory.Type().Out(0)
+			}
+		} else if typ, ok := concrete.(reflect.Type); ok && !instance {
+			b.serviceType = reflect.PointerTo(typ)
+		} else {
+			b.serviceType = reflect.TypeOf(concrete)
+		}
+	}
+	if b.serviceType == reflect.TypeFor[any]() {
+		b.serviceType = nil
+	}
+	return b
+}
+
+// 普通绑定和注册会话共用发布入口，类型索引与绑定代际在同一把锁内更新。
+func (state *containerState) publishBindingLocked(name string, b binding, instance bool) {
+	state.removeBindingLocked(name)
+	b.generation = state.nextSequenceLocked()
+	state.bindings[name] = b
+	if typ := b.serviceType; typ != nil {
+		state.serviceNames[typ] = append(state.serviceNames[typ], name)
+	}
+	if instance {
+		state.instances[name] = b.concrete
+	}
+}
+
+func (state *containerState) removeBindingLocked(name string) {
+	if typ := state.bindings[name].serviceType; typ != nil {
+		names := state.serviceNames[typ]
+		if len(names) == 1 {
+			delete(state.serviceNames, typ)
+		} else {
+			i := slices.Index(names, name)
+			state.serviceNames[typ] = slices.Delete(names, i, i+1)
+		}
+	}
+	delete(state.bindings, name)
+	delete(state.instances, name)
+	// 旧构建与等待者仍持有原来的完成信号，旧实例无法重新发布。
+	delete(state.building, name)
 }
 
 // attachApplication 把容器共享状态绑定到唯一应用；重复绑定同一应用幂等。
