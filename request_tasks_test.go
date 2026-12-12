@@ -181,3 +181,62 @@ func TestCloseTimeoutClosesApplicationRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 多个 HTTP 宿主共享应用容量，旧句柄的副本不能归还另一个请求的字节。
+func TestRequestBodyAdmission(t *testing.T) {
+	app := &App{}
+	const budget int64 = 32
+	options := RequestTaskOptions{Capacity: 64, ShutdownTimeout: time.Second, BodyBytes: budget, BodyBudget: budget}
+	held, err := app.AcquireRequestTaskWithOptions(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := *held
+	options.BodyBytes = 1
+	options.Operational = true
+	if _, err := app.AcquireRequestTaskWithOptions(options); !errors.Is(err, ErrRequestTaskCapacity) {
+		t.Fatalf("运维槽位绕过了请求体预算: %v", err)
+	}
+	options.BodyBytes = 0
+	health, err := app.AcquireRequestTaskWithOptions(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health.Release()
+	held.Release()
+	options.Operational = false
+	options.BodyBytes = 1
+	var wg sync.WaitGroup
+	accepted := make(chan *RequestTask, options.Capacity)
+	for range options.Capacity {
+		wg.Go(func() {
+			task, err := app.AcquireRequestTaskWithOptions(options)
+			if err == nil {
+				accepted <- task
+			} else if !errors.Is(err, ErrRequestTaskCapacity) {
+				t.Errorf("错误的拒绝原因: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	close(accepted)
+	duplicate.Release()
+	if got := app.RequestTaskSnapshot(); got.ReservedBodyBytes != budget || got.Active != int(budget) || len(accepted) != int(budget) || got.Rejected != uint64(options.Capacity)-uint64(budget)+1 {
+		t.Fatalf("并发准入记账错误: %+v", got)
+	}
+	for task := range accepted {
+		task.Release()
+	}
+	if got := app.RequestTaskSnapshot(); got.ReservedBodyBytes != 0 || got.Active != 0 {
+		t.Fatalf("收尾后预算未归零: %+v", got)
+	}
+	options.BodyBytes = -1
+	if _, err := app.AcquireRequestTaskWithOptions(options); err == nil {
+		t.Fatal("不得通过负数增加可用预算")
+	}
+	options.BodyBytes = 1
+	options.BodyBudget = 0
+	if _, err := app.AcquireRequestTaskWithOptions(options); !errors.Is(err, ErrRequestTaskCapacity) {
+		t.Fatal("没有预算不能预留字节")
+	}
+}
