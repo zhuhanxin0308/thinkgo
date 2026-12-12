@@ -1,8 +1,10 @@
 package openapi
 
 import (
+	"context"
 	"errors"
 	"reflect"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 )
@@ -52,6 +54,185 @@ func attachSampleReports(err error, reports map[*openapi3.Origin]error) {
 		}
 		sample.Origin = nil
 	})
+}
+
+// validateNativeStructure 原生（非精确）路径的结构校验。0.153 起样本错误的诊断会
+// 固化真实 Schema，把非 x- 扩展一并展示；而样本失败时这些扩展的结构错误本就被抑制。
+// 因此先移除 Schema 的非 x- 扩展再校验：仍有错误则其诊断已不含扩展噪声；若全部通过，
+// 说明唯一的错误来自扩展本身，恢复扩展并静音样本后重查，只报告扩展结构错误，
+// 避免再次触发业务回调。
+func validateNativeStructure(ctx context.Context, document *openapi3.T) error {
+	restore := stripDocumentSchemaExtensions(document)
+	structure := document.Validate(ctx, openapi3.EnableMultiError())
+	if structure != nil {
+		return structure
+	}
+	restore()
+	unmute := muteDocumentSamples(document)
+	structure = document.Validate(ctx, openapi3.EnableMultiError())
+	unmute()
+	return structure
+}
+
+// stripDocumentSchemaExtensions 移除文档中 Schema 的非 x- 扩展，返回恢复函数。
+// x- 扩展与业务数据不受影响；只作用于实际 Schema，示例/默认值里的数据不被改写。
+func stripDocumentSchemaExtensions(document *openapi3.T) func() {
+	saved := make(map[*openapi3.Schema]map[string]any)
+	seen := make(map[any]bool)
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			object := v.Interface()
+			if seen[object] {
+				return
+			}
+			seen[object] = true
+			switch container := object.(type) {
+			case *openapi3.Responses:
+				for _, item := range container.Map() {
+					walk(reflect.ValueOf(item))
+				}
+				return
+			case interface{ Map() map[string]*openapi3.PathItem }:
+				for _, item := range container.Map() {
+					walk(reflect.ValueOf(item))
+				}
+				return
+			}
+			if schema, ok := object.(*openapi3.Schema); ok {
+				var kept map[string]any
+				for name, value := range schema.Extensions {
+					if strings.HasPrefix(name, "x-") {
+						if kept == nil {
+							kept = make(map[string]any)
+						}
+						kept[name] = value
+					}
+				}
+				if len(kept) != len(schema.Extensions) {
+					saved[schema] = schema.Extensions
+					schema.Extensions = kept
+				}
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			for i := range v.NumField() {
+				field := v.Type().Field(i)
+				if field.IsExported() && field.Name != "Extensions" && field.Name != "Origin" {
+					walk(v.Field(i))
+				}
+			}
+		case reflect.Map:
+			if v.Type().Key().Kind() != reflect.String {
+				return
+			}
+			for _, key := range v.MapKeys() {
+				walk(v.MapIndex(key))
+			}
+		case reflect.Slice:
+			for i := range v.Len() {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(document))
+	return func() {
+		for schema, extensions := range saved {
+			schema.Extensions = extensions
+		}
+	}
+}
+
+// muteDocumentSamples 暂时清空默认值与示例，返回恢复函数，供结构重查时不再运行实例回调。
+func muteDocumentSamples(document *openapi3.T) func() {
+	var restores []func()
+	muteAny := func(p *any) {
+		if *p != nil {
+			saved := *p
+			*p = nil
+			restores = append(restores, func() { *p = saved })
+		}
+	}
+	seen := make(map[any]bool)
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			object := v.Interface()
+			if seen[object] {
+				return
+			}
+			seen[object] = true
+			switch container := object.(type) {
+			case *openapi3.Responses:
+				for _, item := range container.Map() {
+					walk(reflect.ValueOf(item))
+				}
+				return
+			case interface{ Map() map[string]*openapi3.PathItem }:
+				for _, item := range container.Map() {
+					walk(reflect.ValueOf(item))
+				}
+				return
+			}
+			switch node := object.(type) {
+			case *openapi3.Schema:
+				muteAny(&node.Default)
+				muteAny(&node.Example)
+				if node.Examples != nil {
+					saved := node.Examples
+					node.Examples = nil
+					restores = append(restores, func() { node.Examples = saved })
+				}
+			case *openapi3.Parameter:
+				muteAny(&node.Example)
+				if node.Examples != nil {
+					saved := node.Examples
+					node.Examples = nil
+					restores = append(restores, func() { node.Examples = saved })
+				}
+			case *openapi3.MediaType:
+				muteAny(&node.Example)
+				if node.Examples != nil {
+					saved := node.Examples
+					node.Examples = nil
+					restores = append(restores, func() { node.Examples = saved })
+				}
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			for i := range v.NumField() {
+				field := v.Type().Field(i)
+				if field.IsExported() && field.Name != "Extensions" && field.Name != "Origin" {
+					walk(v.Field(i))
+				}
+			}
+		case reflect.Map:
+			if v.Type().Key().Kind() != reflect.String {
+				return
+			}
+			for _, key := range v.MapKeys() {
+				walk(v.MapIndex(key))
+			}
+		case reflect.Slice:
+			for i := range v.Len() {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(document))
+	return func() {
+		for _, restore := range restores {
+			restore()
+		}
+	}
 }
 
 func walkValidationErrors(err error, visit func(error)) {
