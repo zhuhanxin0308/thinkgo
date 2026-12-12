@@ -66,6 +66,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/openapi"
+	"github.com/zhuhanxin0308/thinkgo/v3/resource"
 	model {{q .ModelImport}}
 	{{range .Imports}}{{.Alias}} {{q .Path}}
 	{{end}}
@@ -113,65 +114,39 @@ type {{.Name}}CreateRecord struct {
 	{{end}}
 }
 
-// Register{{.Name}}Routes 注册完整 CRUD 与文档，可传入应用路由门面或分组以复用鉴权中间件。
+// {{.Name}} 的字段范围由生成命令选定，五个动作共用同一份定义。
+var crud{{.Name}} = resource.CRUD[*model.{{.Name}}, {{.Key.Type}}, {{.Name}}Output]{
+	Name: {{q .Name}}, Path: {{.Name}}ResourcePath, Key: {{q .Key.Column}},
+	ReadFields: {{q (columns .Read)}}, WriteFields: {{q (columns .Create)}},
+}
+
+// Register{{.Name}}Routes 可接收应用路由门面或已配置鉴权的分组。
 func Register{{.Name}}Routes(router openapi.RouteRegistrar, registry *openapi.Registry) error {
-	operations := []struct {
-		method, path, id string
-		status int
-		handler any
-	}{
-		{http.MethodGet, {{.Name}}ResourcePath, {{q (printf "%s.list" .Name)}}, http.StatusOK, List{{.Name}}},
-		{http.MethodPost, {{.Name}}ResourcePath, {{q (printf "%s.create" .Name)}}, http.StatusCreated, Create{{.Name}}},
-		{http.MethodGet, {{.Name}}ResourcePath + "/:id", {{q (printf "%s.read" .Name)}}, http.StatusOK, Read{{.Name}}},
-		{http.MethodPatch, {{.Name}}ResourcePath + "/:id", {{q (printf "%s.update" .Name)}}, http.StatusOK, Update{{.Name}}},
-		{http.MethodDelete, {{.Name}}ResourcePath + "/:id", {{q (printf "%s.delete" .Name)}}, http.StatusNoContent, Delete{{.Name}}},
-	}
-	for _, operation := range operations {
-		if err := openapi.Handle(router, registry, openapi.Operation{
-			Method: operation.method, Path: operation.path, OperationID: operation.id,
-			SuccessStatus: operation.status, Tags: []string{ {{q .Name}} },
-		}, operation.handler); err != nil {
-			return err
-		}
-	}
-	return nil
+	return crud{{.Name}}.Register(router, registry, resource.Handlers{
+		List: List{{.Name}}, Create: Create{{.Name}}, Read: Read{{.Name}}, Update: Update{{.Name}}, Delete: Delete{{.Name}},
+	})
 }
 
 // List{{.Name}} 分页查询{{.Name}}。
 func List{{.Name}}(input {{.Name}}ListInput, recordModel *model.{{.Name}}) (*db.Paginator[{{.Name}}Output], error) {
-	return db.Paginate[{{.Name}}Output](recordModel.Field({{q (columns .Read)}}).Order({{q .Key.Column}}), input.Page, input.PageSize)
+	return crud{{.Name}}.List(recordModel, input.Page, input.PageSize)
 }
 
 // Read{{.Name}} 查询{{.Name}}详情。
-//
-// 资源不存在时返回 404。
 func Read{{.Name}}(input {{.Name}}KeyInput, recordModel *model.{{.Name}}) ({{.Name}}Output, error) {
-	record, err := find{{.Name}}(recordModel, input.{{.KeyInput}})
-	if err != nil { return {{.Name}}Output{}, err }
-	return output{{.Name}}(record), nil
+	return crud{{.Name}}.Read(recordModel, input.{{.KeyInput}})
 }
 
 // Create{{.Name}} 创建{{.Name}}。
 func Create{{.Name}}(input {{.Name}}CreateInput, request *framework.Request, app *framework.App) ({{.Name}}Output, error) {
-	var output {{.Name}}Output
-	err := transaction{{.Name}}(app, request, func(recordModel *model.{{.Name}}) error {
-		data := {{.Name}}CreateRecord{
-			{{range .Write}}{{.Name}}: input.{{.InputName}},
-			{{end}}
-		}
-		if err := recordModel.Create(&data); err != nil { return err }
-		record, err := find{{.Name}}(recordModel, data.{{.Key.Name}})
-		if err != nil { return err }
-		output = output{{.Name}}(record)
-		return nil
-	})
-	if err != nil { return {{.Name}}Output{}, err }
-	return output, nil
+	data := {{.Name}}CreateRecord{
+		{{range .Write}}{{.Name}}: input.{{.InputName}},
+		{{end}}
+	}
+	return crud{{.Name}}.Create(app, request, &data, &data.{{.Key.Name}})
 }
 
-// Update{{.Name}} 更新{{.Name}}。
-//
-// 仅修改已提交字段，资源不存在时返回 404。
+// Update{{.Name}} 仅修改本次提交的{{.Name}}字段。
 func Update{{.Name}}(input {{.Name}}UpdateInput, request *framework.Request, app *framework.App) ({{.Name}}Output, error) {
 	if {{range $index, $field := .Update}}{{if $index}} && {{end}}!input.{{.InputName}}.IsSet(){{end}} {
 		return {{.Name}}Output{}, exception.NewHttpException(http.StatusUnprocessableEntity, "至少提交一个更新字段")
@@ -180,59 +155,17 @@ func Update{{.Name}}(input {{.Name}}UpdateInput, request *framework.Request, app
 		return {{$.Name}}Output{}, exception.NewHttpException(http.StatusUnprocessableEntity, {{q (printf "字段 %s 不能清空" .Name)}})
 	}
 	{{end}}{{end}}
-	var output {{.Name}}Output
-	err := transaction{{.Name}}(app, request, func(recordModel *model.{{.Name}}) error {
-		record, err := find{{.Name}}(recordModel, input.{{.KeyInput}})
-		if err != nil { return err }
+	return crud{{.Name}}.Update(app, request, input.{{.KeyInput}}, func(record *model.{{.Name}}) {
 		{{range .Update}}if input.{{.InputName}}.IsSet() {
-			{{if .Nullable}}if input.{{.InputName}}.IsNull() { record.{{.Name}} = nil } else { record.{{.Name}} = input.{{.InputName}}.Value() }{{else}}record.{{.Name}} = input.{{.InputName}}.Value(){{end}}
+			record.{{.Name}} = input.{{.InputName}}.Value()
 		}
 		{{end}}
-		if err := record.Save(); err != nil { return err }
-		record, err = find{{.Name}}(recordModel, input.{{.KeyInput}})
-		if err != nil { return err }
-		output = output{{.Name}}(record)
-		return nil
 	})
-	if err != nil { return {{.Name}}Output{}, err }
-	return output, nil
 }
 
 // Delete{{.Name}} 删除{{.Name}}。
-//
-// 成功返回 204，资源不存在时返回 404。
 func Delete{{.Name}}(input {{.Name}}KeyInput, request *framework.Request, app *framework.App) error {
-	return transaction{{.Name}}(app, request, func(recordModel *model.{{.Name}}) error {
-		record, err := find{{.Name}}(recordModel, input.{{.KeyInput}})
-		if err != nil { return err }
-		return record.Delete()
-	})
-}
-
-func find{{.Name}}(recordModel *model.{{.Name}}, key {{.Key.Type}}) (*model.{{.Name}}, error) {
-	var record model.{{.Name}}
-	found, err := recordModel.Where({{q .Key.Column}}, key).Find(&record)
-	if err != nil { return nil, err }
-	if !found { return nil, exception.NewHttpException(http.StatusNotFound, "资源不存在") }
-	return &record, nil
-}
-
-func output{{.Name}}(record *model.{{.Name}}) {{.Name}}Output {
-	return {{.Name}}Output{
-		{{range .Read}}{{.Name}}: record.{{.Name}},
-		{{end}}
-	}
-}
-
-// transaction{{.Name}} 使用应用默认数据库与请求上下文，任何步骤失败都会回滚。
-func transaction{{.Name}}(app *framework.App, request *framework.Request, work func(*model.{{.Name}}) error) error {
-	database := app.DB()
-	if database == nil { return db.ErrDatabaseUnavailable }
-	return database.TransactionContext(request.Context(), func(tx *db.Tx) error {
-		recordModel, err := framework.ResolveModel[*model.{{.Name}}](request, db.WithModelTransaction(tx))
-		if err != nil { return err }
-		return work(recordModel)
-	})
+	return crud{{.Name}}.Delete(app, request, input.{{.KeyInput}})
 }
 `
 

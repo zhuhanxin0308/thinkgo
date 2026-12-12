@@ -56,9 +56,13 @@ func TestMakeCRUDProducesRunnableBusinessAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := readGeneratedFile(t, basePath, "app", "index", "api", "user.go")
-	if strings.Contains(source, "Secret") || strings.Contains(source, "TODO") || !strings.Contains(source, "binding.Optional") || !strings.Contains(source, "db.Paginate") {
+	if strings.Contains(source, "Secret") || strings.Contains(source, "TODO") || !strings.Contains(source, "binding.Optional") || !strings.Contains(source, "resource.CRUD[") {
 		t.Fatalf("生成结果暴露未选择字段或缺少业务能力:\n%s", source)
 	}
+	if strings.Contains(source, ".TransactionContext(") || strings.Contains(source, "func findUser(") {
+		t.Fatal("生成器仍在每个资源中复制事务和查询流程")
+	}
+	t.Logf("User 生成源码共 %d 行", strings.Count(source, "\n"))
 	readGeneratedFile(t, basePath, "app", "index", "api", "user_test.go")
 	if discovery := readGeneratedFile(t, basePath, "app", "index", applicationDiscoveryFilename); !strings.Contains(discovery, "applicationModel.User") {
 		t.Fatal("生成的处理器模型没有进入应用发现清单")
