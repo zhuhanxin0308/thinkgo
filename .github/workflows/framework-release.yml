@@ -243,6 +243,10 @@ jobs:
           pattern="$(IFS='|'; echo "${required_live_symbols[*]}")"
           GOWORK=off go test -json -tags integration -race -run "^(${pattern})$" -shuffle=on -count=1 -timeout=30m "${live_packages[@]}" | tee "$live_report"
           GOWORK=off go run -mod=readonly .gitlab/ci/assert_tests.go "${required_live_symbols[@]}" < "$live_report"
+          # 隔离进程时区，防止驱动在应用时区绑定前折叠无时区日历值。
+          for zone in UTC America/New_York; do
+            TZ="$zone" GOWORK=off go test -tags integration -race -count=1 -run '^TestLiveNeoStrictAndDetachDelete$' ./db
+          done
 
       - name: Fuzz route index parity
         shell: bash

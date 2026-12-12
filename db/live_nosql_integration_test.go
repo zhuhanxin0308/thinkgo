@@ -324,17 +324,45 @@ func TestLiveNeoStrictAndDetachDelete(t *testing.T) {
 		t.Skip("THINKGO_LIVE_NEO4J_* 未配置")
 	}
 	database := connectLiveNeo(t, config)
-	t.Run("本地时间空档", func(t *testing.T) {
-		const layout = "2006-01-02T15:04:05"
-		zone, civil := "America/New_York", "2026-03-08T02:30:00"
-		// SDK 用进程本地时区承载无时区值，选用解码时仍能无损传给框架的日历字段。
-		carrier, err := time.ParseInLocation(layout, civil, time.Local)
-		if err != nil {
+	t.Run("无时区日历保真", func(t *testing.T) {
+		previous := database.Location()
+		database.SetLocation(time.UTC)
+		t.Cleanup(func() { database.SetLocation(previous) })
+		label := liveResourceName("live_calendar")
+		t.Cleanup(func() {
+			if err := cleanupLiveNeo(database, label); err != nil {
+				t.Error(err)
+			}
+		})
+		// 两个原始日历值在纽约跳时日可能被驱动解码为同一时刻。
+		const first, second = "2026-03-08T01:30:00.123456789", "2026-03-08T02:30:00.123456789"
+		query := "CREATE (n:`" + label + "` {a:localdatetime($a), b:localdatetime($b), list:[localdatetime($a),localdatetime($b)], day:date($day), clock:localtime($clock)})"
+		params := map[string]any{"a": first, "b": second, "day": "2026-03-08", "clock": "02:30:00.123456789"}
+		if err := executeLiveNeoWrite(database, query, params); err != nil {
 			t.Fatal(err)
 		}
-		if carrier.Format(layout) != civil {
-			zone, civil = "Pacific/Apia", "2011-12-30T12:00:00"
+		for _, fields := range []string{"*", "a,b AS next,list,day,clock"} {
+			rows, err := database.Table(label).Field(fields).Select()
+			const columnCount = 5
+			if err != nil || len(rows) != 1 || len(rows[0]) != columnCount {
+				t.Fatalf("日历查询 %s 错误: %#v %v", fields, rows, err)
+			}
+			row, key := rows[0], "b"
+			if fields != "*" {
+				key = "next"
+			}
+			want := time.Date(2026, time.March, 8, 2, 30, 0, 123456789, time.UTC)
+			list, ok := row["list"].([]any)
+			if row["a"] != want.Add(-time.Hour) || row[key] != want || !ok || len(list) != 2 || list[0] != row["a"] || list[1] != want {
+				t.Fatalf("进程时区 %s 改变了 %s 的日历值: %#v", time.Local, fields, row)
+			}
+			if row["day"] != time.Date(2026, time.March, 8, 0, 0, 0, 0, time.UTC) || row["clock"] != time.Date(0, 0, 0, 2, 30, 0, 123456789, time.UTC) {
+				t.Fatalf("日期或无日期时间被改变: %#v", row)
+			}
 		}
+	})
+	t.Run("本地时间空档", func(t *testing.T) {
+		const zone, civil = "America/New_York", "2026-03-08T02:30:00"
 		location, err := time.LoadLocation(zone)
 		if err != nil {
 			t.Fatal(err)

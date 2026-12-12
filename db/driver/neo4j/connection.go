@@ -221,6 +221,7 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 	if whereClause != "" {
 		cypher += " WHERE " + whereClause
 	}
+	calendar := needsCalendarTransport(time.Local)
 	projected := fields != "" && fields != "*"
 	if projected {
 		projections := make([]string, 0)
@@ -234,9 +235,19 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 				return nil, fmt.Errorf("%w: Neo4j 投影别名 %s 重复", ErrInvalidQuery, alias)
 			}
 			aliases[alias] = struct{}{}
-			projections = append(projections, fmt.Sprintf("n.%s AS %s", field, alias))
+			if calendar {
+				projections = append(projections, alias+": n."+field)
+			} else {
+				projections = append(projections, "n."+field+" AS "+alias)
+			}
 		}
-		cypher += " RETURN " + strings.Join(projections, ", ")
+		if calendar {
+			cypher += " WITH n, {" + strings.Join(projections, ", ") + "}" + calendarReturn
+		} else {
+			cypher += " RETURN " + strings.Join(projections, ", ")
+		}
+	} else if calendar {
+		cypher += " WITH n, properties(n)" + calendarReturn
 	} else {
 		cypher += " RETURN n"
 	}
@@ -270,17 +281,25 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 	if err != nil {
 		return nil, err
 	}
+	location := c.Location()
 	rows := make([]map[string]interface{}, 0, len(records))
 	for index, record := range records {
 		if record == nil {
 			return nil, fmt.Errorf("%w: Neo4j 第 %d 行为空记录", ErrInvalidDatabaseRow, index)
+		}
+		if calendar && len(record.Keys) == 1 && record.Keys[0] == calendarColumn && len(record.Values) == 1 {
+			row, err := decodeCalendarRow(record.Values[0], location)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, row)
+			continue
 		}
 		if projected {
 			if len(record.Keys) != len(record.Values) {
 				return nil, fmt.Errorf("%w: Neo4j 第 %d 行字段数和值数不一致", ErrInvalidDatabaseRow, index)
 			}
 			row := make(map[string]interface{}, len(record.Keys))
-			location := c.Location()
 			for column, key := range record.Keys {
 				if _, duplicated := row[key]; duplicated {
 					return nil, fmt.Errorf("%w: Neo4j 第 %d 行包含重复字段 %q", ErrInvalidDatabaseRow, index, key)
@@ -301,7 +320,7 @@ func (c *Neo4jConnection) selectRequest(parent context.Context, table, fields st
 		if !ok {
 			return nil, fmt.Errorf("%w: Neo4j 返回值不是节点", ErrInvalidDatabaseRow)
 		}
-		row, err := normalizeNeo4jMapInLocation(node.Props, c.Location())
+		row, err := normalizeNeo4jMapInLocation(node.Props, location)
 		if err != nil {
 			return nil, err
 		}
