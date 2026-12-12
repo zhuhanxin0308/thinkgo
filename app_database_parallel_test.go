@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
@@ -23,121 +24,64 @@ func (c *parallelDatabaseConnector) Connect(db.Config) (db.Connection, error) {
 	return &appFakeManagerConnection{identity: db.NewConnectionID("parallel-test")}, nil
 }
 
-// TestInitDatabaseConnectionsUsesBoundedParallelism 验证多个数据库连接会并行初始化，
-// 同时仍将连接结果按稳定名称顺序安装，保持默认连接和管理器语义不变。
+var parallelDatabaseConnectorSequence atomic.Uint64
+
+// TestInitDatabaseConnectionsUsesBoundedParallelism 验证多个连接可同时初始化，且均被安装。
 func TestInitDatabaseConnectionsUsesBoundedParallelism(t *testing.T) {
-	connectorName := fmt.Sprintf("parallel_init_%d", time.Now().UnixNano())
-	release := make(chan struct{})
-	var entered atomic.Int32
-	if err := db.RegisterConnector(connectorName, &parallelDatabaseConnector{
-		entered: &entered,
-		release: release,
-	}); err != nil {
-		t.Fatalf("注册并行测试连接器失败: %v", err)
-	}
-
-	const connectionCount = 4
-	connections := make(map[string]interface{}, connectionCount)
-	for index := 0; index < connectionCount; index++ {
-		name := fmt.Sprintf("connection_%d", index)
-		connections[name] = map[string]interface{}{
-			"type":     connectorName,
-			"database": name,
-		}
-	}
-	app := &App{
-		dbManager: db.NewManager("connection_0"),
-		env:       env.NewEnv(),
-	}
-	databaseConfig := map[string]interface{}{"connections": connections}
-	done := make(chan struct{})
-	go func() {
-		app.initDatabaseConnections(databaseConfig, "connection_0")
-		close(done)
-	}()
-
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	for entered.Load() < connectionCount {
-		select {
-		case <-deadline.C:
-			enteredBeforeRelease := entered.Load()
-			close(release)
-			<-done
-			t.Fatalf("数据库连接初始化仍按串行路径执行，释放前仅进入 %d/%d 个连接器", enteredBeforeRelease, connectionCount)
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
-	close(release)
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("并行数据库连接初始化未完成")
-	}
-	for name := range connections {
-		if connection, err := app.dbManager.Connection(name); err != nil || connection == nil {
-			t.Fatalf("连接 %q 未安装到数据库管理器: connection=%v err=%v", name, connection, err)
-		}
-	}
-	if app.db == nil {
-		t.Fatal("默认数据库连接应绑定到 ServiceDB")
-	}
+	assertDatabaseInitializationConcurrency(t, 4, 4)
 }
 
-// TestInitDatabaseConnectionsCapsWorkerCount 验证连接初始化不会为每个配置项无限创建 goroutine。
+// TestInitDatabaseConnectionsCapsWorkerCount 验证配置项超过上限时不会额外启动连接。
 func TestInitDatabaseConnectionsCapsWorkerCount(t *testing.T) {
-	connectorName := fmt.Sprintf("parallel_limit_%d", time.Now().UnixNano())
-	release := make(chan struct{})
-	var entered atomic.Int32
-	if err := db.RegisterConnector(connectorName, &parallelDatabaseConnector{
-		entered: &entered,
-		release: release,
-	}); err != nil {
-		t.Fatalf("注册并发上限测试连接器失败: %v", err)
-	}
+	assertDatabaseInitializationConcurrency(t, maxDatabaseInitializationConcurrency*2, maxDatabaseInitializationConcurrency)
+}
 
-	const connectionCount = maxDatabaseInitializationConcurrency * 2
-	connections := make(map[string]interface{}, connectionCount)
-	for index := 0; index < connectionCount; index++ {
-		name := fmt.Sprintf("connection_%d", index)
-		connections[name] = map[string]interface{}{
-			"type":     connectorName,
-			"database": name,
+func assertDatabaseInitializationConcurrency(t *testing.T, connectionCount, wantBlocked int) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		connectorName := fmt.Sprintf("parallel_init_%d", parallelDatabaseConnectorSequence.Add(1))
+		release := make(chan struct{})
+		var entered atomic.Int32
+		if err := db.RegisterConnector(connectorName, &parallelDatabaseConnector{entered: &entered, release: release}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	app := &App{dbManager: db.NewManager("connection_0"), env: env.NewEnv()}
-	done := make(chan struct{})
-	go func() {
-		app.initDatabaseConnections(map[string]interface{}{"connections": connections}, "connection_0")
-		close(done)
-	}()
+		connections := make(map[string]interface{}, connectionCount)
+		for i := range connectionCount {
+			name := fmt.Sprintf("connection_%d", i)
+			connections[name] = map[string]interface{}{"type": connectorName, "database": name}
+		}
+		app := &App{dbManager: db.NewManager("connection_0"), env: env.NewEnv()}
+		done := make(chan struct{})
+		go func() {
+			app.initDatabaseConnections(map[string]interface{}{"connections": connections}, "connection_0")
+			close(done)
+		}()
 
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	for entered.Load() < maxDatabaseInitializationConcurrency {
-		select {
-		case <-deadline.C:
-			close(release)
-			<-done
-			t.Fatalf("并行初始化未达到 worker 上限，已进入 %d 个连接器", entered.Load())
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
-	time.Sleep(25 * time.Millisecond)
-	if got := entered.Load(); got != maxDatabaseInitializationConcurrency {
+		// 连接器都阻塞于 release；Wait 返回前所有可运行的 worker 都有机会进入。
+		synctest.Wait()
+		blocked := int(entered.Load())
 		close(release)
-		<-done
-		t.Fatalf("数据库初始化 worker 数量未受限，释放前进入 %d 个连接器，期望 %d", got, maxDatabaseInitializationConcurrency)
-	}
-	close(release)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("达到并发上限后数据库初始化未完成")
-	}
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("放行后数据库连接初始化未完成")
+		}
+		if blocked != wantBlocked {
+			t.Fatalf("放行前进入 %d 个连接器，期望 %d（共 %d 个配置）", blocked, wantBlocked, connectionCount)
+		}
+		if got := int(entered.Load()); got != connectionCount {
+			t.Fatalf("放行后执行了 %d 次连接，期望 %d", got, connectionCount)
+		}
+		for name := range connections {
+			if conn, err := app.dbManager.Connection(name); err != nil || conn == nil {
+				t.Fatalf("连接 %q 未安装到数据库管理器: connection=%v err=%v", name, conn, err)
+			}
+		}
+		if app.db == nil {
+			t.Fatal("默认数据库连接应绑定到 ServiceDB")
+		}
+	})
 }
 
 type panicDatabaseConnector struct{}

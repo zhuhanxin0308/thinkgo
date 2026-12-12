@@ -27,3 +27,17 @@ func TestExceptionJSONNormalizesTimesToUTC(t *testing.T) {
 		t.Fatalf("异常响应时间未统一为 UTC: %s", body)
 	}
 }
+
+func TestExceptionJSONNormalizesPromotedPrivatePointer(t *testing.T) {
+	type failureTimes struct {
+		At time.Time `json:"at"`
+	}
+	type failureDetail struct{ *failureTimes }
+	at := time.Date(2026, time.July, 25, 0, 30, 0, 0, time.FixedZone("business", 8*60*60))
+	detail := failureDetail{&failureTimes{at}}
+	recorder := httptest.NewRecorder()
+	err := writeJSON(recorder, http.StatusConflict, map[string]any{"detail": detail})
+	if err != nil || recorder.Body.String() != `{"detail":{"at":"2026-07-24T16:30:00Z"}}` || detail.At != at {
+		t.Fatalf("异常详情没有隔离并转换其公开时间：%s, %v", recorder.Body.String(), err)
+	}
+}

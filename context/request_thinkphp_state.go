@@ -37,7 +37,7 @@ type requestThinkPHPState struct {
 	createdAt time.Time
 
 	getValues    map[string]interface{}
-	getSet       bool
+	getMayFormat bool
 	postValues   map[string]interface{}
 	postSet      bool
 	cookieValues map[string]interface{}
@@ -119,8 +119,9 @@ func (r *Request) WithGet(values map[string]interface{}) *Request {
 		return r
 	}
 	state.mu.Lock()
+	// 即使传入 nil 也发布非 nil 空映射，表示显式清空 GET 并屏蔽原始查询。
 	state.getValues = cloneRequestMap(values)
-	state.getSet = true
+	state.getMayFormat = queryMayCallFormatter(state.getValues)
 	state.mu.Unlock()
 	return r
 }
@@ -476,7 +477,8 @@ func (r *Request) applyRequestFilters(value string) string {
 		return value
 	}
 	state.mu.RLock()
-	filters := append([]RequestFilter(nil), state.filters...)
+	// Filter 只发布独占的新切片，当前字符串在锁外执行这一版回调。
+	filters := state.filters
 	state.mu.RUnlock()
 	for _, filter := range filters {
 		if filter != nil {
@@ -499,10 +501,10 @@ func (r *Request) getValue(key string) (interface{}, bool) {
 	state := r.peekThinkPHPState()
 	if state != nil {
 		state.mu.RLock()
-		if state.getSet {
+		if state.getValues != nil {
 			value, ok := state.getValues[key]
 			state.mu.RUnlock()
-			return deepCloneRequestValue(value), ok
+			return value, ok
 		}
 		state.mu.RUnlock()
 	}
@@ -519,7 +521,7 @@ func (r *Request) postValue(key string) (interface{}, bool) {
 		if state.postSet {
 			value, ok := state.postValues[key]
 			state.mu.RUnlock()
-			return deepCloneRequestValue(value), ok
+			return value, ok
 		}
 		state.mu.RUnlock()
 	}
@@ -528,15 +530,12 @@ func (r *Request) postValue(key string) (interface{}, bool) {
 			return nil, false
 		}
 		value, exists := values[key]
-		return deepCloneRequestValue(value), exists
+		return value, exists
 	}
 	mediaType, _ := r.parsedMediaType()
 	if isFormMediaType(mediaType) {
-		_ = r.ensureFormParsed()
-		if r.raw != nil {
-			if values, ok := r.raw.PostForm[key]; ok && len(values) > 0 {
-				return normalizeStringSliceValue(values), true
-			}
+		if values := r.compatiblePostForm()[key]; len(values) > 0 {
+			return normalizeStringSliceValue(values), true
 		}
 	}
 	if isJSONMediaType(mediaType) {
@@ -624,45 +623,35 @@ func parseFormInput(input string) (map[string]interface{}, error) {
 	return result, nil
 }
 
-func (r *Request) getSnapshot() (map[string]interface{}, bool) {
+// 返回不可变覆盖来源及其格式化风险；nil 映射表示仍读取原始查询。
+func (r *Request) getOverrides() (values map[string]interface{}, mayFormat bool) {
 	state := r.peekThinkPHPState()
 	if state == nil {
 		return nil, false
 	}
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	if !state.getSet {
-		return nil, false
-	}
-	return cloneRequestMap(state.getValues), true
+	return state.getValues, state.getMayFormat
 }
 
-func (r *Request) postSnapshot() (map[string]interface{}, bool) {
+func (r *Request) postOverrides() (map[string]interface{}, bool) {
 	state := r.peekThinkPHPState()
 	if state == nil {
 		return nil, false
 	}
 	state.mu.RLock()
 	if state.postSet {
-		values := cloneRequestMap(state.postValues)
+		values := state.postValues
 		state.mu.RUnlock()
 		return values, true
 	}
 	state.mu.RUnlock()
 	values, _, overridden := r.parsedInputOverride()
-	return cloneRequestMap(values), overridden
+	return values, overridden
 }
 
 func (r *Request) filteredRequestValue(value interface{}) interface{} {
 	return cloneRequestValueGraph(value, r.applyRequestFilters)
-}
-
-func (r *Request) filteredRequestMap(values map[string]interface{}) map[string]interface{} {
-	result := make(map[string]interface{}, len(values))
-	for key, value := range values {
-		result[key] = r.filteredRequestValue(value)
-	}
-	return result
 }
 
 func cloneRequestMap(values map[string]interface{}) map[string]interface{} {

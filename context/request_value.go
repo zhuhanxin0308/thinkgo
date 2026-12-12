@@ -4,12 +4,36 @@ import (
 	"encoding/json"
 	"math"
 	"math/big"
+	"net/http"
 	"strconv"
 	"strings"
 )
 
 // 整数文本回退到精确解析时限制输入及指数规模，避免构造不成比例的大整数。
 const maxRequestIntegerLiteralBytes = 1024
+
+// InputValue 返回查询或请求体中指定字段的过滤副本，不包含路由变量。
+// 与 Param 一样，支持请求体的方法优先读正文。WithInput 覆盖的正文也按当前媒体类型解析。
+func (r *Request) InputValue(key string) (any, bool) {
+	value, ok := r.inputValue(key)
+	if !ok {
+		return nil, false
+	}
+	return r.filteredRequestValue(value), true
+}
+
+func (r *Request) inputValue(key string) (any, bool) {
+	if r == nil {
+		return nil, false
+	}
+	switch r.Method(true) {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		if value, exists := r.postValue(key); exists {
+			return value, true
+		}
+	}
+	return r.getValue(key)
+}
 
 // ParamInt 将参数无损解析为当前平台的 int。
 func (r *Request) ParamInt(key string, defaultValue int) int {
@@ -57,7 +81,7 @@ func (r *Request) ParamBool(key string, defaultValue bool) bool {
 	if typed, valid := value.(bool); valid {
 		return typed
 	}
-	if numeric, valid := requestValueToFloat64(value); valid {
+	if numeric, valid := requestValueToInt64(value); valid {
 		switch numeric {
 		case 0:
 			return false
@@ -269,10 +293,14 @@ func stringifyRequestValue(value interface{}) (string, bool) {
 }
 
 func normalizeStringSliceValue(values []string) interface{} {
-	if len(values) == 1 {
+	switch len(values) {
+	case 0:
+		return []string(nil)
+	case 1:
 		return values[0]
+	default:
+		return values
 	}
-	return append([]string(nil), values...)
 }
 
 func deepCloneRequestValue(value interface{}) interface{} {

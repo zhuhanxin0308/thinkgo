@@ -6,9 +6,12 @@ import (
 	"fmt"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
+	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 )
 
 // neo4jOperationExecutor 隔离官方驱动的会话生命周期，保证每次操作都消费结果并关闭会话。
+// 参数只读借用，每次托管事务尝试都将独立快照交给底层驱动。
 type neo4jOperationExecutor interface {
 	Collect(context.Context, neo4j.AccessMode, string, map[string]interface{}) ([]*neo4j.Record, error)
 	Single(context.Context, neo4j.AccessMode, string, map[string]interface{}) (*neo4j.Record, error)
@@ -76,7 +79,7 @@ func (executor *neo4jDriverExecutor) Collect(ctx context.Context, mode neo4j.Acc
 		if result == nil {
 			return nil, fmt.Errorf("%w: Neo4j 驱动返回空结果", ErrInvalidDatabaseRow)
 		}
-		return result.Collect(ctx)
+		return collectNeo4jRecords(ctx, result, contract.MaxMaterializedRows)
 	})
 	if err != nil {
 		return nil, err
@@ -84,6 +87,21 @@ func (executor *neo4jDriverExecutor) Collect(ctx context.Context, mode neo4j.Acc
 	records, ok := value.([]*neo4j.Record)
 	if !ok {
 		return nil, fmt.Errorf("%w: Neo4j managed Collect 结果类型为 %T", ErrInvalidDatabaseRow, value)
+	}
+	return records, nil
+}
+
+func collectNeo4jRecords(ctx context.Context, result neo4j.ResultWithContext, limit int) ([]*neo4j.Record, error) {
+	records := make([]*neo4j.Record, 0)
+	var record *neo4j.Record
+	for result.NextRecord(ctx, &record) {
+		if len(records) == limit {
+			return nil, fmt.Errorf("%w: 结果行数超过 %d", db.ErrQueryResultTooMany, limit)
+		}
+		records = append(records, record)
+	}
+	if err := result.Err(); err != nil {
+		return nil, err
 	}
 	return records, nil
 }

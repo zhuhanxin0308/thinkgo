@@ -22,9 +22,12 @@ func newMongoMockConnection(t *testing.T, responses ...bson.D) *MongoConnection 
 
 func newMongoMockConnectionWithMonitor(t *testing.T, monitor *event.CommandMonitor, responses ...bson.D) *MongoConnection {
 	t.Helper()
+	return newMongoMockConnectionWithOptions(t, options.Client().SetMonitor(monitor), responses...)
+}
 
+func newMongoMockConnectionWithOptions(t *testing.T, clientOptions *options.ClientOptions, responses ...bson.D) *MongoConnection {
+	t.Helper()
 	deployment := drivertest.NewMockDeployment(responses...)
-	clientOptions := options.Client().SetMonitor(monitor)
 	if err := xoptions.SetInternalClientOptions(clientOptions, "deployment", deployment); err != nil {
 		t.Fatalf("配置 MongoDB 模拟部署失败: %v", err)
 	}

@@ -34,7 +34,8 @@ func TestRecordMetadataEmbedsAndSnapshots(t *testing.T) {
 		t.Fatalf("嵌入字段映射错误: %+v %v", metadata, err)
 	}
 	target := reflect.ValueOf(user).Elem()
-	if err := m.newModelQuery().bindScannedRecord(target, target, map[string]any{"id": int64(7), "name": "before", "payload": []byte("a")}); err != nil {
+	candidate := &modelScanCandidate{value: target}
+	if err := m.newModelQuery().bindScannedRecord(candidate, target, map[string]any{"id": int64(7), "name": "before", "payload": []byte("a")}); err != nil {
 		t.Fatal(err)
 	}
 	user.Name = ""

@@ -6,6 +6,20 @@ import (
 	"strconv"
 )
 
+// responseContentBytes 仅复制一次已有字节，其他输入保持原有标量和 Stringer 合同。
+func responseContentBytes(content interface{}) ([]byte, error) {
+	if source, ok := content.([]byte); ok {
+		body := make([]byte, len(source))
+		copy(body, source)
+		return body, nil
+	}
+	text, err := responseContentString(content)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(text), nil
+}
+
 func responseContentString(content interface{}) (text string, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -15,9 +29,6 @@ func responseContentString(content interface{}) (text string, err error) {
 	}()
 	if content == nil {
 		return "", nil
-	}
-	if bytes, ok := content.([]byte); ok {
-		return string(bytes), nil
 	}
 	if stringer, ok := content.(fmt.Stringer); ok {
 		return stringer.String(), nil

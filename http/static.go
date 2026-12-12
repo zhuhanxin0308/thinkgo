@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/regularfile"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -142,7 +143,7 @@ func (h *Http) openPublicFile(urlPath string) (*os.File, os.FileInfo, bool) {
 		return nil, nil, false
 	}
 	verifiedReal, verifyErr := filepath.EvalSymlinks(targetCandidate)
-	verifiedInfo, statErr := os.Stat(verifiedReal)
+	verifiedInfo, statErr := winfile.LstatIdentity(verifiedReal)
 	if err != nil || verifyErr != nil || statErr != nil || !publicStaticTarget(publicReal, verifiedReal) || !os.SameFile(info, verifiedInfo) || !info.Mode().IsRegular() {
 		_ = file.Close()
 		return nil, nil, false

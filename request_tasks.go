@@ -33,15 +33,17 @@ type requestTaskRegistry struct {
 	mu       sync.Mutex
 	snapshot RequestTasksSnapshot
 	idle     chan struct{}
-	budgets  map[time.Duration]int
+	// 以每批首个在途任务的预算为基准；仅其他预算需要计数，均由 mu 保护。
+	primaryBudget time.Duration
+	extraBudgets  map[time.Duration]int
 }
 
-// RequestTask 绑定请求执行和真实收尾的同一租约；Release 可以安全重复调用。
+// RequestTask 绑定请求执行和真实收尾的同一租约。复制句柄后调用 Release 也只归还一次。
 type RequestTask struct {
 	registry    *requestTaskRegistry
 	operational bool
 	timeout     time.Duration
-	once        sync.Once
+	once        *sync.Once
 }
 
 // AcquireRequestTask 在进入业务前预约一个有限槽位，收尾超时不会提前归还槽位。
@@ -64,10 +66,7 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 	registry := &app.lifecycle.tasks
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	app.lifecycle.lock.Lock()
-	closed := app.lifecycle.admissionClosed
-	app.lifecycle.lock.Unlock()
-	if closed {
+	if app.lifecycle.admissionClosed.Load() {
 		registry.snapshot.Rejected++
 		return nil, ErrApplicationClosed
 	}
@@ -79,15 +78,25 @@ func (app *App) acquireRequestTask(capacity int, timeout time.Duration, operatio
 		registry.snapshot.Rejected++
 		return nil, ErrRequestTaskCapacity
 	}
-	if registry.budgets == nil {
-		registry.budgets = make(map[time.Duration]int)
+	if registry.snapshot.Active == 0 {
+		registry.primaryBudget = timeout
+	} else if timeout != registry.primaryBudget {
+		if registry.extraBudgets == nil {
+			registry.extraBudgets = make(map[time.Duration]int)
+		}
+		registry.extraBudgets[timeout]++
 	}
-	registry.budgets[timeout]++
 	registry.snapshot.Active++
 	if operational {
 		registry.snapshot.Operational++
 	}
-	return &RequestTask{registry: registry, operational: operational, timeout: timeout}, nil
+	// 句柄和本次准入的归还标记共用一次分配，所有副本指向同一标记。
+	var lease struct {
+		task RequestTask
+		once sync.Once
+	}
+	lease.task = RequestTask{registry: registry, operational: operational, timeout: timeout, once: &lease.once}
+	return &lease.task, nil
 }
 
 // Release 只在业务执行和全部后台清理实际返回之后归还容量。
@@ -100,9 +109,12 @@ func (task *RequestTask) Release() {
 		registry.mu.Lock()
 		defer registry.mu.Unlock()
 		registry.snapshot.Active--
-		registry.budgets[task.timeout]--
-		if registry.budgets[task.timeout] == 0 {
-			delete(registry.budgets, task.timeout)
+		if task.timeout != registry.primaryBudget {
+			if n := registry.extraBudgets[task.timeout]; n == 1 {
+				delete(registry.extraBudgets, task.timeout)
+			} else {
+				registry.extraBudgets[task.timeout] = n - 1
+			}
 		}
 		if task.operational {
 			registry.snapshot.Operational--
@@ -149,7 +161,17 @@ func (app *App) WaitRequestTasks(ctx context.Context) error {
 	case <-idle:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("%w: active=%d: %w", ErrRequestTasksPending, app.RequestTaskSnapshot().Active, ctx.Err())
+		// 取消与排空可能同时就绪。只复查本次等待的信号，下一代新任务不延长旧等待。
+		registry.mu.Lock()
+		select {
+		case <-idle:
+			registry.mu.Unlock()
+			return nil
+		default:
+		}
+		active := registry.snapshot.Active
+		registry.mu.Unlock()
+		return fmt.Errorf("%w: active=%d: %w", ErrRequestTasksPending, active, ctx.Err())
 	}
 }
 
@@ -177,13 +199,16 @@ func (app *App) drainRequestTasksForClose() error {
 		registry := &candidate.lifecycle.tasks
 		registry.mu.Lock()
 		candidate.lifecycle.lock.Lock()
-		candidate.lifecycle.admissionClosed = true
+		candidate.lifecycle.admissionClosed.Store(true)
 		candidate.lifecycle.lock.Unlock()
 		// 只采集仍在途的租约预算，避免最后接纳或历史任务支配关闭窗口。
-		for budget := range registry.budgets {
-			if budget > timeout {
-				timeout = budget
-			}
+		primaryActive := registry.snapshot.Active
+		for budget, count := range registry.extraBudgets {
+			primaryActive -= count
+			timeout = max(timeout, budget)
+		}
+		if primaryActive > 0 {
+			timeout = max(timeout, registry.primaryBudget)
 		}
 		registry.mu.Unlock()
 	}

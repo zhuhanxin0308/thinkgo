@@ -16,10 +16,15 @@ const (
 )
 
 // UpdateWithExpiryContext 同时 WATCH 值及过期时间，恢复时直接提交服务端原始绝对过期时刻。
-func (c *Redis) UpdateWithExpiryContext(parent context.Context, key string, ttl time.Duration, update func(interface{}, bool, time.Time) (interface{}, bool, *time.Time, error)) error {
+func (c *Redis) UpdateWithExpiryContext(parent context.Context, key string, ttl time.Duration, update func(interface{}, bool, time.Time) (interface{}, bool, *time.Time, error)) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if err := c.validateClient(); err != nil {
 		return err
 	}
@@ -32,26 +37,25 @@ func (c *Redis) UpdateWithExpiryContext(parent context.Context, key string, ttl 
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
 	physical := c.withPrefix(key)
+	route := c.epochRoute(parent, key)
+	if route != nil {
+		if !route.lease.available() {
+			return ErrRedisWritePermissionLost
+		}
+		physical = route.physical
+	}
 	for attempt := 0; attempt < maxRedisAtomicUpdateRetries; attempt++ {
 		err := c.client.Watch(ctx, func(transaction *redis.Tx) error {
-			raw, err := transaction.Get(ctx, physical).Bytes()
-			found := !errors.Is(err, redis.Nil)
-			if err != nil && found {
+			raw, found, err := readRedisAtomicValue(ctx, transaction, physical, route)
+			if err != nil {
 				return err
 			}
 			var expiry time.Time
 			var current interface{}
 			if found {
-				milliseconds, err := transaction.Do(ctx, "PEXPIRETIME", physical).Int64()
+				expiry, found, err = route.readExpiry(ctx, transaction, physical)
 				if err != nil {
 					return err
-				}
-				switch milliseconds {
-				case redisExpiryMissing:
-					found = false
-				case redisExpiryPermanent:
-				default:
-					expiry = time.UnixMilli(milliseconds)
 				}
 				if found {
 					current, err = decodeRedisJSON(raw)
@@ -70,6 +74,9 @@ func (c *Redis) UpdateWithExpiryContext(parent context.Context, key string, ttl 
 				if err != nil {
 					return err
 				}
+			}
+			if route != nil {
+				return route.commit(ctx, transaction, encoded, remove, false, ttl, override)
 			}
 			_, err = transaction.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 				switch {

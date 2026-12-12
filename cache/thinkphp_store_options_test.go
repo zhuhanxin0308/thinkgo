@@ -31,10 +31,7 @@ func TestThinkPHPStorePrefixAndDefaultExpire(t *testing.T) {
 		t.Fatalf("创建命名空间驱动失败: %v", err)
 	}
 	manager := NewCache(nil, namespaced)
-	if err := manager.ConfigureStore(defaultStoreName, StoreOptions{
-		Expire:    30 * time.Second,
-		TagPrefix: "tag:",
-	}); err != nil {
+	if err := manager.ConfigureStore(defaultStoreName, StoreOptions{Expire: 30 * time.Second}); err != nil {
 		t.Fatalf("配置默认 store 失败: %v", err)
 	}
 	if err := manager.Set("order", "paid"); err != nil {

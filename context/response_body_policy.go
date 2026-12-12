@@ -4,9 +4,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
 
-const maxResponseWriterLayers = 16
+const maxResponseWriterLayers = httpwriter.MaxLayers
 
 type responseBodyPolicy interface {
 	BodySuppressed() bool
@@ -44,10 +46,26 @@ func setHeadContentLength(w http.ResponseWriter, policy responseBodyPolicy, stat
 	header.Set("Content-Length", strconv.FormatInt(size, 10))
 }
 
-func (r *Response) commitHead(w http.ResponseWriter) error {
+// commitHeader 读取已经同步发生的提交结果，不强制刷新延迟提交的压缩写入器。
+func (r *Response) commitHeader(w http.ResponseWriter) error {
 	w.WriteHeader(r.status)
-	if provider, ok := w.(interface{ CommitError() error }); ok {
-		return errors.Join(r.err, markResponseTransmissionError(provider.CommitError()))
+	return errors.Join(r.err, markResponseTransmissionError(responseCommitError(w)))
+}
+
+func responseCommitError(w http.ResponseWriter) error {
+	for range maxResponseWriterLayers {
+		if provider, ok := w.(interface{ CommitError() error }); ok {
+			return provider.CommitError()
+		}
+		if bridge, ok := w.(interface{ FrameworkResponseWriter() http.ResponseWriter }); ok {
+			w = bridge.FrameworkResponseWriter()
+			continue
+		}
+		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = wrapper.Unwrap()
 	}
-	return r.err
+	return nil
 }

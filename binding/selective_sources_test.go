@@ -53,6 +53,63 @@ func TestBindIgnoresUnselectedSnapshotCost(t *testing.T) {
 	}
 }
 
+// 已选来源中的无关字段不应随着每次绑定重复生成独立快照。
+func TestBindProjectsSelectedMetadata(t *testing.T) {
+	const extraFields, runs = 32, 50
+	measure := func(extra int) float64 {
+		raw := httptest.NewRequest(http.MethodGet, "/?page=2", nil)
+		raw.Header.Set("X-Token", "token")
+		raw.Header.Set("Cookie", "session=current")
+		for i := range extra {
+			name := fmt.Sprintf("unused%d", i)
+			raw.URL.RawQuery += "&" + name + "=extra"
+			raw.Header.Set("X-"+name, "extra")
+			raw.Header.Add("Cookie", name+"=extra")
+		}
+		request := fwcontext.MustNewRequest(raw)
+		var input struct {
+			Page    int    `query:"page"`
+			Token   string `header:"x-token"`
+			Session string `cookie:"session"`
+		}
+		return testing.AllocsPerRun(runs, func() {
+			if err := Bind(request, &input); err != nil || input.Page != 2 || input.Token != "token" || input.Session != "current" {
+				t.Fatalf("字段绑定结果异常: %#v %v", input, err)
+			}
+		})
+	}
+	plain, extended := measure(0), measure(extraFields)
+	if extended > plain {
+		t.Fatalf("额外元数据增加绑定分配: %.0f → %.0f", plain, extended)
+	}
+}
+
+// 已知字段无需分配排序空间，只有错误输出才需要稳定的字段顺序。
+func TestUnknownFieldsSortsOnlyRejectedFields(t *testing.T) {
+	const runs, width = 50, 64
+	object := make(map[string]any, width)
+	known := make(map[string]bool, width)
+	for i := range width {
+		key := fmt.Sprintf("field%d", i)
+		object[key], known[key] = i, true
+	}
+	if allocations := testing.AllocsPerRun(runs, func() {
+		state := bindState{}
+		unknownFields(&state, object, known, "body")
+		if len(state.issues) != 0 {
+			t.Fatal("已声明字段被拒绝")
+		}
+	}); allocations != 0 {
+		t.Fatalf("正常请求仍为字段排序分配内存: %.0f 次", allocations)
+	}
+	object["z"], object["a"] = nil, false
+	state := bindState{}
+	unknownFields(&state, object, known, "body")
+	if len(state.issues) != 2 || state.issues[0].Field != "body.a" || state.issues[1].Field != "body.z" {
+		t.Fatalf("未声明字段错误顺序异常: %v", state.issues)
+	}
+}
+
 // TestUnvalidatedNodesAvoidFieldDataMaps 验证无规则宽对象只分配动态字段路径和未知字段排序所需空间。
 func TestUnvalidatedNodesAvoidFieldDataMaps(t *testing.T) {
 	const allocationRuns = 100

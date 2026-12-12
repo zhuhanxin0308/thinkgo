@@ -1,7 +1,6 @@
 package db
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 )
@@ -23,16 +22,21 @@ func (q *Query) resolveTable() string {
 	return q.db.prefix + q.table
 }
 
+// wildcardFields 判断字段列表是否表示当前表的实时列集。
+func wildcardFields(fields string) bool {
+	fields = strings.TrimSpace(fields)
+	return fields == "" || fields == "*"
+}
+
 // selectProjection 让 JOIN 的通配投影只返回主表列，避免同名列覆盖。
 func (q *Query) selectProjection() string {
-	fields := strings.TrimSpace(q.fields)
-	if fields == "" || fields == "*" {
+	if wildcardFields(q.fields) {
 		if len(q.joins) > 0 {
 			return q.resolveTable() + ".*"
 		}
 		return "*"
 	}
-	return fields
+	return strings.TrimSpace(q.fields)
 }
 
 // resolveJoinTable 为 JOIN 表套用与主表一致的前缀规则，避免主表带前缀而 JOIN 表不带导致表名错配。
@@ -196,14 +200,15 @@ func (q *Query) logContext() map[string]interface{} {
 	if currentBuilder := q.builder(); currentBuilder != nil {
 		dialect = currentBuilder.DialectName()
 	}
-	where := make([]string, 0, len(q.where))
-	for _, condition := range q.where {
+	clauses, _ := q.sqlParts()
+	where := make([]string, 0, len(clauses))
+	for _, condition := range clauses {
 		where = append(where, redactSQLText(condition, dialect))
 	}
 	return map[string]interface{}{
 		"table":     q.table,
 		"where":     where,
-		"arg_count": len(q.args),
+		"arg_count": q.argumentCount(),
 		"order":     q.order,
 		"limit":     q.limit,
 		"offset":    q.offset,
@@ -304,7 +309,8 @@ func (q *Query) BuildSelectSQL() (string, []interface{}, error) {
 		}
 	}
 	var sqlBuilder strings.Builder
-	allArgs := make([]interface{}, 0, len(q.args)+len(q.havingArgs))
+	where, args := q.sqlParts()
+	allArgs := make([]interface{}, 0, len(args)+len(q.havingArgs))
 
 	sqlBuilder.WriteString("SELECT ")
 	if q.distinct {
@@ -324,10 +330,10 @@ func (q *Query) BuildSelectSQL() (string, []interface{}, error) {
 		sqlBuilder.WriteString(fmt.Sprintf(" %s %s ON %s", join.joinType, joinTable, join.condition))
 	}
 
-	if len(q.where) > 0 {
+	if len(where) > 0 {
 		sqlBuilder.WriteString(" WHERE ")
-		sqlBuilder.WriteString(strings.Join(q.where, " AND "))
-		allArgs = append(allArgs, q.args...)
+		sqlBuilder.WriteString(strings.Join(where, " AND "))
+		allArgs = append(allArgs, args...)
 	}
 
 	if group != "" {
@@ -362,17 +368,8 @@ func (q *Query) BuildSelectSQL() (string, []interface{}, error) {
 		sqlBuilder.WriteString(lockSpec.Tail)
 	}
 
-	// allArgs owns its outer slice; detach mutable values before crossing the public boundary.
-	for index, value := range allArgs {
-		if data, ok := value.([]byte); ok {
-			allArgs[index] = bytes.Clone(data)
-		} else {
-			cloned, err := cloneDatabaseValue(value)
-			if err != nil {
-				return "", nil, err
-			}
-			allArgs[index] = cloned
-		}
+	if err := detachBoundValues(allArgs); err != nil {
+		return "", nil, err
 	}
 	return sqlBuilder.String(), allArgs, nil
 }
@@ -385,38 +382,27 @@ func (q *Query) needsRawSelect() bool {
 
 // clone 克隆一个全新的 Query 实例，用于保证链式调用状态完全隔离和安全。
 func (q *Query) clone() *Query {
-	return q.cloneWithCapacity(0, 0)
-}
-
-// cloneWithCapacity 为批量条件派生查询预留 where 与参数容量。
-func (q *Query) cloneWithCapacity(whereExtra, argsExtra int) *Query {
 	if q == nil {
 		return nil
 	}
 	cloned := *q
-	cloned.predicate = q.predicate.clone()
-	if q.where == nil && whereExtra <= 0 {
-		cloned.where = nil
-	} else {
-		whereCapacity := len(q.where)
-		if whereExtra > 0 {
-			whereCapacity += whereExtra
-			if whereCapacity < len(q.where) {
-				whereCapacity = len(q.where)
-			}
+	if q.complexWhereArgs {
+		where, args := q.sqlParts()
+		if _, err := cloneDatabaseValues(args); err != nil {
+			// 派生失败仍保留条件供诊断，后续错误日志只能统计成功保存的绑定。
+			cloned.queryConditions = queryConditions{where: where, nodes: q.fullPredicate().nodes, nodeBuilder: q.nodeBuilder}
+			cloned.complexWhereArgs = false
+			cloned.setError(err)
 		}
-		cloned.where = make([]string, len(q.where), whereCapacity)
-		copy(cloned.where, q.where)
 	}
-	var err error
-	cloned.args, err = cloneDatabaseValuesWithExtraCapacity(q.args, argsExtra)
-	if err != nil {
-		cloned.setError(err)
-	}
-	cloned.joins = append([]joinClause(nil), q.joins...)
-	cloned.havingArgs, err = cloneDatabaseValues(q.havingArgs)
-	if err != nil {
-		cloned.setError(err)
+	// 原生标量和字节等已隔离且满足节点预算；复杂值保留整组派生时的预算检查。
+	if q.complexHavingArgs {
+		var err error
+		cloned.havingArgs, err = cloneDatabaseValues(q.havingArgs)
+		if err != nil {
+			cloned.complexHavingArgs = false
+			cloned.setError(err)
+		}
 	}
 	cloned.setExprs = append([]setExpression(nil), q.setExprs...)
 	if q.aggregateExpression != nil {
@@ -430,12 +416,17 @@ func (q *Query) operationPredicate() (Predicate, error) {
 	if q == nil {
 		return newPredicate(), nil
 	}
-	predicate := q.predicate.clone()
+	predicate := q.fullPredicate().clone()
 	return predicate, predicate.err
 }
 
 // appendQueryNode 以条件树为来源，同步生成 SQL 执行路径使用的派生缓存。
 func (q *Query) appendQueryNode(connector string, node PredicateNode, builder Builder) *Query {
+	return q.appendCondition(connector, node, builder, nil)
+}
+
+// 批量追加只让第一个通过校验的条件开块。被拒绝的条件不会分隔前后有效的 OR。
+func (q *Query) appendCondition(connector string, node PredicateNode, builder Builder, batchCapacity *int) *Query {
 	node, err := clonePredicateNode(node)
 	if err != nil {
 		return q.setError(err)
@@ -444,14 +435,26 @@ func (q *Query) appendQueryNode(connector string, node PredicateNode, builder Bu
 	if err != nil {
 		return q.setError(err)
 	}
-	if !q.appendQueryArguments(&q.args, args) {
-		return q
+	if err := q.validateQueryArgumentAppend(len(args)); err != nil {
+		return q.setError(err)
 	}
-	q.predicate.builder = builder
-	q.predicate.nodes = appendPredicateNode(q.predicate.nodes, connector, node)
+	switch {
+	case connector == "OR":
+		q.detachLastBlock()
+	case batchCapacity == nil:
+		q.startBlock(0)
+	case *batchCapacity > 0:
+		q.startBlock(*batchCapacity)
+		*batchCapacity = 0
+	}
+	q.args = append(q.args, args...)
+	q.trackComplexArgs(args)
+	q.nodeBuilder = builder
+	q.nodes = appendPredicateNode(q.nodes, connector, node)
 	if connector == "OR" && len(q.where) > 0 {
 		last := len(q.where) - 1
-		combined, _, err := predicateNodeSQL(q.predicate.nodes[last], builder)
+		// 绑定已经追加，旧节点仍须按当前方言重新引用标识符并复核 Raw 条件。
+		combined, err := redrawPredicateSQL(q.nodes[last], builder, q.where[last], clause)
 		if err != nil {
 			return q.setError(err)
 		}

@@ -1,13 +1,18 @@
 package db
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
+)
 
 // maxQueryArguments 是无具体 SQL 方言时的统一绑定参数上限。
 // 该值与 PostgreSQL/MySQL 的保守预算一致，用于阻止异常大的查询构建分配。
 const (
 	maxQueryArguments = 65535
 	// maxQueryResultRows 限制单次物化查询的显式分页大小，超大结果应使用 Each 或 Chunk。
-	maxQueryResultRows = 100000
+	maxQueryResultRows = contract.MaxMaterializedRows
 )
 
 // validateArgumentBudget 校验追加参数后是否仍处于预算内。
@@ -43,6 +48,13 @@ func maxQueryArgumentsForBuilder(queryBuilder Builder) int {
 
 // databaseQueryBuilder 返回 DB 当前 SQL 连接的方言构建器。
 func databaseQueryBuilder(db *DB) Builder {
+	if native := databaseSQLConnection(db); native != nil {
+		return native.Builder
+	}
+	return nil
+}
+
+func databaseSQLConnection(db *DB) *SQLConnection {
 	if db == nil {
 		return nil
 	}
@@ -52,11 +64,8 @@ func databaseQueryBuilder(db *DB) Builder {
 	if managed == nil {
 		return nil
 	}
-	sqlConnection, ok := managed.connection.(*SQLConnection)
-	if !ok || sqlConnection == nil {
-		return nil
-	}
-	return sqlConnection.Builder
+	native, _ := managed.connection.(*SQLConnection)
+	return native
 }
 
 // validateBindParameterBudget 校验一条 SQL 的全部绑定参数数量。
@@ -96,19 +105,29 @@ func (q *Query) validateQueryArgumentAppend(additional int) error {
 		return fmt.Errorf("%w: 查询构建器为空", ErrInvalidQuery)
 	}
 	limit := maxQueryArgumentsForQuery(q)
-	if len(q.havingArgs) > int(^uint(0)>>1)-len(q.args) {
+	if len(q.havingArgs) > int(^uint(0)>>1)-q.argumentCount() {
 		return fmt.Errorf("%w: 查询参数数量溢出", ErrQueryArgumentsTooMany)
 	}
-	return validateArgumentBudget(len(q.args)+len(q.havingArgs), additional, limit)
+	return validateArgumentBudget(q.argumentCount()+len(q.havingArgs), additional, limit)
 }
 
-// appendQueryArguments 接收条件编译器已经隔离的参数，在追加前执行统一预算检查。
-func (q *Query) appendQueryArguments(target *[]interface{}, values []interface{}) bool {
+// appendHavingArguments 在发布前隔离编译器透传的用户参数。空条件无需复制绑定前缀。
+func (q *Query) appendHavingArguments(values []interface{}) bool {
 	if err := q.validateQueryArgumentAppend(len(values)); err != nil {
 		q.setError(err)
 		return false
 	}
-	*target = append(*target, values...)
+	if len(values) == 0 {
+		return true
+	}
+	cloned, err := cloneDatabaseValues(values)
+	if err != nil {
+		q.setError(err)
+		return false
+	}
+	// 必须先限制容量，否则对共享只读前缀的 append 可能覆盖兄弟查询的绑定。
+	q.havingArgs = append(slices.Clip(q.havingArgs), cloned...)
+	q.complexHavingArgs = q.complexHavingArgs || !databaseSingleNodeValues(cloned)
 	return true
 }
 
@@ -148,7 +167,7 @@ func (q *Query) replaceHavingArguments(values []interface{}) bool {
 		q.setError(fmt.Errorf("%w: 查询构建器为空", ErrInvalidQuery))
 		return false
 	}
-	if err := validateArgumentBudget(len(q.args), len(values), maxQueryArgumentsForQuery(q)); err != nil {
+	if err := validateArgumentBudget(q.argumentCount(), len(values), maxQueryArgumentsForQuery(q)); err != nil {
 		q.setError(err)
 		return false
 	}
@@ -158,5 +177,6 @@ func (q *Query) replaceHavingArguments(values []interface{}) bool {
 		return false
 	}
 	q.havingArgs = cloned
+	q.complexHavingArgs = !databaseSingleNodeValues(cloned)
 	return true
 }

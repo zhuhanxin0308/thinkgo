@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,13 +223,86 @@ func assertLiveSQLQueryAndTransactionContract(t *testing.T, driver string) {
 // TestLiveMySQLQueryAndTransactionContract 验证真实 MySQL 的主键回传、批量写入、类型映射、流式读取与事务语义。
 func TestLiveMySQLQueryAndTransactionContract(t *testing.T) {
 	assertLiveSQLQueryAndTransactionContract(t, "mysql")
+	t.Run("无符号批量写入", testLiveMySQLUnsignedBatch)
+	t.Run("显式主键目录", testMySQLCatalogPrimaryKeys)
+}
+
+func testLiveMySQLUnsignedBatch(t *testing.T) {
+	config, ok := liveSQLConfigFromEnv("mysql")
+	if !ok {
+		t.Skip("MySQL 真实服务环境变量未配置")
+	}
+	const packetBytes = 32 << 10
+	config.Params["maxAllowedPacket"] = strconv.Itoa(packetBytes)
+	conn, err := (&connector.Mysql{}).Connect(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := db.NewDB(conn)
+	t.Cleanup(func() { _ = database.Close() })
+	table := liveSQLTableName()
+	if _, err := database.Execute("CREATE TABLE " + table + " (id BIGINT UNSIGNED PRIMARY KEY, payload BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := database.Execute("DROP TABLE " + table); err != nil {
+			t.Error(err)
+		}
+	})
+	type externalID uint64
+	const first = uint64(math.MaxInt64)
+	last := externalID(math.MaxUint64)
+	payload := strings.Repeat("x", packetBytes/2)
+	row := func(id interface{}) map[string]interface{} {
+		return map[string]interface{}{"id": id, "payload": payload}
+	}
+	query := database.Table(table)
+	rows := []map[string]interface{}{row(first), row(first + 1), row(&last)}
+	if affected, err := query.InsertAll(rows); err != nil || affected != int64(len(rows)) {
+		t.Fatalf("跨包插入无符号主键失败: affected=%d err=%v", affected, err)
+	}
+	got, err := database.Query("SELECT CAST(id AS CHAR) AS exact_id FROM " + table + " ORDER BY id")
+	if err != nil || len(got) != len(rows) {
+		t.Fatalf("读取无符号主键失败: rows=%v err=%v", got, err)
+	}
+	for index, want := range []uint64{first, first + 1, uint64(last)} {
+		if raw := liveSQLText(got[index]["exact_id"]); raw != strconv.FormatUint(want, 10) {
+			t.Errorf("无符号主键精度丢失: got=%q want=%d", raw, want)
+		}
+	}
+	if affected, err := query.InsertAll([]map[string]interface{}{row(uint64(1)), row(uint64(last))}); err == nil || affected != 0 {
+		t.Fatalf("最后一批重复主键必须回滚: affected=%d err=%v", affected, err)
+	}
+	if count, err := query.Where("id", 1).Count(); err != nil || count != 0 {
+		t.Fatalf("回滚后仍可见前批主键: count=%d err=%v", count, err)
+	}
 }
 
 // TestLivePostgreSQLQueryAndTransactionContract 验证真实 PostgreSQL 的 RETURNING、批量写入、类型映射、流式读取与事务语义。
 func TestLivePostgreSQLQueryAndTransactionContract(t *testing.T) {
+	t.Run("无时区时间读取", func(t *testing.T) {
+		database := connectLiveSQL(t, "pgsql")
+		checkWallClockSQLReads(t, database, liveSQLTableName())
+		location, err := time.LoadLocation("America/New_York")
+		if err != nil {
+			t.Fatal(err)
+		}
+		database.SetLocation(location)
+		rows, err := database.QueryContext(t.Context(), "SELECT TIMESTAMPTZ '2026-03-08 02:30:00.123456+00' AS at")
+		instant := time.Date(2026, time.March, 8, 2, 30, 0, 123456000, time.UTC)
+		if err != nil || len(rows) != 1 || rows[0]["at"] != instant.In(location) {
+			t.Fatalf("有偏移量的同一输入应保留绝对时刻: %v, %v", rows, err)
+		}
+	})
 	assertLiveSQLQueryAndTransactionContract(t, "pgsql")
 	t.Run("wildcard follows live schema", func(t *testing.T) {
 		database := connectLiveSQL(t, "pgsql")
+		if err := database.WithConnection(func(conn db.Connection) error {
+			conn.(*db.SQLConnection).DB.SetMaxOpenConns(1)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		table := liveSQLTableName()
 		if _, err := database.Execute("CREATE TABLE " + table + " (id BIGINT PRIMARY KEY)"); err != nil {
 			t.Fatal(err)
@@ -244,21 +319,51 @@ func TestLivePostgreSQLQueryAndTransactionContract(t *testing.T) {
 		if _, err := database.GetSchemaInfo(ctx, table, true); err != nil {
 			t.Fatal(err)
 		}
-		query := database.Table(table).Where("id", 1).WithContext(ctx)
-		if rows, err := query.Select(); err != nil || len(rows) != 1 || len(rows[0]) != 1 {
-			t.Fatalf("DDL 前的投影应包含一列: %v %v", rows, err)
+		other := createLiveSQLTable(t, database, "pgsql")
+		base := database.Table(table).Where(table+".id", 1).WithContext(ctx)
+		queries := map[string]*db.Query{
+			"默认":   base,
+			"空白星号": base.Field(" * "),
+			"默认关联": base.LeftJoin(other, table+".id = "+other+".id"),
+			"去重星号": base.Distinct(),
 		}
+		checkRows := func(afterDDL bool) {
+			t.Helper()
+			for name, query := range queries {
+				check := func(mode string, rows []map[string]interface{}, err error) {
+					t.Helper()
+					if err != nil || len(rows) != 1 || rows[0]["id"] != int64(1) {
+						t.Errorf("%s %s 读取行失败: %v %v", name, mode, rows, err)
+						return
+					}
+					role, exists := rows[0]["role"]
+					if exists != afterDDL || afterDDL && role != "reader" {
+						t.Errorf("%s %s 未读取当前列定义: %v", name, mode, rows)
+					}
+				}
+				rows, err := query.Select()
+				check("Select", rows, err)
+				var streamed []map[string]interface{}
+				err = query.Each(func(row map[string]interface{}) bool {
+					streamed = append(streamed, row)
+					return true
+				})
+				check("Each", streamed, err)
+			}
+		}
+		checkRows(false)
 		if _, err := database.Execute("ALTER TABLE " + table + " ADD COLUMN role TEXT DEFAULT 'reader'"); err != nil {
 			t.Fatal(err)
 		}
-		if rows, err := query.Select(); err != nil || len(rows) != 1 || rows[0]["role"] != "reader" {
-			t.Fatalf("同一连接应直接读取 DDL 后的列: %v %v", rows, err)
-		}
+		checkRows(true)
 	})
 }
 
 // TestLivePostgreSQLGeneratedColumnSchema 验证序列列和身份列都能被识别为自动生成。
 func TestLivePostgreSQLGeneratedColumnSchema(t *testing.T) {
+	t.Run("搜索路径", testPostgresCatalogSearchPath)
+	t.Run("主键约束", testPostgresCatalogPrimaryKeys)
+	t.Run("域可空性", testPostgresCatalogDomainNullability)
 	database := connectLiveSQL(t, "pgsql")
 	serialTable := createLiveSQLTable(t, database, "pgsql")
 	identityTable := liveSQLTableName()

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/operationctx"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -20,20 +21,27 @@ import (
 const (
 	defaultMongoOpTimeout    = 10 * time.Second
 	maxMongoLikeLength       = 4096
-	maxMongoMaterializedRows = 100000
+	maxMongoMaterializedRows = contract.MaxMaterializedRows
 )
 
 // MongoConnection 将统一查询接口映射为有界上下文的 MongoDB 操作。
 type MongoConnection struct {
-	Client           *mongo.Client
-	Database         string
-	OperationTimeout time.Duration
-	closeOnce        sync.Once
-	closeErr         error
-	locationMu       sync.RWMutex
-	location         *time.Location
-	identity         ConnectionID
-	identityOnce     sync.Once
+	Client            *mongo.Client
+	Database          string
+	OperationTimeout  time.Duration
+	defaultBSONClient *mongo.Client
+	closeOnce         sync.Once
+	closeErr          error
+	locationMu        sync.RWMutex
+	location          *time.Location
+	identity          ConnectionID
+	identityOnce      sync.Once
+}
+
+// NewConnectionWithDefaultBSON 包装使用驱动默认 BSON 注册表的客户端。
+// 默认解码器为每行分配独占的文档、数组和二进制缓冲区；自定义解码器应通过 MongoConnection 的 Client 字段注入。
+func NewConnectionWithDefaultBSON(client *mongo.Client, database string, timeout time.Duration) *MongoConnection {
+	return &MongoConnection{Client: client, Database: database, OperationTimeout: timeout, defaultBSONClient: client}
 }
 
 func (c *MongoConnection) ConnectionID() ConnectionID {
@@ -138,8 +146,8 @@ func (c *MongoConnection) Insert(parent context.Context, request InsertRequest) 
 	if len(data) == 0 {
 		return InsertResult{}, fmt.Errorf("%w: MongoDB insert data cannot be empty", ErrInvalidQuery)
 	}
-	if err := validateDataKeys(data); err != nil {
-		return InsertResult{}, fmt.Errorf("%w: invalid MongoDB field: %w", ErrInvalidQuery, err)
+	if err := validateMongoSnapshotFields(data); err != nil {
+		return InsertResult{}, err
 	}
 	data, err = remapMongoPrimaryKeyData(data, request.PrimaryKey(), request.ModelPrimaryKey())
 	if err != nil {
@@ -170,11 +178,12 @@ func (c *MongoConnection) Update(parent context.Context, request UpdateRequest) 
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	filter, err := c.compilePredicate(request.Predicate(), request.PrimaryKey(), request.ModelPrimaryKey())
+	predicate := request.Predicate()
+	filter, err := c.compilePredicate(predicate, request.PrimaryKey(), request.ModelPrimaryKey())
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	if request.Predicate().Empty() {
+	if predicate.Empty() {
 		return UpdateResult{}, ErrUnsafeFullTableMutation
 	}
 	ctx, cancel, err := c.operationContext(parent)
@@ -189,8 +198,8 @@ func (c *MongoConnection) Update(parent context.Context, request UpdateRequest) 
 	if len(data) == 0 {
 		return UpdateResult{}, fmt.Errorf("%w: MongoDB update data cannot be empty", ErrInvalidQuery)
 	}
-	if err := validateDataKeys(data); err != nil {
-		return UpdateResult{}, fmt.Errorf("%w: invalid MongoDB field: %w", ErrInvalidQuery, err)
+	if err := validateMongoSnapshotFields(data); err != nil {
+		return UpdateResult{}, err
 	}
 	if err := rejectMongoPrimaryKeyUpdate(data, request.PrimaryKey(), request.ModelPrimaryKey()); err != nil {
 		return UpdateResult{}, err
@@ -211,11 +220,12 @@ func (c *MongoConnection) Update(parent context.Context, request UpdateRequest) 
 }
 
 func (c *MongoConnection) Delete(parent context.Context, request DeleteRequest) (DeleteResult, error) {
-	filter, err := c.compilePredicate(request.Predicate(), request.PrimaryKey(), request.ModelPrimaryKey())
+	predicate := request.Predicate()
+	filter, err := c.compilePredicate(predicate, request.PrimaryKey(), request.ModelPrimaryKey())
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	if request.Predicate().Empty() {
+	if predicate.Empty() {
 		return DeleteResult{}, ErrUnsafeFullTableMutation
 	}
 	ctx, cancel, err := c.operationContext(parent)
@@ -237,6 +247,16 @@ func (c *MongoConnection) Delete(parent context.Context, request DeleteRequest) 
 
 func (c *MongoConnection) Count(parent context.Context, request CountRequest) (int64, error) {
 	return c.countRequest(parent, request.Table(), request.Predicate(), request.PrimaryKey(), request.ModelPrimaryKey())
+}
+
+// DataSnapshot 已校验并隔离整个值图，写入前只需检查 MongoDB 操作使用的字段名。
+func validateMongoSnapshotFields(data map[string]any) error {
+	for field := range data {
+		if err := validateIdentifier(field); err != nil {
+			return fmt.Errorf("%w: invalid MongoDB field: %w", ErrInvalidQuery, err)
+		}
+	}
+	return nil
 }
 
 func requireMongoScalar(value interface{}) error {
@@ -374,13 +394,21 @@ func (c *MongoConnection) iterateMongoCursor(parent context.Context, request Sel
 		resultErr = errors.Join(resultErr, closeMongoCursor(ctx, cursor))
 	}()
 
+	// 回调可以替换连接上的 Client，已有游标始终使用创建它时的解码器。
+	ownedDocument := c.defaultBSONClient != nil && c.defaultBSONClient == collection.Database().Client()
+	excludesID := mongoProjectionExcludesID(request.Fields())
 	for cursor.Next(ctx) {
 		var document bson.M
 		if err := cursor.Decode(&document); err != nil {
 			return err
 		}
-		row := normalizeMongoDocumentInPlaceWithAliasInLocation(document, request.PrimaryKey(), request.ModelPrimaryKey(), c.Location())
-		if mongoProjectionExcludesID(request.Fields()) {
+		var target bson.M
+		if ownedDocument {
+			target = document
+		}
+		normalizer := mongoResultNormalizer{location: c.Location(), ownedDecoded: ownedDocument}
+		row := normalizer.document(document, target, request.PrimaryKey(), request.ModelPrimaryKey())
+		if excludesID {
 			delete(row, "_id")
 		}
 		if !callback(cursor, row) {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/zhuhanxin0308/thinkgo/v3/cache/contract"
 	"strconv"
 	"strings"
 )
@@ -20,7 +21,7 @@ const (
 )
 
 // ErrCacheInvalidationCapacity 表示失效范围元数据达到安全边界，调用方可先执行全 store Flush 回收。
-var ErrCacheInvalidationCapacity = errors.New("缓存失效范围容量已满")
+var ErrCacheInvalidationCapacity = contract.ErrCacheInvalidationCapacity
 
 func keyInvalidationScope(key string) string {
 	digest := sha256.Sum256([]byte(key))
@@ -78,6 +79,11 @@ func (c *Cache) beginKeyInvalidation(ctx context.Context, driver Driver, keys []
 
 // publishKeyInvalidation 用已预留的代际更新各桶，较早的清理不能抬高票号或覆盖较新的水位。
 func (c *Cache) publishKeyInvalidation(ctx context.Context, driver Driver, keys []string, generation uint64, lease tagMutationLease) error {
+	if backend, ok := driver.(cacheEpochExactWatermarks); ok {
+		if used, err := backend.PublishEpochKeyInvalidation(ctx, keys, generation, lease.key, lease.owner); used || err != nil {
+			return err
+		}
+	}
 	groups := [cacheInvalidationBuckets][]string{}
 	for _, key := range keys {
 		bucket := keyInvalidationBucket(key)
@@ -158,11 +164,7 @@ func scopeWatermarks(raw interface{}, found bool) (map[string]interface{}, error
 
 func (c *Cache) beginPrefixInvalidation(ctx context.Context, driver Driver, prefix string) (uint64, error) {
 	if prefix == "" {
-		generation, err := c.beginFenceInvalidationContext(ctx, driver)
-		if err != nil {
-			return 0, err
-		}
-		return generation, c.compactScopesAtFence(ctx, driver, generation)
+		return c.beginFenceInvalidationContext(ctx, driver)
 	}
 	generation, err := c.nextFenceGenerationContext(ctx, driver)
 	if err != nil {
@@ -221,6 +223,9 @@ func (c *Cache) compactScopeBucketAtFence(ctx context.Context, driver Driver, ke
 				delete(watermarks, scope)
 			}
 		}
+		if len(watermarks) == 0 {
+			return nil, true, nil
+		}
 		return boundedScopeWatermarks(watermarks)
 	})
 	if errors.Is(err, errCacheFenceNoChange) {
@@ -231,25 +236,52 @@ func (c *Cache) compactScopeBucketAtFence(ctx context.Context, driver Driver, ke
 
 // invalidationForKey 合并整 store、当前键与匹配前缀的水位，其他键的失效不参与判定。
 func (c *Cache) invalidationForKey(ctx context.Context, driver Driver, key string) (uint64, error) {
+	state, err := c.readKeyInvalidation(ctx, driver, key, 0, 0)
+	return state.highest, err
+}
+
+type keyInvalidationState struct {
+	highest uint64
+	reused  bool
+}
+
+func (c *Cache) readKeyInvalidation(ctx context.Context, driver Driver, key string, origin, commit uint64) (keyInvalidationState, error) {
+	exact, err := c.readExactKeyInvalidation(ctx, driver, key)
+	if err != nil {
+		return keyInvalidationState{}, err
+	}
+
+	raw, found, err := getCacheValueContext(ctx, driver, c.scopedInvalidationKey())
+	if err != nil {
+		return keyInvalidationState{}, err
+	}
+	watermarks, err := scopeWatermarks(raw, found)
+	if err != nil {
+		return keyInvalidationState{}, err
+	}
+	// 先读取范围，再读取全局水位；Flush 先发布全局水位再压缩范围，读取不能落入两者之间的空窗。
+	global, err := c.currentInvalidationGeneration(ctx, driver)
+	return summarizeKeyInvalidation(key, exact, global, watermarks, origin, commit), err
+}
+
+func (c *Cache) readExactKeyInvalidation(ctx context.Context, driver Driver, key string) (uint64, error) {
+	if backend, ok := driver.(cacheEpochExactWatermarks); ok {
+		exact, used, err := backend.ReadEpochKeyInvalidation(ctx, []string{key})
+		if err != nil {
+			return 0, err
+		}
+		if used {
+			if len(exact) != 1 {
+				return 0, ErrCacheFenceUnavailable
+			}
+			return exact[0], nil
+		}
+	}
 	raw, found, err := getCacheValueContext(ctx, driver, c.keyInvalidationBucketKey(keyInvalidationBucket(key)))
 	if err != nil {
 		return 0, err
 	}
-	exact, err := exactKeyInvalidation(raw, found, key)
-	if err != nil {
-		return 0, err
-	}
-	raw, found, err = getCacheValueContext(ctx, driver, c.scopedInvalidationKey())
-	if err != nil {
-		return 0, err
-	}
-	watermarks, err := scopeWatermarks(raw, found)
-	if err != nil {
-		return 0, err
-	}
-	// 先读取范围，再读取全局水位；Flush 先发布全局水位再压缩范围，读取不能落入两者之间的空窗。
-	global, err := c.currentInvalidationGeneration(ctx, driver)
-	return max(exact, matchingPrefixInvalidation(watermarks, key), global), err
+	return exactKeyInvalidation(raw, found, key)
 }
 
 func exactKeyInvalidation(raw interface{}, found bool, key string) (uint64, error) {
@@ -266,15 +298,24 @@ func exactKeyInvalidation(raw interface{}, found bool, key string) (uint64, erro
 	return 0, nil
 }
 
-func matchingPrefixInvalidation(watermarks map[string]interface{}, key string) uint64 {
-	var maximum uint64
+// 较高水位决定可见性，但不能抹去仍在同一键的其他适用范围中观察到的重号。
+func summarizeKeyInvalidation(key string, exact, global uint64, watermarks map[string]interface{}, origin, commit uint64) keyInvalidationState {
+	var state keyInvalidationState
+	observe := func(watermark uint64) {
+		state.highest = max(state.highest, watermark)
+		if watermark > 0 && (watermark == origin || watermark == commit) {
+			state.reused = true
+		}
+	}
+	observe(exact)
+	observe(global)
 	for scope, value := range watermarks {
 		if prefix, isPrefix := strings.CutPrefix(scope, prefixInvalidationScopePrefix); isPrefix && strings.HasPrefix(key, prefix) {
 			generation, _ := parseFenceGenerationValue(value)
-			maximum = max(maximum, generation)
+			observe(generation)
 		}
 	}
-	return maximum
+	return state
 }
 
 // visibleCacheValue 在读取边界屏蔽迟到旧写者，不能依赖仍可能暂停的写者自行回滚。
@@ -296,18 +337,48 @@ func visibleCacheValueAtFence(raw interface{}, invalidationForKey func() (uint64
 	if err != nil {
 		return nil, false, err
 	}
-	if invalidation > 0 && generation <= invalidation {
+	if cacheOriginInvalidated(generation, invalidation) {
 		return nil, false, nil
 	}
 	return value, true, nil
 }
 
+// cacheOriginInvalidated 统一读写对来源代际的判定；零水位仍允许升级前的裸值。
+func cacheOriginInvalidated(origin, watermark uint64) bool {
+	return watermark > 0 && origin <= watermark
+}
+
 func (c *Cache) getVisibleCacheValue(ctx context.Context, driver Driver, key string) (interface{}, bool, error) {
-	raw, found, err := getCacheValueContext(ctx, driver, key)
-	if err != nil || !found {
-		return nil, false, err
+	verify := needsEpochReadVerification(ctx, driver)
+	for range 8 {
+		raw, found, err := getCacheValueContext(ctx, driver, key)
+		if err != nil || !found {
+			return nil, false, err
+		}
+		value, visible, err := c.visibleCacheValue(ctx, driver, key, raw)
+		if err != nil || !visible || !verify {
+			return value, visible, err
+		}
+		check, ok := driver.(cacheEpochVersionVerifier)
+		if !ok {
+			return nil, false, ErrCacheFenceUnavailable
+		}
+		ticket, err := epochReadReceipt(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		same, used, err := check.VerifyCacheEpochVersions(ctx, []string{key}, []uint64{ticket})
+		if err != nil {
+			return nil, false, err
+		}
+		if !used || len(same) != 1 {
+			return nil, false, ErrCacheFenceUnavailable
+		}
+		if same[0] {
+			return value, true, nil
+		}
 	}
-	return c.visibleCacheValue(ctx, driver, key, raw)
+	return nil, false, ErrCacheLockLost
 }
 
 // clearAtFence 在发布失效水位后逐键条件删除；开始于清理之后的新写入不受影响。
@@ -337,11 +408,16 @@ func (c *Cache) clearAtFence(ctx context.Context, driver Driver, prefix string) 
 	if err != nil {
 		return err
 	}
-	return clearer.ClearPrefixIfContext(ctx, prefix, nil, func(raw interface{}) (bool, error) {
+	err = clearer.ClearPrefixIfContext(ctx, prefix, nil, func(raw interface{}) (bool, error) {
 		_, generation, _, err := decodeCacheValueAtOrigin(raw)
 		if err != nil {
 			return false, errors.Join(ErrCorruptCacheEnvelope, err)
 		}
 		return generation <= fence, nil
 	})
+	if err != nil || prefix != "" {
+		return err
+	}
+	// 物理扫描完成后才回收精确与前缀水位；失败时保留重试所需的证据。
+	return c.compactScopesAtFence(ctx, driver, fence)
 }

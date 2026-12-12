@@ -183,6 +183,7 @@ func (mq *ModelQuery) SelectMaps() ([]map[string]interface{}, error) {
 		return nil, err
 	}
 	if len(mq.relations) > 0 {
+		rows = separateRelationParents(rows)
 		if err := mq.loadRelations(rows); err != nil {
 			return nil, err
 		}
@@ -355,73 +356,12 @@ func (mq *ModelQuery) Delete() (int64, error) {
 	return affected, err
 }
 
-func (mq *ModelQuery) deleteResult() (int64, map[string]any, error) {
-	if err := mq.validationError(); err != nil {
-		return 0, nil, err
-	}
-	if len(mq.query.where) == 0 {
-		return 0, nil, ErrUnsafeFullTableMutation
-	}
-	beforeData, allowed, err := mq.model.dispatchBeforeEvent(ModelBeforeDelete, map[string]interface{}{})
-	if err != nil {
-		return 0, nil, err
-	}
-	if !allowed {
-		return 0, nil, fmt.Errorf("before_delete 事件回调阻止了删除操作")
-	}
-	q := mq.prepareQuery()
-	var affected int64
-	var afterData map[string]interface{}
-	var persistedData map[string]any
-	mq.model.mu.RLock()
-	softDelete := mq.model.softDelete
-	deleteTimeField := mq.model.deleteTimeField
-	mq.model.mu.RUnlock()
-	if softDelete {
-		data := map[string]interface{}{}
-		mq.seedTimestampFieldZeroValue(data, deleteTimeField)
-		if err := mq.model.setTimestamp(data, deleteTimeField, q.now()); err != nil {
-			return 0, nil, err
-		}
-		if q.autoTimestamp {
-			mq.seedTimestampFieldZeroValue(data, q.updateTimeField)
-		}
-		var result UpdateResult
-		result, err = q.UpdateResult(data)
-		if err == nil {
-			affected = result.Count()
-			afterData, err = updateEventResultData(result)
-			persistedData = result.Data
-			if err != nil {
-				return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-			}
-		}
-	} else {
-		var result DeleteResult
-		result, err = q.DeleteResult()
-		if err == nil {
-			affected = result.Deleted
-			afterData, err = deleteEventResultData(beforeData, result)
-			if err != nil {
-				return affected, nil, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-			}
-		}
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	if err := mq.model.dispatchAfterEvent(ModelAfterDelete, afterData); err != nil {
-		return affected, persistedData, fmt.Errorf("%w: %w", ErrPartialWrite, err)
-	}
-	return affected, persistedData, nil
-}
-
 // ForceDelete 强制物理删除记录，忽略软删除配置，但触发删除事件。
 func (mq *ModelQuery) ForceDelete() (int64, error) {
 	if err := mq.validationError(); err != nil {
 		return 0, err
 	}
-	if len(mq.query.where) == 0 {
+	if mq.query.clauseCount() == 0 {
 		return 0, ErrUnsafeFullTableMutation
 	}
 	beforeData, allowed, err := mq.model.dispatchBeforeEvent(ModelBeforeDelete, map[string]interface{}{})
@@ -432,7 +372,7 @@ func (mq *ModelQuery) ForceDelete() (int64, error) {
 		return 0, fmt.Errorf("before_delete 事件回调阻止了物理删除操作")
 	}
 	q := mq.query.clone()
-	if len(q.where) == 0 {
+	if q.clauseCount() == 0 {
 		return 0, ErrUnsafeFullTableMutation
 	}
 	result, err := q.DeleteResult()
@@ -467,7 +407,7 @@ func (mq *ModelQuery) restoreResult() (UpdateResult, error) {
 		return UpdateResult{}, fmt.Errorf("%w: Restore 仅适用于软删除模型", ErrInvalidModel)
 	}
 	// 恢复条件必须由业务方明确限定，自动追加的“已删除”条件不能放开全表恢复。
-	if len(mq.query.where) == 0 {
+	if mq.query.clauseCount() == 0 {
 		return UpdateResult{}, ErrUnsafeFullTableMutation
 	}
 	q := mq.query.clone()
@@ -828,6 +768,7 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		definitions[name] = definition
 	}
 	mq.model.mu.RUnlock()
+	source := relationSourceRows(rows, mq.relations, definitions)
 	loaded := make(map[string]bool, len(mq.relations))
 	for _, relationName := range mq.relations {
 		if loaded[relationName] {
@@ -838,7 +779,7 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		if !ok {
 			return fmt.Errorf("%w: 关联 %q 未定义", ErrInvalidRelation, relationName)
 		}
-		if err := mq.loadRelation(rows, relation); err != nil {
+		if err := mq.loadRelation(rows, source, relation); err != nil {
 			return err
 		}
 	}
@@ -858,11 +799,11 @@ func detachMountedRelationRow(row map[string]interface{}, mounted map[uintptr]bo
 }
 
 // loadRelation 预加载单个关系。
-func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation RelationDefinition) error {
+func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relation RelationDefinition) error {
 	mounted := make(map[uintptr]bool)
 	switch relation.Type {
 	case relationHasOne, relationHasMany:
-		keys, err := collectRelationKeys(rows, relation.LocalKey)
+		keys, err := collectRelationKeys(source, relation.LocalKey)
 		if err != nil {
 			return err
 		}
@@ -879,7 +820,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			value, exists := row[relation.LocalKey]
+			value, exists := source[index][relation.LocalKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}
@@ -918,7 +859,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			row[relation.Name] = detachedList
 		}
 	case relationBelongsTo:
-		keys, err := collectRelationKeys(rows, relation.ForeignKey)
+		keys, err := collectRelationKeys(source, relation.ForeignKey)
 		if err != nil {
 			return err
 		}
@@ -935,7 +876,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			value, exists := row[relation.ForeignKey]
+			value, exists := source[index][relation.ForeignKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少外键 %q", ErrInvalidRelation, index, relation.ForeignKey)
 			}
@@ -954,7 +895,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			}
 		}
 	case relationBelongsToMany:
-		keys, err := collectRelationKeys(rows, relation.LocalKey)
+		keys, err := collectRelationKeys(source, relation.LocalKey)
 		if err != nil {
 			return err
 		}
@@ -1018,7 +959,7 @@ func (mq *ModelQuery) loadRelation(rows []map[string]interface{}, relation Relat
 			return err
 		}
 		for index, row := range rows {
-			localValue, exists := row[relation.LocalKey]
+			localValue, exists := source[index][relation.LocalKey]
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}

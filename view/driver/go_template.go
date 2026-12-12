@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/regularfile"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -445,7 +446,7 @@ func openTemplateFile(rootPath, candidate string) (*os.File, os.FileInfo, error)
 		_ = file.Close()
 		return nil, nil, ErrUnsafeTemplatePath
 	}
-	verifiedInfo, verifiedStatErr := os.Stat(verifiedReal)
+	verifiedInfo, verifiedStatErr := winfile.LstatIdentity(verifiedReal)
 	if verifiedStatErr != nil {
 		_ = file.Close()
 		return nil, nil, verifiedStatErr

@@ -2,8 +2,10 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
+	"sync/atomic"
 )
 
 const (
@@ -23,6 +25,7 @@ type History struct {
 type Store interface {
 	Ensure(context.Context) error
 	Inspect(context.Context) ([]History, bool, error)
+	// 自定义 Store 应在同批时间相同或不完整时，以返回次序表示实际应用顺序。
 	Applied(context.Context) ([]History, error)
 	Apply(context.Context, Migration, int64) error
 	Revert(context.Context, Migration) error
@@ -84,7 +87,8 @@ type JournalStore interface {
 	ResolveDirty(context.Context, string, RecoveryResolution) error
 }
 
-// Result 描述一次迁移或回滚实际变更的名称和批次。
+// Result 的 Names 列出实际完成的变更，Batch 表示所处理的批次；首项业务失败时也可能有批次号。
+// SQLite 外层事务未确认提交时返回空 Result；错误链含 ErrMigrationOutcomeUnknown 时需核验持久状态。
 type Result struct {
 	Batch int64
 	Names []string
@@ -123,13 +127,9 @@ func (runner *Runner) Apply(ctx context.Context) (Result, error) {
 	if runner == nil || ctx == nil {
 		return Result{}, fmt.Errorf("%w: 迁移运行器或上下文为空", ErrInvalidMigration)
 	}
-	var result Result
-	err := runner.withMigrationLock(ctx, func(store Store) error {
-		var applyErr error
-		result, applyErr = runner.applyLocked(ctx, store)
-		return applyErr
+	return runner.withMigrationResult(ctx, func(store Store) (Result, error) {
+		return runner.applyLocked(ctx, store)
 	})
-	return result, err
 }
 
 func (runner *Runner) applyLocked(ctx context.Context, store Store) (Result, error) {
@@ -163,13 +163,42 @@ func (runner *Runner) Rollback(ctx context.Context, batches int) (Result, error)
 	if runner == nil || ctx == nil || batches <= 0 || batches > MaximumRollbackBatches {
 		return Result{}, fmt.Errorf("%w: 回滚上下文必须有效，批次数必须在 1 到 %d 之间", ErrInvalidMigration, MaximumRollbackBatches)
 	}
-	var result Result
-	err := runner.withMigrationLock(ctx, func(store Store) error {
-		var rollbackErr error
-		result, rollbackErr = runner.rollbackLocked(ctx, store, batches)
-		return rollbackErr
+	return runner.withMigrationResult(ctx, func(store Store) (Result, error) {
+		return runner.rollbackLocked(ctx, store, batches)
 	})
+}
+
+type migrationResultKey struct{}
+
+type migrationResultObservation struct {
+	returned    atomic.Bool
+	unconfirmed atomic.Bool
+}
+
+func (runner *Runner) withMigrationResult(ctx context.Context, operation func(Store) (Result, error)) (Result, error) {
+	var result Result
+	unconfirmed, err := runner.withObservedMigrationLock(ctx, func(store Store) error {
+		var err error
+		result, err = operation(store)
+		return err
+	})
+	if unconfirmed {
+		return Result{}, err
+	}
 	return result, err
+}
+
+// 返回内置 SQLite 外层事务是否未确认提交；其它存储的持久性仍由其自身边界决定。
+func (runner *Runner) withObservedMigrationLock(ctx context.Context, operation func(Store) error) (bool, error) {
+	observation := new(migrationResultObservation)
+	// 观察信息仅沿加锁调用传递。迁移代码继续使用调用方的上下文，嵌套操作独立报告结果。
+	lockCtx := context.WithValue(ctx, migrationResultKey{}, observation)
+	err := runner.withMigrationLock(lockCtx, func(store Store) error {
+		err := operation(store)
+		observation.returned.Store(true)
+		return err
+	})
+	return observation.unconfirmed.Load(), err
 }
 
 func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches int) (Result, error) {
@@ -177,45 +206,31 @@ func (runner *Runner) rollbackLocked(ctx context.Context, store Store, batches i
 	if err != nil {
 		return Result{}, err
 	}
-	type indexedHistory struct {
-		entry History
-		order int
-	}
-	ordered := make([]indexedHistory, len(history))
-	for index, entry := range history {
-		ordered[index] = indexedHistory{entry: entry, order: index}
-	}
-	sort.SliceStable(ordered, func(left, right int) bool {
-		if ordered[left].entry.Batch != ordered[right].entry.Batch {
-			return ordered[left].entry.Batch > ordered[right].entry.Batch
-		}
-		if leftTime, leftOK := parseHistoryAppliedAt(ordered[left].entry.AppliedAt); leftOK {
-			if rightTime, rightOK := parseHistoryAppliedAt(ordered[right].entry.AppliedAt); rightOK && !leftTime.Equal(rightTime) {
-				return leftTime.After(rightTime)
-			}
-		}
-		return ordered[left].order > ordered[right].order
-	})
-	for index := range ordered {
-		history[index] = ordered[index].entry
-	}
+	ordered := slices.Clone(history)
+	incomplete := orderAppliedHistory(ordered)
+	slices.Reverse(ordered)
+	native, isNative := store.(*DatabaseStore)
 	result := Result{}
-	for index, applied := range history {
-		if index == 0 || applied.Batch != history[index-1].Batch {
+	// Store 可以借出内部历史切片，并在 Revert 中原地删除。只筛选和遍历 Runner 自己的计划。
+	for index, applied := range ordered {
+		if index == 0 || applied.Batch != ordered[index-1].Batch {
 			if batches == 0 {
-				history = history[:index]
+				ordered = ordered[:index]
 				break
 			}
 			batches--
 			if result.Batch == 0 {
 				result.Batch = applied.Batch
 			}
+		} else if isNative && native.dialect != "sqlite" && incomplete[applied.Batch] {
+			// 历史、定义和 dirty 核验完成后，只预检当前实际存储中选定的多记录批次。
+			return Result{}, fmt.Errorf("%w: 批次 %d 缺少可靠的应用时间，无法确认回滚顺序", ErrMigrationDrift, applied.Batch)
 		}
 		if err := validateReversibleMigration(definitions[applied.Name]); err != nil {
 			return result, fmt.Errorf("回滚迁移 %s 失败: %w", applied.Name, err)
 		}
 	}
-	for _, applied := range history {
+	for _, applied := range ordered {
 		current := definitions[applied.Name]
 		if err := store.Revert(ctx, current); err != nil {
 			return result, fmt.Errorf("回滚迁移 %s 失败: %w", applied.Name, err)
@@ -270,6 +285,7 @@ func (runner *Runner) InspectStatus(ctx context.Context) ([]Status, bool, error)
 }
 
 // ResolveDirty 在数据库级迁移锁内，把人工核验后的 schema 明确标记为已应用或已回滚。
+// 目标处理成功后的校验或解锁错误可通过 errors.As 取得 *RecoveryError。
 func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution RecoveryResolution) error {
 	if runner == nil || ctx == nil || !migrationNamePattern.MatchString(name) {
 		return fmt.Errorf("%w: 恢复参数非法", ErrInvalidMigration)
@@ -277,36 +293,64 @@ func (runner *Runner) ResolveDirty(ctx context.Context, name string, resolution 
 	if resolution != RecoveryMarkApplied && resolution != RecoveryMarkReverted {
 		return fmt.Errorf("%w: 未知恢复结论 %q", ErrInvalidMigration, resolution)
 	}
-	return runner.withMigrationLock(ctx, func(store Store) error {
-		if err := store.Ensure(ctx); err != nil {
-			return fmt.Errorf("初始化迁移历史失败: %w", err)
-		}
-		journalStore, ok := store.(JournalStore)
-		if !ok || journalStore == nil {
-			return fmt.Errorf("%w: 当前迁移存储不支持 durable journal", ErrInvalidMigration)
-		}
-		history, err := store.Applied(ctx)
-		if err != nil {
-			return fmt.Errorf("读取迁移历史失败: %w", err)
-		}
-		_, definitions, _, err := runner.validateHistory(history)
-		if err != nil {
-			return err
-		}
-		entries, err := journalStore.Journal(ctx)
-		if err != nil {
-			return fmt.Errorf("读取迁移 journal 失败: %w", err)
-		}
-		entry, err := runner.validateRecoveryTarget(entries, history, definitions, name)
-		if err != nil {
-			return err
-		}
-		if err := journalStore.ResolveDirty(ctx, entry.Name, resolution); err != nil {
-			return fmt.Errorf("恢复 dirty 迁移 %s 失败: %w", name, err)
-		}
-		_, _, _, err = runner.validatedHistory(ctx, store)
-		return err
+	var target *DatabaseStore
+	var operationErr error
+	var targetResolved bool
+	lockErr := runner.withMigrationLock(ctx, func(store Store) error {
+		// 第三方 JournalStore 可使用调用方事务或写入多个数据库，只能确认实际执行恢复的原生目标。
+		target, _ = store.(*DatabaseStore)
+		targetResolved, operationErr = runner.resolveDirtyLocked(ctx, store, name, resolution)
+		// 第三方锁仍可用原始业务错误决定回滚，调用方也应能从最终错误中取得该原因。
+		return operationErr
 	})
+	err := lockErr
+	var confirmed bool
+	if target != nil {
+		confirmed, err = target.recoveryLockResult(lockErr)
+	}
+	if operationErr != nil {
+		// 外锁的 Is 可以只表示语义相等，不能用它证明底层数据库错误仍可解包。
+		err = errors.Join(operationErr, err)
+	}
+	if err == nil || !targetResolved {
+		return err
+	}
+	return &RecoveryError{Name: name, Resolution: resolution, confirmed: confirmed, cause: err}
+}
+
+// resolveDirtyLocked 的布尔结果只表示目标方法成功，后置校验及外层事务仍可能失败。
+func (runner *Runner) resolveDirtyLocked(ctx context.Context, store Store, name string, resolution RecoveryResolution) (bool, error) {
+	if err := runner.ensureInitialHistory(ctx, store); err != nil {
+		return false, fmt.Errorf("初始化迁移历史失败: %w", err)
+	}
+	journalStore, ok := store.(JournalStore)
+	if !ok || journalStore == nil {
+		return false, fmt.Errorf("%w: 当前迁移存储不支持 durable journal", ErrInvalidMigration)
+	}
+	history, err := store.Applied(ctx)
+	if err != nil {
+		return false, fmt.Errorf("读取迁移历史失败: %w", err)
+	}
+	_, definitions, _, err := runner.validateHistory(history)
+	if err != nil {
+		return false, err
+	}
+	entries, err := journalStore.Journal(ctx)
+	if err != nil {
+		return false, fmt.Errorf("读取迁移 journal 失败: %w", err)
+	}
+	entry, err := runner.validateRecoveryTarget(entries, history, definitions, name)
+	if err != nil {
+		return false, err
+	}
+	if err := journalStore.ResolveDirty(ctx, entry.Name, resolution); err != nil {
+		return false, fmt.Errorf("恢复 dirty 迁移 %s 失败: %w", name, err)
+	}
+	if err := store.Ensure(ctx); err != nil {
+		return true, fmt.Errorf("初始化迁移历史失败: %w", err)
+	}
+	_, _, _, err = runner.readValidatedHistory(ctx, store)
+	return true, err
 }
 
 func (runner *Runner) validateRecoveryTarget(
@@ -383,9 +427,22 @@ func (runner *Runner) statusesFromHistory(history []History) []Status {
 }
 
 func (runner *Runner) validatedHistory(ctx context.Context, store Store) ([]History, map[string]Migration, int64, error) {
-	if err := store.Ensure(ctx); err != nil {
+	if err := runner.ensureInitialHistory(ctx, store); err != nil {
 		return nil, nil, 0, fmt.Errorf("初始化迁移历史失败: %w", err)
 	}
+	return runner.readValidatedHistory(ctx, store)
+}
+
+func (runner *Runner) ensureInitialHistory(ctx context.Context, store Store) error {
+	// 内建存储已在同一固定会话建表并推进 fencing，回调前没有业务代码。
+	// 自定义锁或装饰器可能执行自己的准备步骤，仍在其回调边界核验 Store。
+	if _, builtIn := runner.store.(*DatabaseStore); builtIn {
+		return nil
+	}
+	return store.Ensure(ctx)
+}
+
+func (runner *Runner) readValidatedHistory(ctx context.Context, store Store) ([]History, map[string]Migration, int64, error) {
 	history, err := store.Applied(ctx)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("读取迁移历史失败: %w", err)

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -98,16 +100,17 @@ type appLifecycle struct {
 	state                  ApplicationState
 	running                bool
 	runLeases              uint32
-	admissionClosed        bool
-	closeOnce              sync.Once
-	closeErr               error
+	// 在生命周期锁内封闭准入；请求任务只读取此标志，无需争用该锁。
+	admissionClosed atomic.Bool
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // RunLease 表示应用运行资源的一个持有者。
 // 多层宿主可以各自持有租约，只有最后一个租约释放后应用才退出 Running。
 type RunLease struct {
 	app  *App
-	once sync.Once
+	once *sync.Once
 }
 
 // Initialize 只执行一次初始化，并在重复调用时返回首次初始化结果。
@@ -135,7 +138,7 @@ func (app *App) lockStartupTransition() error {
 // initializeLocked 执行初始化主体；调用方必须持有应用转换锁。
 func (app *App) initializeLocked() error {
 	app.lifecycle.lock.Lock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		app.lifecycle.lock.Unlock()
 		return ErrApplicationClosed
 	}
@@ -192,7 +195,7 @@ func (app *App) State() ApplicationState {
 
 // currentStateLocked 在子应用已有启动或租约操作收尾时，仍对外保持已封闭的准入状态。
 func (lifecycle *appLifecycle) currentStateLocked() ApplicationState {
-	if lifecycle.admissionClosed && lifecycle.state != ApplicationStateClosing && lifecycle.state != ApplicationStateClosed {
+	if lifecycle.admissionClosed.Load() && lifecycle.state != ApplicationStateClosing && lifecycle.state != ApplicationStateClosed {
 		return ApplicationStateDraining
 	}
 	if lifecycle.state == ApplicationStateInvalid {
@@ -272,7 +275,7 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	}
 	defer app.lifecycle.transitionLock.Unlock()
 	app.lifecycle.lock.Lock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		app.lifecycle.lock.Unlock()
 		return nil, ErrApplicationClosed
 	}
@@ -289,7 +292,7 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	defer app.serviceMutationMu.Unlock()
 	app.lifecycle.lock.Lock()
 	defer app.lifecycle.lock.Unlock()
-	if app.lifecycle.admissionClosed {
+	if app.lifecycle.admissionClosed.Load() {
 		return nil, ErrApplicationClosed
 	}
 	if app.lifecycle.state == ApplicationStateFailed {
@@ -301,7 +304,12 @@ func (app *App) acquireRunLease(exclusive bool) (*RunLease, error) {
 	app.lifecycle.runLeases++
 	app.lifecycle.running = true
 	app.lifecycle.state = ApplicationStateRunning
-	return &RunLease{app: app}, nil
+	var handle struct {
+		lease RunLease
+		once  sync.Once
+	}
+	handle.lease = RunLease{app: app, once: &handle.once}
+	return &handle.lease, nil
 }
 
 // Release 释放一个运行租约；最后一个租约释放后恢复为已初始化状态。
@@ -377,7 +385,7 @@ func (app *App) closeInternal() error {
 	app.lifecycle.lock.Lock()
 	running := app.lifecycle.running
 	if !running {
-		app.lifecycle.admissionClosed = true
+		app.lifecycle.admissionClosed.Store(true)
 	}
 	app.lifecycle.lock.Unlock()
 	app.lifecycle.transitionLock.Unlock()
@@ -393,23 +401,18 @@ func (app *App) closeInternal() error {
 		app.lifecycle.state = ApplicationStateClosing
 		app.lifecycle.lock.Unlock()
 		app.serviceMutationMu.Unlock()
-		closeErrors := make([]error, 0, 1)
-		if err := app.closeOwnedApplications(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.shutdownProviders(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.closeServiceResources(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		if err := app.closeUnmountedInjectedDatabase(); err != nil {
-			closeErrors = append(closeErrors, err)
-		}
-		app.lifecycle.closeErr = errors.Join(closeErrors...)
-		app.lifecycle.lock.Lock()
-		app.lifecycle.state = ApplicationStateClosed
-		app.lifecycle.lock.Unlock()
+		// 先登记最后的状态发布，再按依赖释放顺序逆序登记，确保提供者异常不会跳过应用资源。
+		var result error
+		defer func() {
+			app.lifecycle.closeErr = errors.Join(result, app.resources.collectPendingErrors())
+			app.lifecycle.lock.Lock()
+			app.lifecycle.state = ApplicationStateClosed
+			app.lifecycle.lock.Unlock()
+		}()
+		defer cleanup.Run(&result, "关闭未挂载的数据库", app.closeUnmountedInjectedDatabase)
+		defer cleanup.Run(&result, "关闭应用服务资源", func() error { return app.closeServiceResources() })
+		defer app.shutdownProviders(&result)
+		app.closeOwnedApplications(&result)
 	})
 	return app.lifecycle.closeErr
 }
@@ -454,11 +457,8 @@ func safeKernelRun(kernel Kernel) (err error) {
 	return kernel.Run()
 }
 
-func safeResourceClose(resourceName string, closeResource func() error) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: %s: %v", ErrResourceClosePanic, resourceName, recovered)
-		}
-	}()
-	return closeResource()
+func safeResourceClose(resourceName string, closeResource func() error) error {
+	return cleanup.Catch(closeResource, func(value any) error {
+		return fmt.Errorf("%w: %s: %v", ErrResourceClosePanic, resourceName, value)
+	})
 }

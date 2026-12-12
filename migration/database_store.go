@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,15 +26,59 @@ const (
 
 // DatabaseStore 使用固定 SQL 会话、方言锁和 durable journal 持久化迁移状态。
 type DatabaseStore struct {
-	database      *db.DB
-	dialect       string
-	executor      Executor
-	session       db.PinnedSQLConnection
-	fencingToken  int64
-	sqliteLocked  bool
-	schemaMu      sync.Mutex
-	appliedTimeMu sync.Mutex
-	lastAppliedAt time.Time
+	database        *db.DB
+	dialect         string
+	executor        Executor
+	session         db.PinnedSQLConnection
+	fencingToken    int64
+	sqliteLocked    bool
+	sqliteCommitted bool
+	sessionMu       sync.Mutex
+	lockErr         error
+	savepointErr    error
+	schemaOnce      sync.Once
+	schemaGate      chan struct{}
+	appliedTimeMu   sync.Mutex
+	lastAppliedAt   time.Time
+}
+
+// 回执只描述实际目标在此刻已知的提交和收尾状态，调用方仍可持有尚未提交的事务。
+func (store *DatabaseStore) recoveryLockResult(outerErr error) (bool, error) {
+	store.sessionMu.Lock()
+	confirmed := store.dialect != "sqlite" || store.sqliteCommitted
+	nativeErr := store.lockErr
+	store.sessionMu.Unlock()
+	// 透明锁可原样返回错误。只按可比较值直接判等，外部 Is 方法可能把不同错误视为等价。
+	if nativeErr == nil || sameMigrationCause(outerErr, nativeErr) {
+		return confirmed, outerErr
+	}
+	if outerErr == nil {
+		return confirmed, nativeErr
+	}
+	return confirmed, errors.Join(nativeErr, outerErr)
+}
+
+// 比对实际错误值，不调用第三方 Is。不可比较时宁可保留原始原因，也不掩盖驱动错误。
+func sameMigrationCause(err, cause error) bool {
+	return cause != nil && reflect.ValueOf(cause).Comparable() && err == cause
+}
+
+// 仅当实际解包链已经带有这次保存点故障时去重；同样的错误文字不保证能取出原始驱动错误。
+func containsMigrationCause(err, cause error) bool {
+	for err != nil {
+		if sameMigrationCause(err, cause) {
+			return true
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		case interface{ Unwrap() []error }:
+			return slices.ContainsFunc(wrapped.Unwrap(), func(child error) bool { return containsMigrationCause(child, cause) })
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // NewDatabaseStore 为受支持的 SQL 方言创建迁移存储。
@@ -54,8 +98,17 @@ func (store *DatabaseStore) Ensure(ctx context.Context) error {
 	if store == nil || store.database == nil || ctx == nil {
 		return fmt.Errorf("%w: 迁移存储或上下文为空", ErrInvalidMigration)
 	}
-	store.schemaMu.Lock()
-	defer store.schemaMu.Unlock()
+	store.schemaOnce.Do(func() { store.schemaGate = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case store.schemaGate <- struct{}{}:
+		defer func() { <-store.schemaGate }()
+	}
+	// 取消与获得资格可能同时发生；取消的调用不能进入目录查询。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	definitions, err := migrationTableDefinitions(store.dialect)
 	if err != nil {
 		return err
@@ -106,16 +159,26 @@ func (store *DatabaseStore) Inspect(ctx context.Context) ([]History, bool, error
 	return history, true, err
 }
 
-// Applied 返回按批次和实际应用顺序升序排列的完整迁移历史。
+// Applied 按批次返回历史。同批时间不足时，SQLite 保留插入顺序，其余方言按名称供诊断展示。
 func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 	if store == nil || store.database == nil || ctx == nil {
 		return nil, fmt.Errorf("%w: 迁移存储或上下文为空", ErrInvalidMigration)
 	}
-	query := "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, name ASC"
-	if store.dialect == "sqlite" {
-		query = "SELECT name, checksum, batch, applied_at FROM " + migrationHistoryTable + " ORDER BY batch ASC, applied_at ASC, rowid ASC"
+	columns := "SELECT name, checksum, batch, applied_at"
+	order := " ORDER BY batch ASC, applied_at ASC, name ASC"
+	switch store.dialect {
+	case "sqlite":
+		// 裸列保留驱动对合法时间和整数时间戳的解码；加号表达式同时提供 SQLite 原始存储值。
+		columns += ", +applied_at AS stored_time"
+		order = " ORDER BY batch ASC, rowid ASC"
+	case "postgres":
+		// lib/pq 可将无穷时间映射成任意有限时刻，必须同时保留服务端原值证据。
+		columns += ", CASE WHEN CAST(applied_at AS TEXT) IN ('infinity', '-infinity') THEN CAST(applied_at AS TEXT) END AS unknown_applied_at"
+	case "mysql":
+		// 旧库零日期经 parseTime 解码后可能已经丢失原值。
+		columns += ", CASE WHEN YEAR(applied_at) = 0 OR MONTH(applied_at) = 0 OR DAYOFMONTH(applied_at) = 0 THEN '' END AS unknown_applied_at"
 	}
-	rows, err := store.activeExecutor().QueryContext(ctx, query)
+	rows, err := store.activeExecutor().QueryContext(ctx, columns+" FROM "+migrationHistoryTable+order)
 	if err != nil {
 		return nil, err
 	}
@@ -124,27 +187,53 @@ func (store *DatabaseStore) Applied(ctx context.Context) ([]History, error) {
 		name, nameErr := migrationText(migrationRowValue(row, "name"))
 		checksum, checksumErr := migrationText(migrationRowValue(row, "checksum"))
 		batch, batchErr := migrationInt64(migrationRowValue(row, "batch"))
-		appliedAt, appliedAtErr := migrationText(migrationRowValue(row, "applied_at"))
+		appliedAt, appliedAtErr := store.historyAppliedAt(row)
 		if nameErr != nil || checksumErr != nil || batchErr != nil || appliedAtErr != nil {
 			return nil, fmt.Errorf("%w: 第 %d 条迁移历史字段非法", ErrMigrationDrift, index+1)
 		}
 		history = append(history, History{Name: name, Checksum: checksum, Batch: batch, AppliedAt: appliedAt})
 	}
-	sort.SliceStable(history, func(left, right int) bool {
-		if history[left].Batch != history[right].Batch {
-			return history[left].Batch < history[right].Batch
-		}
-		if leftTime, leftOK := parseHistoryAppliedAt(history[left].AppliedAt); leftOK {
-			if rightTime, rightOK := parseHistoryAppliedAt(history[right].AppliedAt); rightOK && !leftTime.Equal(rightTime) {
-				return leftTime.Before(rightTime)
+	if store.dialect != "sqlite" {
+		// 没有物理插入次序的方言用迁移名称打破完整时间的平局。
+		slices.SortFunc(history, func(a, b History) int { return compareMigrationNames(a.Name, b.Name) })
+	}
+	orderAppliedHistory(history)
+	return history, nil
+}
+
+func (store *DatabaseStore) historyAppliedAt(row map[string]any) (string, error) {
+	if unknown := migrationRowValue(row, "unknown_applied_at"); unknown != nil {
+		return migrationOptionalText(unknown)
+	}
+	value := migrationRowValue(row, "applied_at")
+	if at, ok := value.(time.Time); ok && at.IsZero() {
+		switch store.dialect {
+		case "sqlite":
+			// 驱动把无法解析的 DATETIME 文本也解码为零时间。仅在这里重读原文，整数仍沿用驱动解码。
+			if raw, ok := migrationRowValue(row, "stored_time").(string); ok {
+				source := strings.TrimSuffix(raw, "Z")
+				if parsed, ok := parseHistoryAppliedAt(source); ok {
+					return parsed.UTC().Format(time.RFC3339Nano), nil
+				}
+				for _, layout := range []string{time.DateOnly, "2006-01-02 15:04", "2006-01-02T15:04"} {
+					if parsed, err := time.Parse(layout, source); err == nil {
+						return parsed.UTC().Format(time.RFC3339Nano), nil
+					}
+				}
+				return raw, nil
 			}
 		}
-		if store.dialect == "sqlite" {
-			return false
-		}
-		return compareMigrationNames(history[left].Name, history[right].Name) < 0
-	})
-	return history, nil
+	}
+	switch text := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return text, nil
+	case []byte:
+		return string(text), nil
+	default:
+		return migrationText(value)
+	}
 }
 
 // Apply 在逐迁移事务中执行 Up，并仅在成功后写入历史。
@@ -161,6 +250,10 @@ func (store *DatabaseStore) Apply(ctx context.Context, current Migration, batch 
 	operationErr := store.applyMigration(ctx, current, batch)
 	if operationErr == nil {
 		return nil
+	}
+	// 整笔事务已经不可提交，不能再记录 failed journal 或重复返回同一个清理错误。
+	if store.sqliteSavepointFailure() != nil {
+		return operationErr
 	}
 	failureCode := migrationFailureOperation
 	if errors.Is(operationErr, ErrMigrationLockLost) {
@@ -195,6 +288,9 @@ func (store *DatabaseStore) Revert(ctx context.Context, current Migration) error
 	operationErr := store.revertMigration(ctx, current)
 	if operationErr == nil {
 		return nil
+	}
+	if store.sqliteSavepointFailure() != nil {
+		return operationErr
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), migrationCleanupTimeout)
 	defer cancel()

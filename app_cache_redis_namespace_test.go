@@ -3,6 +3,7 @@ package framework
 import (
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,7 +11,61 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/zhuhanxin0308/thinkgo/v3/cache"
 	redisDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver/redis"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachekey"
 )
+
+// 通过应用工厂写入具名视图，并从 Redis 核对正反索引都落到配置的标签键空间。
+func TestAppCacheTagPrefixOwnsBothTagIndexes(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix, tagPrefix = "租户:", "标签:"
+	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+		"default": "primary",
+		"stores": map[string]any{
+			"primary": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": prefix, "tag_prefix": tagPrefix},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	alias, err := manager.Store("primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged, err := alias.Tag("catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tagged.Set("item", "stored"); err != nil {
+		t.Fatal(err)
+	}
+	keys := server.Keys()
+	for _, marker := range []string{cachekey.TagMetadataPrefix, cachekey.TagReverseMetadataPrefix} {
+		physicalPrefix := cachekey.Namespace(prefix) + marker
+		hasIndex := func(tag string) bool {
+			return slices.ContainsFunc(keys, func(key string) bool {
+				return strings.HasPrefix(key, physicalPrefix+cachekey.TagNamespace(tag))
+			})
+		}
+		if !hasIndex(tagPrefix) || hasIndex("tag:") {
+			t.Fatalf("标签索引未使用应用配置：%s，Redis 键 %v", marker, keys)
+		}
+	}
+	defaultTag, err := manager.Tag("catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultTag.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := alias.Has("item"); err != nil || found {
+		t.Fatalf("默认视图未清理具名视图的标签成员：%t，%v", found, err)
+	}
+}
 
 func TestAppRedisNamespacePrefixCannotEscapeFraming(t *testing.T) {
 	server := miniredis.RunT(t)
@@ -151,5 +206,63 @@ func TestAppRedisNamespaceValidatesPrefixBeforeConstruction(t *testing.T) {
 		} else if driver != nil || !errors.Is(err, redisDriver.ErrInvalidRedisConfig) {
 			t.Fatalf("invalid prefix accepted during construction: driver=%v err=%v", driver, err)
 		}
+	}
+}
+
+func TestAppCacheRedisIsolatedLayout(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+		"default": "primary",
+		"stores":  map[string]any{"primary": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "购物车", "key_layout": "isolated-v1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	const key = "doc:__thinkgo_lock__:intro"
+	if err := manager.Set(key, "stored"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := manager.Get(key); err != nil || found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+}
+
+func TestAppCacheRedisEpochLayout(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+		"default": "shop",
+		"stores":  map[string]any{"shop": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "cart", "key_layout": "isolated-v2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	tag, err := manager.Tag("items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tag.Set("sku", "present"); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := manager.Get("sku"); err != nil || !found || value != "present" {
+		t.Fatal(value, found, err)
+	}
+	if err := tag.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := manager.Get("sku"); err != nil || found {
+		t.Fatal(value, found, err)
 	}
 }

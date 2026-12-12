@@ -1,13 +1,13 @@
 package framework
 
 import (
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -33,6 +33,20 @@ func (app *App) initDatabaseConnections(dbConfigData map[string]interface{}, def
 	specs := app.databaseConnectionSpecs(dbConfigData, defaultConn)
 
 	results := initializeDatabaseConnections(specs)
+	// 全部拨号结果已归本批持有。仅在 Add 成功后移出，装配中途退出时仍能归还后续候选。
+	defer func() {
+		var remaining []*db.DB
+		for _, spec := range specs {
+			if candidate := results[spec.name].database; candidate != nil {
+				remaining = append(remaining, candidate)
+			}
+		}
+		if len(remaining) != 0 {
+			if err := app.dbManager.DiscardUnregistered(remaining...); err != nil {
+				app.recordStartupError(fmt.Errorf("清理未注册的数据库连接失败: %w", err))
+			}
+		}
+	}()
 	for _, spec := range specs {
 		result := results[spec.name]
 		if result.err != nil {
@@ -71,17 +85,15 @@ func (app *App) initDatabaseConnections(dbConfigData map[string]interface{}, def
 			continue
 		}
 
-		database.SetLocation(app.Location())
-		database.SetLogger(app.log)
-		app.loadDatabaseSchemaCache(spec, database)
+		app.configureDatabaseCandidate(spec, database)
 		if err := app.dbManager.Add(spec.name, database); err != nil {
 			if spec.name == defaultConn {
 				app.setDatabaseReadinessError(err)
 			}
-			closeErr := database.Close()
-			app.recordStartupError(errors.Join(fmt.Errorf("database connection %q registration failed: %w", spec.name, err), closeErr))
+			app.recordStartupError(fmt.Errorf("database connection %q registration failed: %w", spec.name, err))
 			continue
 		}
+		delete(results, spec.name)
 		if spec.name == defaultConn {
 			app.db = database
 			app.setDatabaseReadinessError(nil)
@@ -182,14 +194,26 @@ func (app *App) registerDatabaseConnectionFactory(spec databaseConnectionSpec, d
 			}
 			return nil, connectErr
 		}
-		database.SetLocation(app.Location())
-		database.SetLogger(app.log)
-		app.loadDatabaseSchemaCache(spec, database)
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				// 清理错误由管理器汇入最终关闭结果，原异常保留在其调用协程中。
+				_ = app.dbManager.DiscardUnregistered(database)
+			}
+		}()
+		app.configureDatabaseCandidate(spec, database)
 		if spec.name == defaultConn {
 			app.setDatabaseReadinessError(nil)
 		}
+		handedOff = true
 		return database, nil
 	})
+}
+
+func (app *App) configureDatabaseCandidate(spec databaseConnectionSpec, database *db.DB) {
+	database.SetLocation(app.Location())
+	database.SetLogger(app.log)
+	app.loadDatabaseSchemaCache(spec, database)
 }
 
 // initializeDatabaseConnections 使用固定数量 worker，避免多个远程数据库的 Ping 让启动时间线性增长。
@@ -210,8 +234,7 @@ func initializeDatabaseConnections(specs []databaseConnectionSpec) map[string]da
 		go func() {
 			defer workers.Done()
 			for spec := range jobs {
-				database, err := connectDatabaseSafely(spec.config)
-				resultChannel <- databaseConnectionResult{name: spec.name, database: database, err: err}
+				resultChannel <- initializeDatabaseConnection(spec)
 			}
 		}()
 	}
@@ -229,15 +252,32 @@ func initializeDatabaseConnections(specs []databaseConnectionSpec) map[string]da
 	return results
 }
 
+// initializeDatabaseConnection 隔离每项连接器的协程退出，固定 worker 等本项结算后再领取下一项。
+// 因此同时连接数仍受 worker 上限约束，Goexit 既不会丢失结果，也不会耗尽调度者。
+func initializeDatabaseConnection(spec databaseConnectionSpec) databaseConnectionResult {
+	completed := make(chan databaseConnectionResult, 1)
+	go func() {
+		result := databaseConnectionResult{
+			name: spec.name,
+			err:  fmt.Errorf("数据库连接器在返回前退出: %w", db.ErrDatabaseUnavailable),
+		}
+		defer func() { completed <- result }()
+		result.database, result.err = connectDatabaseSafely(spec.config)
+	}()
+	return <-completed
+}
+
 // connectDatabaseSafely 将第三方连接器 panic 收敛为连接失败，避免后台 worker 直接崩溃宿主进程。
 func connectDatabaseSafely(config db.Config) (database *db.DB, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			database = nil
-			err = fmt.Errorf("数据库连接器 panic: %v", recovered)
-		}
-	}()
-	return db.Connect(config)
+	err = cleanup.Catch(func() error {
+		var connectErr error
+		database, connectErr = db.Connect(config)
+		return connectErr
+	}, func(recovered any) error {
+		database = nil
+		return fmt.Errorf("数据库连接器 panic: %v", recovered)
+	})
+	return database, err
 }
 
 func readDefaultDatabaseConnection(config map[string]interface{}) (string, error) {

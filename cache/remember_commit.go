@@ -14,7 +14,7 @@ func cacheDriverSupportsGuardedUpdates(driver Driver) bool {
 }
 
 // commitRememberValue 在后端持有租约检查的原子区间内提交，并保持标签与失效代际语义。
-func (c *Cache) commitRememberValue(ctx context.Context, key string, value interface{}, ttl time.Duration, lock *Lock) error {
+func (c *Cache) commitRememberValue(ctx context.Context, key string, value interface{}, ttl time.Duration, lock *Lock, origin uint64) error {
 	if err := validateCacheNumber(value); err != nil {
 		return err
 	}
@@ -27,7 +27,7 @@ func (c *Cache) commitRememberValue(ctx context.Context, key string, value inter
 		return ErrCacheLockUnsupported
 	}
 	c.trace("SET", key)
-	return c.mutateWithTagRepairContext(ctx, driver, key, func() error {
+	return c.mutateWithTagRepairContext(ctx, driver, key, func(ctx context.Context) error {
 		fenced := cacheDriverUsesFencing(driver, fenceGuardedWrite)
 		generation := uint64(0)
 		if fenced {
@@ -36,19 +36,29 @@ func (c *Cache) commitRememberValue(ctx context.Context, key string, value inter
 			if err != nil {
 				return err
 			}
+			if origin > 0 {
+				marker, err := c.invalidationForKey(ctx, driver, key)
+				if err != nil {
+					return err
+				}
+				if generation <= origin || cacheOriginInvalidated(origin, marker) {
+					return ErrCacheLockLost
+				}
+			}
+
 		}
 		committed, err := driver.(LockGuardedUpdater).UpdateIfLockOwnerContext(ctx, key, ttl, lock.key, lock.owner, func(raw interface{}, found bool) (interface{}, bool, error) {
 			if !fenced {
 				return value, false, nil
 			}
-			if found {
-				_, current, enveloped, err := decodeCacheValueEnvelope(raw)
-				if err != nil {
+			if err := checkReplacementTicket(raw, found, generation); err != nil {
+				return nil, false, err
+			}
+			if origin > 0 {
+				if err := checkReplacementTicket(raw, found, origin); err != nil {
 					return nil, false, err
 				}
-				if enveloped && current > generation {
-					return nil, false, ErrCacheLockLost
-				}
+				return newAtomicCacheValueEnvelope(generation, origin, value), false, nil
 			}
 			return newCacheValueEnvelope(generation, value), false, nil
 		})
@@ -59,7 +69,10 @@ func (c *Cache) commitRememberValue(ctx context.Context, key string, value inter
 			return ErrCacheLockLost
 		}
 		if fenced {
-			return c.verifyFenceCommitContext(ctx, driver, key, generation)
+			if origin == 0 {
+				origin = generation
+			}
+			return c.verifyAtomicFenceCommitContext(ctx, driver, key, generation, origin, false)
 		}
 		return nil
 	})

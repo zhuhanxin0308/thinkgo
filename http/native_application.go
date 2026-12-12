@@ -17,6 +17,7 @@ import (
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/responseend"
 )
 
 var (
@@ -37,7 +38,7 @@ type applicationResolution struct {
 }
 
 func (resolution applicationResolution) requestContext(host string) fwcontext.ApplicationContext {
-	return fwcontext.NewApplicationContextWithURLPrefix(
+	return fwcontext.NewApplicationContextFromURLPath(
 		resolution.name,
 		resolution.originalPath,
 		resolution.rewrittenPath,
@@ -573,10 +574,11 @@ func resolvedApplication(request *stdhttp.Request) (fwcontext.ApplicationContext
 
 // nativeApplicationHost 是 Http 内部的原生多应用分发器，不暴露第二套运行入口。
 type nativeApplicationHost struct {
-	resolver     *applicationResolver
-	applications map[string]*Http
-	endMu        sync.Mutex
-	endHandlers  map[*fwcontext.ResponseIdentity]*Http
+	resolver         *applicationResolver
+	applications     map[string]*Http
+	endMu            sync.Mutex
+	unadmittedEndKey responseend.Key
+	endHandlers      map[*fwcontext.ResponseIdentity]*Http
 }
 
 func newNativeApplicationHost(root *Http) (*nativeApplicationHost, error) {
@@ -715,52 +717,51 @@ func (host *nativeApplicationHost) run(request *fwcontext.Request) (*fwcontext.R
 		return responseForApplicationResolutionError(errApplicationNotFound), false
 	}
 	defaultRequest := request == nil
-	if defaultRequest {
-		request, err = handler.newDefaultRequest()
-		if err != nil {
-			handler.logHTTPError("创建目标应用默认请求失败", err)
-			return internalServerErrorResponse(), false
+	state := requestRunState{request: request, prepare: func(current *fwcontext.Request) error {
+		if !defaultRequest {
+			scope, err := handler.app.NewScope()
+			if err != nil {
+				return err
+			}
+			if err := fwcontext.WithServiceScope(scope, scope)(current); err != nil {
+				return errors.Join(err, scope.Close())
+			}
+			current.WithEnv(handler.app.Env())
 		}
-	} else {
-		scope, scopeErr := handler.app.NewScope()
-		if scopeErr != nil {
-			handler.logHTTPError("创建目标应用请求作用域失败", scopeErr)
-			return internalServerErrorResponse(), false
-		}
-		if bindErr := fwcontext.WithServiceScope(scope, scope)(request); bindErr != nil {
-			handler.logHTTPError("绑定目标应用请求作用域失败", errors.Join(bindErr, scope.Close()))
-			return internalServerErrorResponse(), false
-		}
-		request.WithEnv(handler.app.Env())
-	}
-	request.SetApplicationContext(resolution.requestContext(raw.Host))
-	response := handler.run(request, publicOnly, defaultRequest)
-	if identity := response.Identity(); identity != nil {
+		current.SetApplicationContext(resolution.requestContext(raw.Host))
+		return nil
+	}}
+	response := handler.run(&state, publicOnly, defaultRequest)
+	if state.task != nil && state.request != nil {
 		host.endMu.Lock()
-		host.endHandlers[identity] = handler
+		host.endHandlers[response.Identity()] = handler
 		host.endMu.Unlock()
+	} else {
+		// Only the returned response retains the unadmitted origin; abandoned responses never
+		// accumulate in the application host, but End can still dispatch in the selected child.
+		response.Identity().BindTerminalState(&host.unadmittedEndKey, &nativeUnadmittedEnd{handler, newRequestEndState(state.request, nil)})
 	}
 	return response, true
 }
 
-func (host *nativeApplicationHost) endWithContext(
-	ctx stdcontext.Context,
-	response *fwcontext.Response,
-) (bool, error) {
-	handler := host.takeEndHandler(response)
-	if handler == nil {
-		return false, nil
-	}
-	return true, handler.endWithContext(ctx, response)
+type nativeUnadmittedEnd struct {
+	handler *Http
+	state   *requestEndState
 }
 
 func (host *nativeApplicationHost) endAndReport(response *fwcontext.Response) bool {
 	handler := host.takeEndHandler(response)
-	if handler == nil {
-		return false
+	if handler != nil {
+		handler.End(response)
+		return true
 	}
-	handler.End(response)
-	return true
+	if host != nil && response != nil {
+		if pending, ok := response.Identity().TakeTerminalState(&host.unadmittedEndKey).(*nativeUnadmittedEnd); ok {
+			pending.handler.endWithState(response, pending.state)
+			return true
+		}
+	}
+	return false
 }
 
 func (host *nativeApplicationHost) takeEndHandler(response *fwcontext.Response) *Http {

@@ -218,11 +218,13 @@ jobs:
             "TestLiveMySQLReadinessRecovery"
             "TestLiveMySQLRequestBodyBoundary"
             "TestLiveMySQLMigrationRecovery"
+            "TestLiveMySQLMigrationRollbackPreflight"
             "TestLiveMySQLDataMigrationsRollbackAllStatements"
             "TestLiveMySQLDataMigrationRejectsLegacyMyISAMJournal"
             "TestLiveMySQLRawSQLBoundary"
             "TestLivePostgreSQLQueryAndTransactionContract"
             "TestLivePostgreSQLGeneratedColumnSchema"
+            "TestLivePostgreSQLMigrationRollbackPreflight"
             "TestLivePostgreSQLRawSQLBoundary"
             "TestLivePostgresRebindLexicalContract"
             "TestLiveMongoOperationContract"
@@ -309,6 +311,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -p 1 -mod=readonly -shuffle=on -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 输出原生 CreateFileW 与标准库在同一长路径上的对照，区分实际传统限制与已启用长路径的宿主。
+          go test -v -mod=readonly -run '^TestFileCacheWindowsLongPath$' -count=1 -timeout=2m ./cache/driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows race and process contention
         shell: pwsh
@@ -325,6 +330,9 @@ jobs:
           go test -race -p 1 -mod=readonly -shuffle=on -count=1 ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -race -mod=readonly -run '^TestFileSessionProcessAtomicCounter$' -count=10 -timeout=5m ./session/driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 每轮启动独立写者验证慢更新的进度截止，三轮共享六分钟预算。
+          go test -race -mod=readonly -run '^TestFileSessionProcessSlowAtomicCounter$' -count=3 -timeout=6m ./session/driver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows CLI entrypoint
@@ -430,6 +438,24 @@ jobs:
           cache-dependency-path: go.sum
           check-latest: false
 
+      - name: Run ARMv7 regression contracts
+        if: matrix.goarch == 'arm' && matrix.goarm == '7'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOWORK: 'off'
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y qemu-user
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
+          # 在真实 32 位执行中检查超宽计数，编译成功不能证明整数转换后仍保留原约束。
+          go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=120s -run '^(TestExactSchemaCountRange|TestExactCountNativeWordWidth|TestExactCountContainsKeepsDraftAndEvaluation|TestExactCountDynamicScopeSelectsOuterUnsignedLimit|TestRegistryUnsignedMinimumReportsDeclaredLimit|TestReviewRegistryKeepsUnsignedMaximumLength|TestRegistryCountDispatch|TestRegistryCountWithIndependentExactSample|TestRegistryInlineSchemaCountSnapshot|TestRegisterOperationFreezesInlineCountAndReference|TestRegisterTypedInlineArrayCount|TestRegisterDirectCountInResponseAndQuery|TestRegisterCallbackRequestBodyCount|TestInlineCountKeepsBooleanSchemasAndBusinessData|TestInlineCountKeepsReferenceAndInvalidCountErrors|TestInlineCountRejectsFractionsBeforeRounding|TestInlineCountKeepsIntegralDecimalForms|TestValidationLoaderKeepsNativeSamplesAndReferencedCounts)$' ./openapi
+
       - name: Cross-build supported target
         shell: bash
         env:
@@ -441,6 +467,9 @@ jobs:
         run: |
           set -euo pipefail
           env GOOS="$THINKGO_MATRIX_GOOS" GOARCH="$THINKGO_MATRIX_GOARCH" GOARM="$THINKGO_MATRIX_GOARM" go build -mod=readonly ./...
+          if [[ "$THINKGO_MATRIX_GOARCH" == arm ]]; then
+            env GOOS="$THINKGO_MATRIX_GOOS" GOARCH="$THINKGO_MATRIX_GOARCH" GOARM="$THINKGO_MATRIX_GOARM" go test -mod=readonly -c -o "$RUNNER_TEMP/db.test" ./db
+          fi
 
   publish:
     name: Publish framework module

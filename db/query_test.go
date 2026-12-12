@@ -118,11 +118,11 @@ func TestQueryChainMethods(t *testing.T) {
 	if q.table != "users" {
 		t.Fatal("表名不正确")
 	}
-	if len(q.where) != 2 {
-		t.Fatalf("where 条件数量不正确，期望 2，实际 %d", len(q.where))
+	if q.clauseCount() != 2 {
+		t.Fatalf("where 条件数量不正确，期望 2，实际 %d", q.clauseCount())
 	}
-	if len(q.args) != 2 {
-		t.Fatalf("args 数量不正确，期望 2，实际 %d", len(q.args))
+	if q.argumentCount() != 2 {
+		t.Fatalf("args 数量不正确，期望 2，实际 %d", q.argumentCount())
 	}
 	if q.order != "id desc" {
 		t.Fatal("order 不正确")

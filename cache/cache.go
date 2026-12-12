@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/zhuhanxin0308/thinkgo/v3/cache/contract"
 	"reflect"
 	"regexp"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/zhuhanxin0308/thinkgo/v3/debug"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachekey"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 const (
@@ -72,7 +74,7 @@ var (
 	// ErrCacheLockBusy 表示在限定等待窗口内未能获得缓存锁。
 	ErrCacheLockBusy = errors.New("缓存锁忙")
 	// ErrCacheLockLost 表示临界区结束时锁已经过期或被替换。
-	ErrCacheLockLost = errors.New("缓存锁已丢失")
+	ErrCacheLockLost = contract.ErrCacheLockLost
 	// ErrInvalidCacheLock 表示锁键或 owner 创建失败。
 	ErrInvalidCacheLock = errors.New("缓存锁非法")
 	// ErrCorruptTagMetadata 表示标签元数据类型或成员内容损坏。
@@ -100,23 +102,17 @@ type cacheResourceIdentified interface {
 	CacheResourceIdentity() string
 }
 
-type rememberCall struct {
-	done  chan struct{}
-	value interface{}
-	err   error
-}
-
 type cacheState struct {
-	stores       map[string]Driver
-	storeOptions map[string]StoreOptions
-	storesMu     sync.RWMutex
-	operationMu  sync.RWMutex
-	tagMu        sync.RWMutex
-	rememberMu   sync.Mutex
-	remembering  map[string]*rememberCall
-	closeOnce    sync.Once
-	closeErr     error
-	closed       bool
+	stores      map[string]Driver
+	storeTTLs   map[string]time.Duration
+	storesMu    sync.RWMutex
+	operationMu sync.RWMutex
+	tagMu       sync.RWMutex
+	rememberMu  sync.Mutex
+	remembering map[string]*rememberCall
+	closeOnce   sync.Once
+	closeErr    error
+	closed      bool
 
 	// rememberNamespaces 仅用于本管理器的合并加载，不进入持久化元数据。
 	rememberNamespaces map[string]string
@@ -129,9 +125,9 @@ type Cache struct {
 	debug     *debug.Debug
 }
 
-// StoreOptions 定义缓存 store 的默认有效期和标签前缀。
+// StoreOptions 定义已注册缓存视图的默认有效期。
+// Prefix 和 TagPrefix 在注册前传给 NewNamespaceDriver，ConfigureStore 会拒绝这两个字段的非空值。
 type StoreOptions struct {
-	// Prefix 保留用于识别错误配置；ConfigureStore 拒绝非空值。注册前请使用 NewNamespaceDriver。
 	Prefix    string
 	Expire    time.Duration
 	TagPrefix string
@@ -152,13 +148,12 @@ type Lock struct {
 func NewCache(trace *debug.Debug, driver Driver) *Cache {
 	state := &cacheState{
 		stores:             make(map[string]Driver),
-		storeOptions:       make(map[string]StoreOptions),
+		storeTTLs:          make(map[string]time.Duration),
 		rememberNamespaces: make(map[string]string),
 		remembering:        make(map[string]*rememberCall),
 	}
 	if !isNilCacheDriver(driver) {
 		state.stores[defaultStoreName] = driver
-		state.storeOptions[defaultStoreName] = StoreOptions{TagPrefix: "tag:"}
 		state.rememberNamespaces[defaultStoreName] = defaultStoreName
 	}
 	return &Cache{state: state, storeName: defaultStoreName, debug: trace}
@@ -214,16 +209,10 @@ func (c *Cache) RegisterStore(name string, driver Driver) error {
 	}
 	c.state.stores[name] = driver
 	c.state.rememberNamespaces[name] = rememberNamespace
-	if c.state.storeOptions == nil {
-		c.state.storeOptions = make(map[string]StoreOptions)
-	}
-	if _, exists := c.state.storeOptions[name]; !exists {
-		c.state.storeOptions[name] = StoreOptions{TagPrefix: "tag:"}
-	}
 	return nil
 }
 
-// ConfigureStore 设置默认有效期和标签前缀，不改变已注册驱动的键空间。
+// ConfigureStore 设置指定缓存视图的默认有效期。键空间在注册驱动前确定。
 func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if c == nil || c.state == nil {
 		return ErrCacheDriverNotConfigured
@@ -231,13 +220,14 @@ func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if !cacheStorePattern.MatchString(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidCacheStore, name)
 	}
-	var err error
-	options, err = validateStoreOptions(options)
-	if err != nil {
+	if err := validateCacheTTL(options.Expire); err != nil {
 		return err
 	}
-	if options.Prefix != "" {
-		return fmt.Errorf("%w: ConfigureStore 不支持 Prefix；请在注册前使用 NewNamespaceDriver 显式隔离键空间", ErrInvalidCacheStore)
+	if err := validateNamespacePrefixes(options.Prefix, options.TagPrefix); err != nil {
+		return err
+	}
+	if options.Prefix != "" || options.TagPrefix != "" {
+		return fmt.Errorf("%w: 请在注册前通过 NewNamespaceDriver 设置 Prefix 和 TagPrefix", ErrInvalidCacheStore)
 	}
 	c.state.storesMu.Lock()
 	defer c.state.storesMu.Unlock()
@@ -247,28 +237,8 @@ func (c *Cache) ConfigureStore(name string, options StoreOptions) error {
 	if _, exists := c.state.stores[name]; !exists {
 		return fmt.Errorf("%w: %s", ErrCacheStoreNotFound, name)
 	}
-	if c.state.storeOptions == nil {
-		c.state.storeOptions = make(map[string]StoreOptions)
-	}
-	c.state.storeOptions[name] = options
+	c.state.storeTTLs[name] = options.Expire
 	return nil
-}
-
-// validateStoreOptions 为配置和命名空间构造复用同一组值校验。
-func validateStoreOptions(options StoreOptions) (StoreOptions, error) {
-	if options.Expire < 0 || options.Expire > MaxCacheTTL {
-		return StoreOptions{}, fmt.Errorf("%w: %s", ErrInvalidCacheTTL, options.Expire)
-	}
-	if len(options.Prefix) > maxCacheKeyBytes || !utf8.ValidString(options.Prefix) || hasControlCharacter(options.Prefix) {
-		return StoreOptions{}, fmt.Errorf("%w: store 前缀非法", ErrInvalidCacheKey)
-	}
-	if options.TagPrefix == "" {
-		options.TagPrefix = "tag:"
-	}
-	if len(options.TagPrefix) > maxCacheTagBytes || !utf8.ValidString(options.TagPrefix) || hasControlCharacter(options.TagPrefix) {
-		return StoreOptions{}, fmt.Errorf("%w: store 标签前缀非法", ErrInvalidCacheTag)
-	}
-	return options, nil
 }
 
 // Store 返回指定 store 的不可变视图；未知名称不会静默回退。
@@ -354,7 +324,7 @@ func (c *Cache) GetContext(ctx context.Context, key string) (interface{}, bool, 
 	if ctx == nil {
 		return nil, false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, false, err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -365,6 +335,12 @@ func (c *Cache) GetContext(ctx context.Context, key string) (interface{}, bool, 
 		return nil, false, err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer endEpoch()
 	c.trace("GET", key)
 	return c.getCacheValueAndRepairContext(ctx, driver, key)
 }
@@ -379,7 +355,7 @@ func (c *Cache) SetContext(ctx context.Context, key string, value interface{}, t
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -394,6 +370,12 @@ func (c *Cache) SetContext(ctx context.Context, key string, value interface{}, t
 		return err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return err
+	}
+	defer endEpoch()
 	c.trace("SET", key)
 	return c.setCacheValueWithFenceContext(ctx, driver, key, value, resolvedTTL)
 }
@@ -408,7 +390,7 @@ func (c *Cache) HasContext(ctx context.Context, key string) (bool, error) {
 	if ctx == nil {
 		return false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return false, err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -419,6 +401,12 @@ func (c *Cache) HasContext(ctx context.Context, key string) (bool, error) {
 		return false, err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, false)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	c.trace("HAS", key)
 	return c.hasCacheValueAndRepairContext(ctx, driver, key)
 }
@@ -438,7 +426,7 @@ func (c *Cache) FlushContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	driver, release, err := c.driver()
@@ -459,12 +447,14 @@ func (c *Cache) Remember(key string, ttl time.Duration, callback func() (interfa
 	return c.RememberContext(context.Background(), key, ttl, callback)
 }
 
-// RememberContext 合并并发加载，并允许等待共享加载结果的调用方响应取消。
+// RememberContext 合并并发加载。只要仍有调用方等待，框架的二次读取和写回就继续。
+// 回调在首个调用者的协程运行，其返回的错误会传给仍在等待的调用方。
+// 成功结果与回调原值、存储值及其他调用者隔离；无法安全复制的值在写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Duration, callback func() (interface{}, error)) (interface{}, error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, err
 	}
 	if callback == nil {
@@ -476,26 +466,63 @@ func (c *Cache) RememberContext(ctx context.Context, key string, ttl time.Durati
 	if err := validateCacheTTL(ttl); err != nil {
 		return nil, err
 	}
-	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+	pinned, end, epoch, value, found, err := c.probeRemember(ctx, key)
+	if end != nil {
+		defer end()
 	}
+	if err != nil || found {
+		return copyRememberResult(value, err)
+	}
+	ctx = pinned
 	c.state.storesMu.RLock()
 	rememberNamespace := c.state.rememberNamespaces[c.storeName]
 	c.state.storesMu.RUnlock()
-	callKey := rememberNamespace + "\x00" + key
-	return c.state.doRememberContext(ctx, callKey, func() (interface{}, error) {
-		if value, found, err := c.GetContext(ctx, key); err != nil || found {
-			return value, err
+	watermark, err := c.rememberFlightWatermark(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	callKey := rememberFlightKey(rememberNamespace, key, watermark)
+	if epoch != "" {
+		callKey += "\x00" + epoch
+	}
+	value, err = c.state.doRememberContext(ctx, callKey, func(call *rememberCall) (interface{}, error) {
+		writeCtx := call.activeContext()
+		if epoch != "" {
+			var done func()
+			var err error
+			writeCtx, done, err = c.epochRememberWriter(writeCtx)
+			if err != nil {
+				return nil, err
+			}
+			defer done()
 		}
-		value, err := callback()
+		origin, err := c.reserveRememberOrigin(writeCtx, key, watermark)
 		if err != nil {
 			return nil, err
 		}
-		if err = c.SetContext(ctx, key, value, ttl); err != nil {
+		if value, found, err := c.GetContext(writeCtx, key); err != nil || found {
+			return copyRememberResult(value, err)
+		}
+		_ = call.activeContext()
+		if err := cacheOperationContextError(writeCtx); err != nil {
 			return nil, err
 		}
-		return value, nil
+		value, err := callback()
+		if err != nil {
+			call.callbackFailed = true
+			return nil, err
+		}
+		private, stored, err := prepareRememberValue(value)
+		if err != nil {
+			return nil, err
+		}
+		_ = call.activeContext()
+		if err = c.commitRememberAtOrigin(writeCtx, key, stored, ttl, origin); err != nil {
+			return nil, contract.WithCacheLeaseCause(writeCtx, err)
+		}
+		return private, nil
 	})
+	return copyRememberResult(value, err)
 }
 
 // RememberWithLock 在缓存未命中时使用驱动锁跨管理器合并加载；不支持锁的驱动会明确失败。
@@ -506,6 +533,7 @@ func (c *Cache) RememberWithLock(key string, ttl, lockTTL time.Duration, callbac
 }
 
 // RememberWithLockContext 在缓存未命中时支持可取消的分布式锁等待与写回。
+// 成功结果同样使用独立快照，不支持的值在租约保护写回前返回 ErrInvalidCacheValue。
 func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lockTTL time.Duration, callback func() (interface{}, error)) (value interface{}, resultErr error) {
 	if ctx == nil {
 		return nil, ErrInvalidCacheContext
@@ -519,9 +547,14 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if err := validateCacheTTL(ttl); err != nil {
 		return nil, err
 	}
-	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+	pinned, end, epoch, initial, found, err := c.probeRemember(ctx, key)
+	if end != nil {
+		defer end()
 	}
+	if err != nil || found {
+		return copyRememberResult(initial, err)
+	}
+	ctx = pinned
 	driver, releaseDriver, driverErr := c.driver()
 	if driverErr != nil {
 		return nil, driverErr
@@ -533,6 +566,14 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	if !lockerSupported || !renewerSupported || !guardedSupported {
 		return nil, ErrCacheLockUnsupported
 	}
+	if epoch != "" {
+		var done func()
+		ctx, done, err = c.epochRememberWriter(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+	}
 	lock, err := c.Lock(key, lockTTL)
 	if err != nil {
 		return nil, err
@@ -540,7 +581,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	deadline := time.Now().Add(rememberLockWait)
 	retryCeiling := lockRetryInterval
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := cacheOperationContextError(ctx); err != nil {
 			return nil, err
 		}
 		if !time.Now().Before(deadline) {
@@ -568,11 +609,11 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 				default:
 				}
 			}
-			return nil, ctx.Err()
+			return nil, cacheOperationContextError(ctx)
 		}
 	}
 	defer func() {
-		released, releaseErr := lock.ReleaseContext(context.Background())
+		released, releaseErr := lock.ReleaseContext(context.WithoutCancel(ctx))
 		if releaseErr == nil && !released {
 			releaseErr = ErrCacheLockLost
 		}
@@ -580,25 +621,41 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 	}()
 	renewTTL := lock.ttl
 	renewal := startLockRenewal(func() (bool, error) {
-		return lock.Renew(renewTTL)
+		return lock.RenewContext(context.WithoutCancel(ctx), renewTTL)
 	}, renewTTL)
 	defer func() {
 		resultErr = errors.Join(resultErr, renewal.stop())
 	}()
 
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, err
 	}
+	origin := uint64(0)
+	if epoch != "" {
+		mark, err := c.rememberFlightWatermark(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		origin, err = c.reserveRememberOrigin(ctx, key, mark)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if value, found, err := c.GetContext(ctx, key); err != nil || found {
-		return value, err
+		return copyRememberResult(value, err)
 	}
 	value, resultErr = callback()
 	if resultErr != nil {
 		return nil, resultErr
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return value, err
 	}
+	private, stored, err := prepareRememberValue(value)
+	if err != nil {
+		return nil, err
+	}
+	value = private
 	if renewed, renewErr := lock.RenewContext(ctx, renewTTL); renewErr != nil || !renewed {
 		if renewErr != nil {
 			resultErr = renewErr
@@ -607,7 +664,7 @@ func (c *Cache) RememberWithLockContext(ctx context.Context, key string, ttl, lo
 		}
 		return value, resultErr
 	}
-	if resultErr = c.commitRememberValue(ctx, key, value, ttl, lock); resultErr != nil {
+	if resultErr = c.commitRememberValue(ctx, key, stored, ttl, lock, origin); resultErr != nil {
 		return nil, resultErr
 	}
 	return value, nil
@@ -672,15 +729,33 @@ func (c *Cache) Close() error {
 		// closed 已阻止新操作；释放生命周期锁后再执行外部 Close，避免驱动回调造成死锁。
 		c.state.operationMu.Unlock()
 
-		closeErrors := make([]error, 0)
-		for _, driver := range drivers {
-			if closer, ok := driver.(interface{ Close() error }); ok {
-				closeErrors = append(closeErrors, closer.Close())
-			}
-		}
-		c.state.closeErr = errors.Join(closeErrors...)
+		c.state.closeDrivers(drivers)
 	})
 	return c.state.closeErr
+}
+
+func (s *cacheState) closeDrivers(drivers []Driver) {
+	var failures []error
+	defer func() { s.closeErr = errors.Join(failures...) }()
+	// 逆序登记，以原收集顺序逐个关闭；即使某个驱动退出当前协程，其他驱动仍会执行。
+	for i := len(drivers) - 1; i >= 0; i-- {
+		closer, ok := drivers[i].(interface{ Close() error })
+		if !ok {
+			continue
+		}
+		defer func() {
+			err := cleanup.Call(closer.Close, func(panicked bool) {
+				if panicked {
+					failures = append(failures, errors.New("缓存驱动关闭发生 panic"))
+					return
+				}
+				failures = append(failures, cleanup.ErrAborted)
+			})
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}()
+	}
 }
 
 // Acquire 获取缓存锁；同一 Lock 实例不会重复获取。
@@ -693,7 +768,7 @@ func (l *Lock) AcquireContext(ctx context.Context) (bool, error) {
 	if ctx == nil {
 		return false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return false, err
 	}
 	if l == nil || l.cache == nil {
@@ -709,6 +784,11 @@ func (l *Lock) AcquireContext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	locker, ok := driver.(DistributedLocker)
 	if !ok {
 		return false, ErrCacheLockUnsupported
@@ -750,6 +830,11 @@ func (l *Lock) ReleaseContext(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	locker, ok := driver.(DistributedLocker)
 	if !ok {
 		return false, ErrCacheLockUnsupported
@@ -797,6 +882,11 @@ func (l *Lock) RenewContext(ctx context.Context, ttl time.Duration) (bool, error
 		return false, err
 	}
 	defer release()
+	ctx, endEpoch, err := l.cache.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return false, err
+	}
+	defer endEpoch()
 	renewer, ok := driver.(LockRenewer)
 	if !ok {
 		return false, ErrCacheLockUnsupported
@@ -854,72 +944,15 @@ func (c *Cache) resolveTTL(values []time.Duration) (time.Duration, error) {
 		return 0, ErrCacheDriverNotConfigured
 	}
 	c.state.storesMu.RLock()
-	options := c.state.storeOptions[c.storeName]
+	ttl := c.state.storeTTLs[c.storeName]
 	c.state.storesMu.RUnlock()
-	if err := validateCacheTTL(options.Expire); err != nil {
-		return 0, err
-	}
-	return options.Expire, nil
+	return ttl, nil
 }
 
 func (c *Cache) trace(action, key string) {
 	if c != nil && c.debug != nil {
 		c.debug.AddCache(action, key)
 	}
-}
-
-func (s *cacheState) doRememberContext(ctx context.Context, key string, callback func() (interface{}, error)) (value interface{}, err error) {
-	if ctx == nil {
-		return nil, ErrInvalidCacheContext
-	}
-	s.rememberMu.Lock()
-	if existing := s.remembering[key]; existing != nil {
-		s.rememberMu.Unlock()
-		select {
-		case <-existing.done:
-			return existing.value, existing.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		s.rememberMu.Unlock()
-		return nil, err
-	}
-	call := &rememberCall{done: make(chan struct{})}
-	s.remembering[key] = call
-	s.rememberMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		s.finishRemember(key, call, nil, err)
-		return nil, err
-	}
-
-	callbackReturned := false
-	defer func() {
-		recovered := recover()
-		if recovered != nil {
-			value, err = nil, errors.New("Remember 回调发生 panic")
-		} else if !callbackReturned {
-			// Goexit 没有返回值，必须通知等待者失败，不能永久保留共享加载状态。
-			value, err = nil, errors.New("Remember 回调异常退出")
-		}
-		s.finishRemember(key, call, value, err)
-		if recovered != nil {
-			panic(recovered)
-		}
-	}()
-	value, err = callback()
-	callbackReturned = true
-	return value, err
-}
-
-func (s *cacheState) finishRemember(key string, call *rememberCall, value interface{}, err error) {
-	s.rememberMu.Lock()
-	call.value = value
-	call.err = err
-	delete(s.remembering, key)
-	close(call.done)
-	s.rememberMu.Unlock()
 }
 
 func validatePublicCacheKey(key string) error {

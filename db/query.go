@@ -12,20 +12,20 @@ import (
 // Query 表示一次独立的链式查询构建过程。
 // 每次调用 DB.Name() 都会返回新的 Query 实例，避免跨请求状态污染。
 type Query struct {
+	queryConditions
 	db                  *DB
 	table               string
 	rawTableName        bool // true 表示 table 已包含前缀，不再自动拼接（对应 ThinkPHP 的 Db::table()）
-	where               []string
-	args                []interface{}
-	predicate           Predicate
+	complexWhereArgs    bool
+	complexHavingArgs   bool
 	limit               int
 	offset              int
 	order               string
 	fields              string
-	joins               []joinClause
+	joins               []joinClause // 已发布的 JOIN 列表只读；追加统一经过 appendJoin。
 	group               string
 	having              string
-	havingArgs          []interface{}
+	havingArgs          []interface{} // 已发布的快照只读，BuildSelectSQL 在返回时隔离参数。
 	distinct            bool
 	autoTimestamp       bool
 	createTimeField     string
@@ -123,8 +123,7 @@ func newQueryWithOwner(db *DB, table string, isRaw bool, owner *Tx) *Query {
 		db:                 db,
 		table:              table,
 		rawTableName:       isRaw,
-		where:              make([]string, 0),
-		args:               make([]interface{}, 0),
+		queryConditions:    queryConditions{where: []string{}, args: []interface{}{}},
 		joins:              make([]joinClause, 0),
 		havingArgs:         make([]interface{}, 0),
 		setExprs:           make([]setExpression, 0),
@@ -316,12 +315,7 @@ func (q *Query) appendWhereField(field string, op string, value interface{}) *Qu
 	if err != nil {
 		return q.setError(fmt.Errorf("unsafe whereField operator: %w", err))
 	}
-	return q.appendWhereFieldWithBuilder(field, normalizedOperator, value, q.builder())
-}
-
-// appendWhereFieldWithBuilder 在批量条件构造时复用已解析的方言构建器。
-func (q *Query) appendWhereFieldWithBuilder(field string, normalizedOperator string, value interface{}, builder Builder) *Query {
-	return q.appendQueryNode("AND", comparisonNode(field, normalizedOperator, value), builder)
+	return q.appendQueryNode("AND", comparisonNode(field, normalizedOperator, value), q.builder())
 }
 
 // WhereMap 添加等值条件集合，对应 ThinkPHP 的 where(['name' => 'john', 'status' => 1])。
@@ -335,7 +329,8 @@ func (q *Query) WhereMap(conditions map[string]interface{}) *Query {
 // 每个条件是 [field, operator, value] 格式的切片。
 // 示例: WhereFields([][]interface{}{{"age", ">=", 18}, {"status", "=", 1}})
 func (q *Query) WhereFields(conditions [][]interface{}) *Query {
-	q = q.cloneWithCapacity(len(conditions), len(conditions))
+	q = q.clone()
+	batchCapacity := len(conditions)
 	builder := q.builder()
 	for _, cond := range conditions {
 		if len(cond) != 3 {
@@ -356,7 +351,7 @@ func (q *Query) WhereFields(conditions [][]interface{}) *Query {
 		if err != nil {
 			return q.setError(fmt.Errorf("unsafe whereField operator: %w", err))
 		}
-		q = q.appendWhereFieldWithBuilder(field, normalizedOperator, cond[2], builder)
+		q = q.appendCondition("AND", comparisonNode(field, normalizedOperator, cond[2]), builder, &batchCapacity)
 	}
 	return q
 }
@@ -556,7 +551,7 @@ func (q *Query) HavingField(field string, op string, value interface{}) *Query {
 	if err != nil {
 		return q.setError(fmt.Errorf("unsafe havingField: %w", err))
 	}
-	if !q.appendQueryArguments(&q.havingArgs, compiledArgs) {
+	if !q.appendHavingArguments(compiledArgs) {
 		return q
 	}
 	clause := q.quoteSafeClause(normalized)
@@ -582,8 +577,7 @@ func (q *Query) Join(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe join condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
-	return q
+	return q.appendJoin("JOIN", table, condition)
 }
 
 // LeftJoin 添加 LEFT JOIN。
@@ -597,8 +591,7 @@ func (q *Query) LeftJoin(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe leftJoin condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "LEFT JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
-	return q
+	return q.appendJoin("LEFT JOIN", table, condition)
 }
 
 // RightJoin 添加 RIGHT JOIN。
@@ -612,7 +605,15 @@ func (q *Query) RightJoin(table, condition string) *Query {
 		return q.setError(fmt.Errorf("unsafe rightJoin condition: %w", err))
 	}
 
-	q.joins = append(q.joins, joinClause{joinType: "RIGHT JOIN", table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName})
+	return q.appendJoin("RIGHT JOIN", table, condition)
+}
+
+// appendJoin 只在真正增加子句时复制。其它派生查询可共享只含值字段的 JOIN 前缀。
+func (q *Query) appendJoin(kind, table, condition string) *Query {
+	joins := make([]joinClause, len(q.joins)+1)
+	copy(joins, q.joins)
+	joins[len(q.joins)] = joinClause{joinType: kind, table: table, condition: q.quoteSafeClause(condition), rawTable: q.rawTableName}
+	q.joins = joins
 	return q
 }
 

@@ -54,6 +54,9 @@ func TestRequestTaskShutdownUsesActiveBudgets(t *testing.T) {
 				if err := app.Close(); err != nil {
 					t.Fatal(err)
 				}
+				if snapshot := app.RequestTaskSnapshot(); snapshot.ShutdownTimeouts != 0 || snapshot.Completed != 2 || app.State() != ApplicationStateClosed {
+					t.Fatalf("预算内排空应成功关闭且不记停机超时：%+v，状态=%s", snapshot, app.State())
+				}
 			})
 		}
 	}
@@ -83,4 +86,46 @@ func TestRequestTaskReleasedBudgetDoesNotExtendClose(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// 同一租约的句柄副本只能归还一次，不能释放另一任务持有的停机屏障或延长其预算。
+func TestRequestTaskCopiesShareRelease(t *testing.T) {
+	for _, name := range []string{"业务任务", "运维任务"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				app := &App{}
+				const shortBudget = time.Millisecond
+				pending, err := app.AcquireRequestTask(2, shortBudget)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pending.Release()
+				var task *RequestTask
+				if name == "运维任务" {
+					task, err = app.AcquireOperationalRequestTask(time.Hour)
+				} else {
+					task, err = app.AcquireRequestTask(2, time.Hour)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				duplicate := *task
+				go task.Release()
+				go duplicate.Release()
+				synctest.Wait()
+
+				if snapshot := app.RequestTaskSnapshot(); snapshot.Active != 1 || snapshot.Operational != 0 || snapshot.Completed != 1 {
+					t.Errorf("归还同一租约后仍应保留另一个任务：%+v", snapshot)
+				}
+				start := time.Now()
+				if err := app.Close(); !errors.Is(err, ErrRequestTasksPending) || time.Since(start) != shortBudget {
+					t.Fatalf("停机必须只等待剩余任务的预算：耗时=%v 错误=%v", time.Since(start), err)
+				}
+				pending.Release()
+				if err := app.Close(); err != nil {
+					t.Fatalf("剩余任务归还后应能关闭：%v", err)
+				}
+			})
+		})
+	}
 }

@@ -196,8 +196,8 @@ func TestModelQueryProxiesBuildCompleteSafeQuery(t *testing.T) {
 	if mq.query.ctx != ctx || mq.query.limit != 10 || mq.query.offset != 10 {
 		t.Fatalf("模型查询上下文或分页代理错误: ctx=%v limit=%d offset=%d", mq.query.ctx, mq.query.limit, mq.query.offset)
 	}
-	if len(mq.query.where) != 14 || len(mq.query.joins) != 3 || !mq.query.distinct {
-		t.Fatalf("模型查询条件或连接代理丢失: where=%v joins=%v distinct=%v", mq.query.where, mq.query.joins, mq.query.distinct)
+	if mq.query.clauseCount() != 14 || len(mq.query.joins) != 3 || !mq.query.distinct {
+		t.Fatalf("模型查询条件或连接代理丢失: 条件数=%d joins=%v distinct=%v", mq.query.clauseCount(), mq.query.joins, mq.query.distinct)
 	}
 	sqlText, args, err := mq.query.BuildSelectSQL()
 	if err != nil {
@@ -216,8 +216,8 @@ func TestModelQueryProxiesBuildCompleteSafeQuery(t *testing.T) {
 			t.Fatalf("完整模型 SQL 缺少 %q，实际为 %q", fragment, sqlText)
 		}
 	}
-	if len(args) != len(mq.query.args)+len(mq.query.havingArgs) {
-		t.Fatalf("构造 SQL 时参数数量不一致: sql=%d query=%d", len(args), len(mq.query.args)+len(mq.query.havingArgs))
+	if len(args) != mq.query.argumentCount()+len(mq.query.havingArgs) {
+		t.Fatalf("构造 SQL 时参数数量不一致: sql=%d query=%d", len(args), mq.query.argumentCount()+len(mq.query.havingArgs))
 	}
 
 	rawHaving := model.newModelQuery().Group("tenant_id").HavingRaw("COUNT(id) > ?", 2)

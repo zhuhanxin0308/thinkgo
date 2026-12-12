@@ -46,7 +46,7 @@ func (c *TaggedCache) SetContext(ctx context.Context, key string, value interfac
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if err := validatePublicCacheKey(key); err != nil {
@@ -121,7 +121,7 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	driver, release, err := c.cache.driver()
@@ -152,6 +152,10 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			}
 		}
 		var provenKeys, liveKeys []string
+		var epochReverse map[string][]string
+		if getEpochIdentity(ctx, driver) != "" {
+			epochReverse = make(map[string][]string, len(keys))
+		}
 		missingKeys := make(map[string][]string)
 		forwardGhosts := make(map[string][]string)
 		// 只要一个目标标签有双向证明，该键就属于并集。业务值即使暂缺，旧写者仍受水位约束。
@@ -171,6 +175,9 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			reverse, reverseErr := c.cache.reverseTagsLockedContext(ctx, driver, key)
 			if reverseErr != nil {
 				return reverseErr
+			}
+			if epochReverse != nil {
+				epochReverse[key] = reverse
 			}
 			proven := false
 			for _, tag := range requiredTags {
@@ -199,6 +206,9 @@ func (c *TaggedCache) FlushContext(ctx context.Context) error {
 			if err := c.cache.publishKeyInvalidation(ctx, driver, provenKeys, fence, guardedTagLease(ctx, driver)); err != nil {
 				return err
 			}
+		}
+		if epochReverse != nil {
+			return c.cache.finishEpochTagFlush(ctx, driver, keys, epochReverse, missingKeys, forwardGhosts, liveKeys, fence)
 		}
 		resultErr := error(nil)
 		for key, requiredTags := range missingKeys {

@@ -170,6 +170,12 @@ func (app *App) bindDeferredManagedService(abstract string, concrete interface{}
 }
 
 func (app *App) validateContainerMutation(mutation containerMutation) error {
+	// 新写入必须能由应用按同一名称解析；保留删除历史字面键的能力。
+	if mutation.typeName != containerMutationDelete {
+		if err := validateServiceName(ServiceName(mutation.abstract)); err != nil {
+			return err
+		}
+	}
 	expectedType, managed := managedServiceType(mutation.abstract)
 	if !managed {
 		return nil
@@ -235,8 +241,9 @@ func defineManagedService[T any](snapshot func(*App, T)) managedServiceDefinitio
 
 // managedServices 在同一处声明类型和内部快照更新规则，资源关闭由所有权登记统一管理。
 var managedServices = map[string]managedServiceDefinition{
-	serviceKeyApp:        defineManagedService(func(*App, *App) {}),
-	serviceKeyContainer:  defineManagedService(func(app *App, value *Container) { app.container = value }),
+	serviceKeyApp: defineManagedService(func(*App, *App) {}),
+	// App 持有的根容器身份从构造后不变；幂等重绑定仅写容器表，不能写已并发读取的指针。
+	serviceKeyContainer:  defineManagedService(func(*App, *Container) {}),
 	serviceKeyConfig:     defineManagedService(func(app *App, value *config.Config) { app.config = value }),
 	serviceKeyEnv:        defineManagedService(func(app *App, value *env.Env) { app.env = value }),
 	serviceKeyEvent:      defineManagedService(func(app *App, value *event.Dispatcher) { app.event = value }),

@@ -44,7 +44,7 @@ func TestSchemaCacheSQLiteLifecycle(t *testing.T) {
 	if err := freshDB.LoadSchemaCache(content, identity); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := freshDB.GetSchemaInfo(ctx, "schema_items", false); err != nil || len(info.Columns) != 3 || recorder.recordedQuery() != "" {
+	if info, err := freshDB.GetSchemaInfo(ctx, "main.schema_items", false); err != nil || len(info.Columns) != 3 || recorder.recordedQuery() != "" {
 		t.Fatalf("跨连接元数据查询没有消费字段缓存: %#v %v", info, err)
 	}
 	if _, err := freshDB.Table("schema_items").Select(); err != nil {
@@ -55,5 +55,14 @@ func TestSchemaCacheSQLiteLifecycle(t *testing.T) {
 	}
 	if _, err := database.GetSchemaInfo(ctx, "missing_table", true); err == nil {
 		t.Fatal("缺失表不能生成空字段缓存")
+	}
+	if _, err := raw.Exec("ALTER TABLE schema_items ADD COLUMN status TEXT"); err != nil {
+		t.Fatal(err)
+	}
+	for _, refresh := range []bool{true, false} {
+		current, err := database.GetSchemaInfo(ctx, "schema_items", refresh)
+		if err != nil || len(current.Columns) != 4 || current.Columns[3].Name != "status" {
+			t.Fatalf("刷新后应保留迁移新增的字段：%+v，%v", current, err)
+		}
 	}
 }

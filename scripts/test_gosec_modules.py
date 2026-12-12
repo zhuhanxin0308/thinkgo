@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -211,14 +212,99 @@ class ScanExecutionTests(unittest.TestCase):
                 self.assertFalse(gate.run_scans(self.root, self.reports))
 
     def test_stale_report_is_deleted_before_scanner_runs(self):
-        self.reports.mkdir()
-        (self.reports / "module-0.json").write_text(json.dumps(clean_report()), encoding="utf-8")
+        with patch.object(gate.subprocess, "run", side_effect=self.fake_command), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_scans(self.root, self.reports))
         def command(arguments, **kwargs):
             if arguments[:2] == ["go", "run"]:
                 return subprocess.CompletedProcess(arguments, 0)
             return self.fake_command(arguments, **kwargs)
         with patch.object(gate.subprocess, "run", side_effect=command), contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(gate.run_scans(self.root, self.reports))
+
+    def test_direct_scan_never_validates_a_prior_report(self):
+        self.reports.mkdir()
+        report = self.reports / "module-0.json"
+        report.write_text(json.dumps(clean_report()), encoding="utf-8")
+
+        def no_report(arguments, **kwargs):
+            if arguments[:2] == ["go", "run"]:
+                return subprocess.CompletedProcess(arguments, 0)
+            return self.fake_command(arguments, **kwargs)
+
+        with patch.object(gate.subprocess, "run", side_effect=no_report), self.assertRaises(FileNotFoundError):
+            gate.scan_module(self.root, report)
+
+    def test_reused_directory_only_contains_current_module_reports(self):
+        self.reports.mkdir()
+        unrelated = self.reports / "module-notes.json"
+        unrelated.write_text("用户报告", encoding="utf-8")
+        with patch.object(gate.subprocess, "run", side_effect=self.fake_command), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_scans(self.root, self.reports))
+
+        def scan_root_only(arguments, **kwargs):
+            if arguments[0] == "git":
+                return subprocess.CompletedProcess(arguments, 0, stdout=b"go.mod\0")
+            return self.fake_command(arguments, **kwargs)
+
+        with patch.object(gate.subprocess, "run", side_effect=scan_root_only), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_scans(self.root, self.reports))
+        self.assertFalse((self.reports / "module-1.json").exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "用户报告")
+
+        for mode in ("枚举失败", "越界包"):
+            def fail_before_report(arguments, **kwargs):
+                if arguments[:2] == ["go", "list"] and Path(kwargs["cwd"]) == self.root:
+                    if mode == "枚举失败":
+                        raise subprocess.CalledProcessError(1, arguments)
+                    return subprocess.CompletedProcess(arguments, 0, stdout=str(self.root.parent) + "\n")
+                return self.fake_command(arguments, **kwargs)
+            with self.subTest(mode=mode), patch.object(gate.subprocess, "run", side_effect=fail_before_report), contextlib.redirect_stderr(io.StringIO()):
+                (self.reports / "module-0.json").write_text("上次的根模块报告", encoding="utf-8")
+                self.assertFalse(gate.run_scans(self.root, self.reports))
+                self.assertFalse((self.reports / "module-0.json").exists())
+                self.assertTrue((self.reports / "module-1.json").is_file())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "用户报告")
+
+    def test_overlapping_scan_cannot_replace_active_run_reports(self):
+        inner_runs = []
+        active_report = self.reports / "module-0.json"
+        run_process = subprocess.run
+
+        def nested_scan(arguments, **kwargs):
+            if arguments[:2] == ["go", "list"] and Path(kwargs["cwd"]) == self.root / "nested":
+                before = active_report.read_bytes()
+                inner_runs.append(run_process(
+                    [sys.executable, "-B", gate.__file__, "--repository", str(self.root), "--reports-dir", str(self.reports)],
+                    capture_output=True, encoding="utf-8", timeout=10,
+                    env={**gate.os.environ, "PYTHONIOENCODING": "utf-8"},
+                ))
+                self.assertEqual(active_report.read_bytes(), before)
+            return self.fake_command(arguments, **kwargs)
+
+        with patch.object(gate.subprocess, "run", side_effect=nested_scan), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_scans(self.root, self.reports))
+        self.assertEqual(len(inner_runs), 1)
+        self.assertEqual(inner_runs[0].returncode, 1)
+        self.assertIn("独占锁", inner_runs[0].stderr)
+
+    def test_discovery_failure_cannot_leave_reports_from_previous_run(self):
+        with patch.object(gate.subprocess, "run", side_effect=self.fake_command), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(gate.run_scans(self.root, self.reports))
+        with patch.object(gate.subprocess, "run", side_effect=OSError("git 不可用")), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(["--repository", str(self.root), "--reports-dir", str(self.reports)]), 1)
+        self.assertEqual(list(self.reports.glob("module-*.json")), [])
+
+    def test_unclaimed_numeric_report_is_never_deleted_or_overwritten(self):
+        self.reports.mkdir()
+        for previous_run in (False, True):
+            with self.subTest(previous_run=previous_run), patch.object(gate.subprocess, "run", side_effect=self.fake_command), contextlib.redirect_stderr(io.StringIO()):
+                if previous_run:
+                    self.assertTrue(gate.run_scans(self.root, self.reports))
+                unknown = self.reports / ("module-2.json" if previous_run else "module-0.json")
+                unknown.write_text("用户保留的历史报告", encoding="utf-8")
+                self.assertEqual(gate.main(["--repository", str(self.root), "--reports-dir", str(self.reports)]), 1)
+                self.assertEqual(unknown.read_text(encoding="utf-8"), "用户保留的历史报告")
+                unknown.unlink()
 
     def test_main_reports_discovery_errors_as_failure(self):
         with patch.object(gate.subprocess, "run", side_effect=OSError("git 不可用")), contextlib.redirect_stderr(io.StringIO()):

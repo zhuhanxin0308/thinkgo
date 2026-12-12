@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/db/internal/contract"
 )
 
 const defaultStatementCacheCapacity = 128
@@ -30,7 +32,9 @@ type SQLConnection struct {
 	statementShutdown sync.Once
 	statementCloseErr error
 	schemaMu          sync.RWMutex
-	schemaCache       map[string]TableSchema
+	schemaCache       map[string]cachedTableSchema
+	schemaIssued      uint64
+	schemaInstalled   uint64
 }
 
 // NewSQLConnection 创建由框架管理的 SQL 连接，并启用有界语句缓存。
@@ -103,11 +107,11 @@ func (c *SQLConnection) Capabilities() DriverCapabilities {
 }
 
 func (c *SQLConnection) Select(ctx context.Context, request SelectRequest) ([]map[string]interface{}, error) {
-	rows, err := c.selectRowsContext(ctx, request)
+	rows, dialect, err := c.selectRowsContext(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, c.Builder, c.Location())
+	return scanSQLRows(rows, dialect, c.Location())
 }
 
 // SelectEach 按行消费结构化查询结果，避免一次性物化整个结果集。
@@ -116,50 +120,56 @@ func (c *SQLConnection) SelectEach(ctx context.Context, request SelectRequest, c
 	if callback == nil {
 		return fmt.Errorf("%w: 流式查询回调不能为空", ErrInvalidQuery)
 	}
-	rows, err := c.selectRowsContext(ctx, request)
+	rows, dialect, err := c.selectRowsContext(ctx, request)
 	if err != nil {
 		return err
 	}
-	return scanSQLRowsEach(rows, c.Builder, c.Location(), callback)
+	return scanSQLRowsEach(rows, dialect, c.Location(), callback)
 }
 
 // selectColumn 执行只需要目标列的结构化查询，避免为 Column 结果创建完整行 map。
 func (c *SQLConnection) selectColumn(ctx context.Context, request SelectRequest, field, key string) (interface{}, error) {
-	rows, err := c.selectRowsContext(ctx, request)
+	rows, dialect, err := c.selectRowsContext(ctx, request)
 	if err != nil {
 		return nil, err
 	}
-	naiveTimeAsWallClock := c.Builder != nil && strings.EqualFold(strings.TrimSpace(c.Builder.DialectName()), "postgres")
-	oracleDialect := c.Builder != nil && strings.EqualFold(strings.TrimSpace(c.Builder.DialectName()), "oracle")
+	naiveTimeAsWallClock := strings.EqualFold(dialect, "postgres")
+	oracleDialect := strings.EqualFold(dialect, "oracle")
 	return scanSQLColumnRows(rows, c.Location(), naiveTimeAsWallClock, oracleDialect, field, key)
 }
 
 // selectRowsContext 统一构造结构化 SELECT 的结果集，供物化和流式扫描共享校验与语句缓存路径。
-func (c *SQLConnection) selectRowsContext(ctx context.Context, request SelectRequest) (*sql.Rows, error) {
+func (c *SQLConnection) selectRowsContext(ctx context.Context, request SelectRequest) (*sql.Rows, string, error) {
 	if err := c.validateContext(ctx); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	where, args, err := request.Predicate().compileSQLWithDialect(sqlBuilderDialect(c.Builder))
+	dialect := c.scanDialect()
+	where, args, err := request.Predicate().compileSQLWithDialect(dialect)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	fields := request.Fields()
 	fieldsForValidation := fields
 	if aggregate := request.Aggregate(); aggregate != nil {
 		if err := aggregate.validate(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		fields = fmt.Sprintf("%s(%s) AS %s", strings.ToUpper(strings.TrimSpace(aggregate.Function)), aggregate.Field, aggregate.Alias)
 		fieldsForValidation = "*"
 	}
-	if err := validateSelectArguments(request.Table(), fieldsForValidation, where, args, request.Order(), request.Limit(), request.Offset(), sqlBuilderDialect(c.Builder)); err != nil {
-		return nil, err
+	if err := validateSelectArguments(request.Table(), fieldsForValidation, where, args, request.Order(), request.Limit(), request.Offset(), dialect); err != nil {
+		return nil, "", err
 	}
 	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	query := c.Builder.Rebind(c.Builder.Select(request.Table(), fields, where, request.Order(), request.Limit(), request.Offset()))
-	if fields == "*" && strings.EqualFold(sqlBuilderDialect(c.Builder), "postgres") {
+	rows, err := c.queryProjectionRows(ctx, query, wildcardFields(fields), args...)
+	return rows, dialect, err
+}
+
+func (c *SQLConnection) queryProjectionRows(ctx context.Context, query string, wildcard bool, args ...interface{}) (*sql.Rows, error) {
+	if wildcard && strings.EqualFold(sqlBuilderDialect(c.Builder), "postgres") {
 		// PostgreSQL 命名预编译语句会固定结果类型，DDL 后需要重新解析星号。
 		return c.DB.QueryContext(ctx, query, args...)
 	}
@@ -198,7 +208,7 @@ func (c *SQLConnection) Insert(ctx context.Context, request InsertRequest) (Inse
 	if err != nil {
 		return InsertResult{}, err
 	}
-	affected, err := result.RowsAffected()
+	affected, err := sqlRowsAffected(result)
 	if err != nil {
 		return InsertResult{}, err
 	}
@@ -286,7 +296,7 @@ func (c *SQLConnection) Update(ctx context.Context, request UpdateRequest) (Upda
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	affected, err := result.RowsAffected()
+	affected, err := sqlRowsAffected(result)
 	if err != nil {
 		return UpdateResult{}, err
 	}
@@ -315,7 +325,7 @@ func (c *SQLConnection) Delete(ctx context.Context, request DeleteRequest) (Dele
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	affected, err := result.RowsAffected()
+	affected, err := sqlRowsAffected(result)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -358,41 +368,60 @@ func (c *SQLConnection) Query(rawSQL string, args ...interface{}) ([]map[string]
 }
 
 func (c *SQLConnection) QueryContext(ctx context.Context, rawSQL string, args ...interface{}) ([]map[string]interface{}, error) {
+	return c.queryContext(ctx, rawSQL, false, args...)
+}
+
+func (c *SQLConnection) queryContext(ctx context.Context, rawSQL string, wildcard bool, args ...interface{}) ([]map[string]interface{}, error) {
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
+		return nil, err
+	}
+	return c.scanRawProjection(ctx, rawSQL, wildcard, args...)
+}
+
+func (c *SQLConnection) queryValidated(ctx context.Context, rawSQL string, args ...interface{}) ([]map[string]interface{}, error) {
 	if err := c.validateContext(ctx); err != nil {
 		return nil, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
-		return nil, err
-	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return nil, err
-	}
-	rows, err := c.queryRowsContext(ctx, c.Builder.Rebind(rawSQL), args...)
+	return c.scanRawProjection(ctx, rawSQL, false, args...)
+}
+
+func (c *SQLConnection) scanRawProjection(ctx context.Context, rawSQL string, wildcard bool, args ...interface{}) ([]map[string]interface{}, error) {
+	dialect := c.scanDialect()
+	rows, err := c.queryProjectionRows(ctx, c.Builder.Rebind(rawSQL), wildcard, args...)
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, c.Builder, c.Location())
+	return scanSQLRows(rows, dialect, c.Location())
+}
+
+func (c *SQLConnection) validateRawContext(ctx context.Context, rawSQL string, argCount int) error {
+	if err := c.validateContext(ctx); err != nil {
+		return err
+	}
+	if err := validateRawStatement(rawSQL, argCount, sqlBuilderDialect(c.Builder)); err != nil {
+		return err
+	}
+	return validateBindParameterBudget(c.Builder, argCount)
 }
 
 // QueryEachContext 按行消费原生 SQL 结果，复用上下文、参数预算和语句缓存。
 func (c *SQLConnection) QueryEachContext(ctx context.Context, rawSQL string, callback func(map[string]interface{}) bool, args ...interface{}) error {
+	return c.queryEachContext(ctx, rawSQL, false, callback, args...)
+}
+
+func (c *SQLConnection) queryEachContext(ctx context.Context, rawSQL string, wildcard bool, callback func(map[string]interface{}) bool, args ...interface{}) error {
 	if callback == nil {
 		return fmt.Errorf("%w: 流式查询回调不能为空", ErrInvalidQuery)
 	}
-	if err := c.validateContext(ctx); err != nil {
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
 		return err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
-		return err
-	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return err
-	}
-	rows, err := c.queryRowsContext(ctx, c.Builder.Rebind(rawSQL), args...)
+	dialect := c.scanDialect()
+	rows, err := c.queryProjectionRows(ctx, c.Builder.Rebind(rawSQL), wildcard, args...)
 	if err != nil {
 		return err
 	}
-	return scanSQLRowsEach(rows, c.Builder, c.Location(), callback)
+	return scanSQLRowsEach(rows, dialect, c.Location(), callback)
 }
 
 func (c *SQLConnection) Execute(rawSQL string, args ...interface{}) (int64, error) {
@@ -400,20 +429,34 @@ func (c *SQLConnection) Execute(rawSQL string, args ...interface{}) (int64, erro
 }
 
 func (c *SQLConnection) ExecuteContext(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
+	if err := c.validateRawContext(ctx, rawSQL, len(args)); err != nil {
+		return 0, err
+	}
+	return c.execRaw(ctx, rawSQL, args...)
+}
+
+func (c *SQLConnection) executeValidated(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
 	if err := c.validateContext(ctx); err != nil {
 		return 0, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(c.Builder)); err != nil {
-		return 0, err
-	}
-	if err := validateBindParameterBudget(c.Builder, len(args)); err != nil {
-		return 0, err
-	}
+	return c.execRaw(ctx, rawSQL, args...)
+}
+
+func (c *SQLConnection) execRaw(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
 	result, err := c.execContext(ctx, c.Builder.Rebind(rawSQL), args...)
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	return sqlRowsAffected(result)
+}
+
+// sqlRowsAffected 只在 Exec 成功后读取结果，不发布驱动在报错时附带的数量。
+func sqlRowsAffected(result sql.Result) (int64, error) {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrRowsAffectedUnknown, err)
+	}
+	return affected, nil
 }
 
 // queryRowsContext 优先复用连接级语句，缓存未启用时退回 database/sql 原生路径。
@@ -432,8 +475,16 @@ func (c *SQLConnection) queryRowsContext(ctx context.Context, query string, args
 
 // queryRowContext 执行单行查询，并与批量行查询共享同一语句缓存。
 func (c *SQLConnection) queryRowContext(ctx context.Context, query string, args ...interface{}) (*sql.Row, error) {
-	// QueryRow 的实际执行发生在后续 Scan，不能在此处持有缓存锁，因此使用 database/sql 原生路径。
-	return c.DB.QueryRowContext(ctx, query, args...), nil
+	if c.statementCapacity <= 0 {
+		return c.DB.QueryRowContext(ctx, query, args...), nil
+	}
+	entry, err := c.acquireStatement(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer c.releaseStatement(entry)
+	// QueryRowContext 已启动查询，database/sql 会为后续 Scan 保持行结果与底层语句的依赖。
+	return entry.statement.QueryRowContext(ctx, args...), nil
 }
 
 // execContext 执行写操作，并复用连接级语句。
@@ -501,17 +552,25 @@ func validateMutationPredicate(where []string, args []interface{}, dialects ...s
 	return nil
 }
 
+// 在取得 Rows 前读取可扩展的方言配置，不让回调介入结果集所有权交接。
+func (c *SQLConnection) scanDialect() string {
+	if c == nil {
+		return ""
+	}
+	return strings.TrimSpace(sqlBuilderDialect(c.Builder))
+}
+
 // scanSQLRows 按 SQL 方言处理结果中的无时区时间，避免 PostgreSQL 墙上时间被错误平移。
-func scanSQLRows(rows *sql.Rows, builder Builder, location *time.Location) (results []map[string]interface{}, resultErr error) {
-	naiveTimeAsWallClock := builder != nil && strings.EqualFold(strings.TrimSpace(builder.DialectName()), "postgres")
+func scanSQLRows(rows *sql.Rows, dialect string, location *time.Location) (results []map[string]interface{}, resultErr error) {
+	naiveTimeAsWallClock := strings.EqualFold(dialect, "postgres")
 	return scanRowsWithPolicy(rows, location, naiveTimeAsWallClock)
 }
 
-func scanSQLRowsEach(rows *sql.Rows, builder Builder, location *time.Location, callback func(map[string]interface{}) bool) error {
+func scanSQLRowsEach(rows *sql.Rows, dialect string, location *time.Location, callback func(map[string]interface{}) bool) error {
 	if callback == nil {
 		return fmt.Errorf("%w: 流式查询回调不能为空", ErrInvalidQuery)
 	}
-	naiveTimeAsWallClock := builder != nil && strings.EqualFold(strings.TrimSpace(builder.DialectName()), "postgres")
+	naiveTimeAsWallClock := strings.EqualFold(dialect, "postgres")
 	return walkSQLRows(rows, location, naiveTimeAsWallClock, callback)
 }
 
@@ -571,11 +630,11 @@ func walkSQLRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallClock b
 		}
 		entry := make(map[string]interface{}, len(columns))
 		for index, column := range columns {
-			databaseType := ""
-			if index < len(columnTypes) && columnTypes[index] != nil {
-				databaseType = columnTypes[index].DatabaseTypeName()
+			value, err := cloneScannedColumnValue(values[index], columnTypes, index, location, naiveTimeAsWallClock)
+			if err != nil {
+				return err
 			}
-			entry[column] = cloneScannedValueWithDatabaseType(values[index], location, naiveTimeAsWallClock, databaseType)
+			entry[column] = value
 		}
 		if !callback(entry) {
 			break
@@ -641,8 +700,14 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 			if err := rows.Scan(scanArgs...); err != nil {
 				return nil, err
 			}
-			fieldValue := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
-			keyValue := cloneScannedColumnValue(values[keyIndex], columnTypes, keyIndex, location, naiveTimeAsWallClock)
+			fieldValue, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
+			if err != nil {
+				return nil, err
+			}
+			keyValue, err := cloneScannedColumnValue(values[keyIndex], columnTypes, keyIndex, location, naiveTimeAsWallClock)
+			if err != nil {
+				return nil, err
+			}
 			if keyValue == nil {
 				return nil, fmt.Errorf("%w: 第 %d 行缺少 key 或目标字段", ErrInvalidDatabaseRow, rowIndex)
 			}
@@ -670,7 +735,11 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 		if err := rows.Scan(scanArgs...); err != nil {
 			return nil, err
 		}
-		resultList = append(resultList, cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock))
+		value, err := cloneScannedColumnValue(values[fieldIndex], columnTypes, fieldIndex, location, naiveTimeAsWallClock)
+		if err != nil {
+			return nil, err
+		}
+		resultList = append(resultList, value)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -679,7 +748,7 @@ func scanSQLColumnRows(rows *sql.Rows, location *time.Location, naiveTimeAsWallC
 }
 
 // cloneScannedColumnValue 复用统一的时间和二进制转换规则，并只读取当前列的元数据。
-func cloneScannedColumnValue(value interface{}, columnTypes []*sql.ColumnType, index int, location *time.Location, naiveTimeAsWallClock bool) interface{} {
+func cloneScannedColumnValue(value interface{}, columnTypes []*sql.ColumnType, index int, location *time.Location, naiveTimeAsWallClock bool) (interface{}, error) {
 	databaseType := ""
 	if index < len(columnTypes) && columnTypes[index] != nil {
 		databaseType = columnTypes[index].DatabaseTypeName()
@@ -727,28 +796,19 @@ func findSQLResultColumnIndex(columns []string, field string, oracleDialect bool
 	return -1, false
 }
 
-func cloneScannedValue(value interface{}, location *time.Location) interface{} {
-	return cloneScannedValueWithDatabaseType(value, location, false, "")
-}
-
 // cloneScannedValueWithDatabaseType 按数据库列类型转换时间结果，保留无时区字段的墙上时间。
-func cloneScannedValueWithDatabaseType(value interface{}, location *time.Location, naiveTimeAsWallClock bool, databaseType string) interface{} {
+func cloneScannedValueWithDatabaseType(value interface{}, location *time.Location, naiveTimeAsWallClock bool, databaseType string) (interface{}, error) {
 	if location == nil {
 		location = time.UTC
 	}
 	if timestamp, ok := value.(time.Time); ok {
 		if naiveTimeAsWallClock && isPostgresWallClockType(databaseType) {
-			return time.Date(
-				timestamp.Year(), timestamp.Month(), timestamp.Day(),
-				timestamp.Hour(), timestamp.Minute(), timestamp.Second(), timestamp.Nanosecond(), location,
-			)
+			return contract.WallClockTime(timestamp, location)
 		}
-		return timestamp.In(location)
+		return timestamp.In(location), nil
 	}
-	if binary, ok := value.([]byte); ok {
-		return append([]byte(nil), binary...)
-	}
-	return value
+	// Rows.Scan 到 *interface{} 时，database/sql 已交付独立的字节切片，并保留空 BLOB。
+	return value, nil
 }
 
 func isPostgresWallClockType(databaseType string) bool {

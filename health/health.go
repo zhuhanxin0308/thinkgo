@@ -12,6 +12,10 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/probe"
 )
 
 const (
@@ -32,6 +36,8 @@ var (
 	ErrInvalidTimeout = errors.New("无效健康检查超时")
 	// ErrCheckExecutionLimit 表示已有不协作或耗时检查占满了受控执行槽。
 	ErrCheckExecutionLimit = errors.New("健康检查执行槽已耗尽")
+	// ErrCheckAborted 表示检查协程退出而未返回结果，并非等待超时。
+	ErrCheckAborted = errors.New("健康检查在返回结果前退出")
 )
 
 // Check 是一个应尊重 context 取消信号的外部依赖检查函数。
@@ -227,13 +233,10 @@ func (r *Registry) snapshotChecks() ([]namedCheck, time.Duration) {
 	return checks, timeout
 }
 
-func runCheck(check Check, ctx context.Context) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("健康检查 panic: %v", recovered)
-		}
-	}()
-	return check(ctx)
+func runCheck(check Check, ctx context.Context) error {
+	return cleanup.Catch(func() error { return check(ctx) }, func(recovered any) error {
+		return fmt.Errorf("健康检查 panic: %v", recovered)
+	})
 }
 
 // runCheckWithinBudget 通过有界执行槽隔离不遵守 Context 的检查，防止探针被永久阻塞或无界泄漏 goroutine。
@@ -241,28 +244,16 @@ func (r *Registry) runCheckWithinBudget(check Check, ctx context.Context) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	slots := r.executionSlots()
-	select {
-	case slots <- struct{}{}:
-		// 只有取得执行槽后才启动检查，避免并发探针无限创建后台任务。
-	default:
+	err, outcome := probe.TryRun(ctx, r.executionSlots(), ErrCheckAborted, func() error {
+		return runCheck(check, ctx)
+	})
+	switch outcome {
+	case probe.Busy:
 		return ErrCheckExecutionLimit
-	}
-
-	result := make(chan error, 1)
-	go func() {
-		// 在发布结果之前释放执行槽，避免下一项检查误判容量已耗尽。
-		// 内层 defer 同时保证检查调用 runtime.Goexit 时也能归还执行槽。
-		result <- func() error {
-			defer func() { <-slots }()
-			return runCheck(check, ctx)
-		}()
-	}()
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
+	case probe.Canceled:
 		return ctx.Err()
+	default:
+		return err
 	}
 }
 
@@ -288,7 +279,7 @@ func writeReport(writer http.ResponseWriter, report Report) {
 }
 
 func validateCheckName(name string) error {
-	if name == "" || name != strings.TrimSpace(name) || len(name) > maxCheckName {
+	if name == "" || name != strings.TrimSpace(name) || len(name) > maxCheckName || !utf8.ValidString(name) {
 		return fmt.Errorf("%w: %q", ErrInvalidCheckName, name)
 	}
 	for _, character := range name {

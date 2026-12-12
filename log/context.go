@@ -92,7 +92,7 @@ func newLogReference(value reflect.Value) logReference {
 func sanitizeLogContext(ctx map[string]interface{}) map[string]interface{} {
 	budget := logContextBudget{nodes: maxLogContextNodes, bytes: maxLogContextBytes}
 	sanitized, ok := sanitizeLogReflectValue(reflect.ValueOf(ctx), "", make(map[logReference]int), &budget, 0).(map[string]interface{})
-	if budget.exhausted {
+	if budget.exhausted || budget.grouped && !logValueFitsDepth(sanitized, 0) {
 		// 整体替换保证 map 迭代顺序不会决定哪些业务字段偶然保留下来。
 		return map[string]interface{}{"log_context": logTruncatedPlaceholder}
 	}
@@ -140,27 +140,7 @@ func sanitizeLogReflectValue(value reflect.Value, key string, visiting map[logRe
 	case reflect.Pointer:
 		return sanitizeLogReflectValue(value.Elem(), key, visiting, budget, depth+1)
 	case reflect.Map:
-		if !budget.collection(value.Len()) {
-			return logTruncatedPlaceholder
-		}
-		sanitized := make(map[string]interface{}, value.Len())
-		iterator := value.MapRange()
-		unsupportedKeyIndex := 0
-		for iterator.Next() {
-			innerKey := logMapKey(iterator.Key())
-			if innerKey == logUnsupportedValue {
-				innerKey = fmt.Sprintf("%s_%d", logUnsupportedValue, unsupportedKeyIndex)
-				unsupportedKeyIndex++
-			}
-			if !budget.text(innerKey) {
-				return logTruncatedPlaceholder
-			}
-			sanitized[innerKey] = sanitizeLogReflectValue(iterator.Value(), innerKey, visiting, budget, depth+1)
-			if budget.exhausted {
-				return logTruncatedPlaceholder
-			}
-		}
-		return sanitized
+		return sanitizeLogMap(value, visiting, budget, depth)
 	case reflect.Slice, reflect.Array:
 		if !budget.collection(value.Len()) {
 			return logTruncatedPlaceholder
@@ -175,7 +155,11 @@ func sanitizeLogReflectValue(value reflect.Value, key string, visiting map[logRe
 		return sanitized
 	case reflect.Struct:
 		if value.Type() == timeType && value.CanInterface() {
-			return value.Interface()
+			timestamp := value.Interface().(time.Time)
+			if _, err := timestamp.MarshalJSON(); err != nil {
+				return logUnsupportedValue
+			}
+			return timestamp
 		}
 		return sanitizeLogStruct(value, visiting, budget, depth)
 	case reflect.Bool:
@@ -247,18 +231,22 @@ func logJSONFieldName(field reflect.StructField) (string, bool) {
 	return name, true
 }
 
-func logMapKey(value reflect.Value) string {
+func logMapKey(value reflect.Value) (string, bool) {
+	// 混合映射只把真正的文字键作为字段名，保留原有非文字键的占位规则。
+	if value.Kind() == reflect.Interface && !value.IsNil() && value.Elem().Kind() == reflect.String {
+		value = value.Elem()
+	}
 	switch value.Kind() {
 	case reflect.String:
-		return value.String()
+		return value.String(), true
 	case reflect.Bool:
-		return strconv.FormatBool(value.Bool())
+		return strconv.FormatBool(value.Bool()), true
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(value.Int(), 10)
+		return strconv.FormatInt(value.Int(), 10), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return strconv.FormatUint(value.Uint(), 10)
+		return strconv.FormatUint(value.Uint(), 10), true
 	default:
-		return logUnsupportedValue
+		return "", false
 	}
 }
 

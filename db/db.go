@@ -446,7 +446,7 @@ func (db *DB) CloseContext(ctx context.Context) error {
 	if connection == nil || connection.managerOwned.Load() {
 		return nil
 	}
-	return connection.CloseContext(ctx)
+	return connection.closeContext(ctx, true)
 }
 
 // markClosed 只封闭当前 DB 包装器，物理连接由 Manager 或最后的独立所有者关闭。
@@ -480,10 +480,8 @@ func (db *DB) queryContext(ctx context.Context, allowLegacy bool, sql string, ar
 	if ctx == nil {
 		return nil, db.reportError("query", fmt.Errorf("%w: 查询上下文不能为空", ErrInvalidQuery), nil)
 	}
-	if err := validateRawStatement(sql, len(args), db.DialectName()); err != nil {
-		return nil, db.reportError("query", err, nil)
-	}
-	if err := validateBindParameterBudget(databaseQueryBuilder(db), len(args)); err != nil {
+	checked, err := db.validateRawCall(sql, len(args))
+	if err != nil {
 		return nil, db.reportError("query", err, nil)
 	}
 	connection, release, stateErr := db.acquireConnection()
@@ -500,7 +498,13 @@ func (db *DB) queryContext(ctx context.Context, allowLegacy bool, sql string, ar
 		defer db.traceQueryOperation("query", traceContext)()
 	}
 	if raw, ok := connection.(ContextualRawQueryable); ok {
-		rows, err := raw.QueryContext(ctx, sql, args...)
+		var rows []map[string]interface{}
+		var err error
+		if native, ok := connection.(*SQLConnection); ok && checked.matches(native, dialect) {
+			rows, err = native.queryValidated(ctx, sql, args...)
+		} else {
+			rows, err = raw.QueryContext(ctx, sql, args...)
+		}
 		if err != nil {
 			return nil, db.reportRawError("query", err, sql, args, dialect)
 		}
@@ -542,10 +546,8 @@ func (db *DB) executeContext(ctx context.Context, allowLegacy bool, sql string, 
 	if ctx == nil {
 		return 0, db.reportError("execute", fmt.Errorf("%w: 执行上下文不能为空", ErrInvalidQuery), nil)
 	}
-	if err := validateRawStatement(sql, len(args), db.DialectName()); err != nil {
-		return 0, db.reportError("execute", err, nil)
-	}
-	if err := validateBindParameterBudget(databaseQueryBuilder(db), len(args)); err != nil {
+	checked, err := db.validateRawCall(sql, len(args))
+	if err != nil {
 		return 0, db.reportError("execute", err, nil)
 	}
 	connection, release, stateErr := db.acquireConnection()
@@ -562,7 +564,13 @@ func (db *DB) executeContext(ctx context.Context, allowLegacy bool, sql string, 
 		defer db.traceQueryOperation("execute", traceContext)()
 	}
 	if raw, ok := connection.(ContextualRawQueryable); ok {
-		affected, err := raw.ExecuteContext(ctx, sql, args...)
+		var affected int64
+		var err error
+		if native, ok := connection.(*SQLConnection); ok && checked.matches(native, dialect) {
+			affected, err = native.executeValidated(ctx, sql, args...)
+		} else {
+			affected, err = raw.ExecuteContext(ctx, sql, args...)
+		}
 		if err != nil {
 			return 0, db.reportRawError("execute", err, sql, args, dialect)
 		}
@@ -577,6 +585,30 @@ func (db *DB) executeContext(ctx context.Context, allowLegacy bool, sql string, 
 	}
 
 	return 0, db.reportRawError("execute", fmt.Errorf("%w: 当前连接不支持可取消的原生命令", ErrUnsupportedFeature), sql, args, dialect)
+}
+
+type rawSQLValidation struct {
+	connection *SQLConnection
+	builder    Builder
+	dialect    string
+}
+
+func (v rawSQLValidation) matches(native *SQLConnection, dialect string) bool {
+	return native == v.connection && dialect == v.dialect && v.builder != nil &&
+		reflect.ValueOf(v.builder).Comparable() && v.builder == native.Builder
+}
+
+// 保留先校验、再取租约的错误顺序；预检仅对同一个内建连接、方言及构建器有效。
+func (db *DB) validateRawCall(statement string, argCount int) (rawSQLValidation, error) {
+	v := rawSQLValidation{connection: databaseSQLConnection(db)}
+	if v.connection != nil {
+		v.builder = v.connection.Builder
+	}
+	v.dialect = sqlBuilderDialect(v.builder)
+	if err := validateRawStatement(statement, argCount, v.dialect); err != nil {
+		return v, err
+	}
+	return v, validateBindParameterBudget(v.builder, argCount)
 }
 
 // databaseOperationContext 为未显式设置截止时间的原生 SQL 操作提供默认超时。
@@ -753,7 +785,10 @@ func (db *DB) acquireConnection() (Connection, func(), error) {
 	}
 	connection := db.connection.connection
 	managed := db.connection
-	managed.addLease()
+	if !managed.addLease() {
+		db.mu.RUnlock()
+		return nil, nil, ErrDatabaseClosed
+	}
 	db.mu.RUnlock()
 
 	var releaseOnce sync.Once
@@ -787,6 +822,11 @@ func (db *DB) attachManagedConnection(handle *managedConnection) error {
 	if db.closed {
 		return ErrDatabaseClosed
 	}
+	// 与新租约准入和包装器关闭互斥，先归并已经借出的租约再发布新的所有者。
+	if !handle.inheritLeases(db.connection, true) {
+		return ErrDatabaseClosed
+	}
+	handle.managerOwned.Store(true)
 	db.connection = handle
 	return nil
 }

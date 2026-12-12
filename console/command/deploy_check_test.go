@@ -164,3 +164,17 @@ func TestDeployCheckPropagatesCancellation(t *testing.T) {
 		t.Fatalf("部署检查必须传播 context.Canceled，实际为 %v", err)
 	}
 }
+
+// TestDeployCheckBusyIsRetryableButBlocksDeployment 验证业务检查返回容量不足时，真实命令可区分 BUSY 且不会放行。
+func TestDeployCheckBusyIsRetryableButBlocksDeployment(t *testing.T) {
+	app := framework.NewAppUninitialized(t.TempDir())
+	t.Cleanup(func() { _ = app.Close() })
+	command := &DeployCheck{Command: console.Command{App: app}, auditor: deployAuditorWithResult(t, deploy.LevelBusy)}
+	for _, args := range [][]string{nil, {"--strict"}} {
+		var stdout bytes.Buffer
+		err := command.Execute(parseMigrationCommandInput(t, command, args...), console.NewOutputWithWriters(&stdout, &bytes.Buffer{}, false))
+		if !errors.Is(err, deploy.ErrDeploymentBlocked) || !strings.Contains(stdout.String(), "BUSY") || strings.Contains(stdout.String(), "Deployment checks passed") {
+			t.Fatalf("容量不足应打印 BUSY 并阻断部署: 参数=%v, 错误=%v, 输出=%q", args, err, stdout.String())
+		}
+	}
+}

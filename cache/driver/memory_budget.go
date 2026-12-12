@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"weak"
 )
 
 var (
@@ -26,15 +27,38 @@ type MemoryBudget struct {
 	MaxLocks      int
 }
 
+// Take the process location identity once; never admit new locations simply
+// because another cache was created or the application reassigned time.Local.
+// Importing this package alone must not keep an application location alive.
+var initialMemoryLocation = weak.Make(time.Local)
+
 // NewMemoryWithBudget creates a strict cache without changing the legacy FIFO
-// constructors. Unsupported graphs fail before being retained or copied.
+// constructors. It accepts canonical UTC times and the process-local location
+// at package initialization, so ordinary time.Now values round-trip unchanged.
+// The single shared configuration location is not charged to individual entries.
+// For canonical UTC only use NewMemoryWithBudgetInLocation(budget, nil).
 func NewMemoryWithBudget(budget MemoryBudget) (*Memory, error) {
+	return NewMemoryWithBudgetInLocation(budget, initialMemoryLocation.Value())
+}
+
+// NewMemoryWithBudgetInLocation also admits time.Time values pointing to loc.
+// The driver retains this one immutable application-supplied location for its
+// lifetime, outside per-entry charges. It compares location identity, not zone
+// names or offsets; no value can add another location. Pass time.Local to
+// preserve ordinary time.Now values (including their monotonic reading), or
+// nil for a canonical-UTC-only policy.
+func NewMemoryWithBudgetInLocation(budget MemoryBudget, loc *time.Location) (*Memory, error) {
 	if budget.MaxEntries <= 0 || budget.MaxLocks <= 0 || budget.MaxValueBytes == 0 || budget.MaxBytes < budget.MaxValueBytes {
 		return nil, ErrInvalidMemoryBudget
 	}
 	memory, _ := NewMemoryWithMaxEntries(budget.MaxEntries)
-	memory.budget = &budget
+	memory.budget = &memoryBudgetPolicy{MemoryBudget: budget, location: loc}
 	return memory, nil
+}
+
+type memoryBudgetPolicy struct {
+	MemoryBudget
+	location *time.Location
 }
 
 const (
@@ -45,10 +69,10 @@ const (
 	memoryGraphMaxNodes    = 65536
 )
 
-// budgetSnapshot first traverses the graph without allocating its payload, then
+// snapshot first traverses the graph without allocating its payload, then
 // clones it. Callers own the source and must not mutate it concurrently.
-func budgetSnapshot(value interface{}, limit uint64) (interface{}, uint64, error) {
-	charge, err := budgetValueCharge(value, limit)
+func (p *memoryBudgetPolicy) snapshot(value interface{}) (interface{}, uint64, error) {
+	charge, err := p.valueCharge(value)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -60,12 +84,12 @@ func budgetSnapshot(value interface{}, limit uint64) (interface{}, uint64, error
 	return cloned.Interface(), charge, nil
 }
 
-func budgetValueCharge(value interface{}, limit uint64) (uint64, error) {
+func (p *memoryBudgetPolicy) valueCharge(value interface{}) (uint64, error) {
 	if value == nil {
 		return 0, nil
 	}
 	v := reflect.ValueOf(value)
-	inspection := memoryGraphInspection{limit: limit, seen: make(map[memoryCloneVisit]bool)}
+	inspection := memoryGraphInspection{limit: p.MaxValueBytes, location: p.location, seen: make(map[memoryCloneVisit]bool)}
 	if err := inspection.add(uint64(v.Type().Size())); err != nil {
 		return 0, err
 	}
@@ -77,6 +101,7 @@ func budgetValueCharge(value interface{}, limit uint64) (uint64, error) {
 
 type memoryGraphInspection struct {
 	limit, bytes uint64
+	location     *time.Location
 	nodes        int
 	seen         map[memoryCloneVisit]bool
 }
@@ -160,6 +185,16 @@ func (g *memoryGraphInspection) inspect(value reflect.Value, depth int) error {
 			}
 		}
 	case reflect.Struct:
+		// A timestamp can only reference the single location already held by
+		// this driver, or no location at all (canonical UTC). Never convert it.
+		if value.Type() == reflect.TypeFor[time.Time]() && value.CanInterface() {
+			at := value.Interface().(time.Time)
+			if at == at.UTC() || (g.location != nil && at.Location() == g.location) {
+				return nil
+			}
+			return ErrUnsupportedMemoryValue
+		}
+
 		for i := 0; i < value.NumField(); i++ {
 			if value.Type().Field(i).PkgPath != "" {
 				if !budgetInlineType(value.Field(i).Type(), depth+1) {
@@ -329,7 +364,7 @@ func (c *Memory) storeBudgetItemLocked(key string, value interface{}, expiry tim
 	if base > available {
 		return ErrMemoryCapacityExhausted
 	}
-	valueBytes, err := budgetValueCharge(value, c.budget.MaxValueBytes)
+	valueBytes, err := c.budget.valueCharge(value)
 	if err != nil {
 		return err
 	}

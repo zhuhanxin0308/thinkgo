@@ -1,10 +1,12 @@
 package migration
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -26,6 +28,8 @@ var (
 	ErrMigrationLockUnavailable = errors.New("migration lock unavailable")
 	// ErrMigrationLockLost 表示当前持有者已经不能证明自己仍拥有迁移锁或最新 fencing token。
 	ErrMigrationLockLost = errors.New("migration lock lost")
+	// ErrMigrationOutcomeUnknown 表示无法确认外层迁移事务已提交或回滚，应核验持久状态。
+	ErrMigrationOutcomeUnknown = errors.New("migration transaction outcome is unknown")
 	// ErrMigrationLockRequired 表示数据库迁移写入绕过了受保护的固定会话。
 	ErrMigrationLockRequired = errors.New("migration lock required")
 	// ErrMigrationDirty 表示上一次迁移没有到达可证明的最终状态，需要人工核验后显式恢复。
@@ -38,6 +42,37 @@ var (
 	migrationNamePattern     = regexp.MustCompile(`^[0-9]{12,20}_[a-z][a-z0-9_]{0,127}$`)
 	migrationChecksumPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
+
+// RecoveryError 表示指定迁移的目标恢复操作已返回成功，后续全局校验或锁收尾仍有错误。
+// 可通过 errors.Is 或 errors.As 继续检查剩余 dirty 记录、锁错误及数据库原因。
+type RecoveryError struct {
+	Name       string
+	Resolution RecoveryResolution
+	confirmed  bool
+	cause      error
+}
+
+// CommitConfirmed 仅在框架能确认目标恢复已持久提交时返回 true。
+// 返回 false 时应核验真实历史，外部存储可能已提交，也可能已回滚。
+func (e *RecoveryError) CommitConfirmed() bool { return e != nil && e.confirmed }
+
+func (e *RecoveryError) Error() string {
+	if e == nil {
+		return "迁移恢复后续检查或收尾失败"
+	}
+	state := "提交未确认"
+	if e.confirmed {
+		state = "已提交"
+	}
+	return fmt.Sprintf("迁移 %s 恢复为 %s 的目标操作已完成（%s），后续检查或收尾失败: %v", e.Name, e.Resolution, state, e.cause)
+}
+
+func (e *RecoveryError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
 // Executor 是迁移所需的可取消原生数据库执行契约，由 DB 和事务实现。
 type Executor interface {
@@ -169,4 +204,24 @@ func parseHistoryAppliedAt(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// 同批时间全部可用才比较时刻。时间不完整或相等时，稳定排序保留存储给出的应用次序。
+func orderAppliedHistory(history []History) map[int64]bool {
+	times := make(map[string]time.Time, len(history))
+	incomplete := make(map[int64]bool)
+	for _, entry := range history {
+		at, ok := parseHistoryAppliedAt(entry.AppliedAt)
+		if !ok {
+			incomplete[entry.Batch] = true
+		}
+		times[entry.AppliedAt] = at
+	}
+	slices.SortStableFunc(history, func(a, b History) int {
+		if a.Batch != b.Batch || incomplete[a.Batch] {
+			return cmp.Compare(a.Batch, b.Batch)
+		}
+		return times[a.AppliedAt].Compare(times[b.AppliedAt])
+	})
+	return incomplete
 }

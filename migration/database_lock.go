@@ -57,7 +57,7 @@ func newDialectMigrationReadLocker(session db.PinnedSQLConnection) (dialectMigra
 		return nil, fmt.Errorf("%w: pinned SQL 会话为空", ErrInvalidMigration)
 	}
 	if session.DialectName() == "sqlite" {
-		return &sqliteMigrationReadLocker{session: session}, nil
+		return &sqliteMigrationReadLocker{sqliteMigrationLocker{session: session}}, nil
 	}
 	return newDialectMigrationLocker(session)
 }
@@ -204,9 +204,21 @@ type sqliteMigrationLocker struct {
 	session             db.PinnedSQLConnection
 	previousBusyTimeout int64
 	busyTimeoutChanged  bool
+	committed           bool
 }
 
 func (locker *sqliteMigrationLocker) Acquire(ctx context.Context, _ time.Duration) error {
+	if err := locker.disableBusyTimeout(ctx); err != nil {
+		return err
+	}
+	if err := locker.executeWithRetry(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("%w: SQLite BEGIN IMMEDIATE 失败: %w", ErrMigrationLockUnavailable, err)
+	}
+	return nil
+}
+
+// 交由可取消的上层重试处理锁竞争，否则一次原生 prepare 就可能等待完整的 busy_timeout。
+func (locker *sqliteMigrationLocker) disableBusyTimeout(ctx context.Context) error {
 	rows, err := locker.session.QueryContext(ctx, "PRAGMA busy_timeout")
 	if err != nil {
 		return fmt.Errorf("%w: 读取 SQLite busy_timeout 失败: %w", ErrMigrationLockUnavailable, err)
@@ -219,10 +231,16 @@ func (locker *sqliteMigrationLocker) Acquire(ctx context.Context, _ time.Duratio
 		return fmt.Errorf("%w: 关闭 SQLite busy handler 失败: %w", ErrMigrationLockUnavailable, err)
 	}
 	locker.busyTimeoutChanged = true
-	if err = locker.executeWithRetry(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return fmt.Errorf("%w: SQLite BEGIN IMMEDIATE 失败: %w", ErrMigrationLockUnavailable, err)
-	}
 	return nil
+}
+
+func (locker *sqliteMigrationLocker) restoreBusyTimeout(ctx context.Context) error {
+	if !locker.busyTimeoutChanged {
+		return nil
+	}
+	_, err := locker.session.ExecuteContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", locker.previousBusyTimeout))
+	locker.busyTimeoutChanged = false
+	return err
 }
 
 func (locker *sqliteMigrationLocker) Release(ctx context.Context, commit bool) error {
@@ -236,11 +254,13 @@ func (locker *sqliteMigrationLocker) Release(ctx context.Context, commit bool) e
 	} else {
 		_, releaseErr = locker.session.ExecuteContext(ctx, statement)
 	}
-	var restoreErr error
-	if locker.busyTimeoutChanged {
-		_, restoreErr = locker.session.ExecuteContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", locker.previousBusyTimeout))
-		locker.busyTimeoutChanged = false
+	// 事务结局由 COMMIT/ROLLBACK 的执行阶段决定，独立于后续的连接设置恢复。
+	if releaseErr == nil || errors.Is(releaseErr, db.ErrRowsAffectedUnknown) {
+		locker.committed = commit
+	} else {
+		releaseErr = fmt.Errorf("%w: %w", ErrMigrationOutcomeUnknown, releaseErr)
 	}
+	restoreErr := locker.restoreBusyTimeout(ctx)
 	if releaseErr != nil || restoreErr != nil {
 		return fmt.Errorf("%w: SQLite %s 或 busy_timeout 恢复失败: %w", ErrMigrationLockLost, statement, errors.Join(releaseErr, restoreErr))
 	}
@@ -248,25 +268,27 @@ func (locker *sqliteMigrationLocker) Release(ctx context.Context, commit bool) e
 }
 
 type sqliteMigrationReadLocker struct {
-	session db.PinnedSQLConnection
+	sqliteMigrationLocker
 }
 
 func (locker *sqliteMigrationReadLocker) Acquire(ctx context.Context, _ time.Duration) error {
-	retryer := sqliteMigrationLocker{session: locker.session}
-	if err := retryer.executeWithRetry(ctx, "BEGIN DEFERRED"); err != nil {
+	if err := locker.disableBusyTimeout(ctx); err != nil {
+		return err
+	}
+	if err := locker.executeWithRetry(ctx, "BEGIN DEFERRED"); err != nil {
 		return fmt.Errorf("%w: SQLite BEGIN DEFERRED 失败: %w", ErrMigrationLockUnavailable, err)
 	}
-	if err := retryer.queryWithRetry(ctx, "SELECT 1 FROM sqlite_master LIMIT 1"); err != nil {
+	if err := locker.queryWithRetry(ctx, "SELECT 1 FROM sqlite_master LIMIT 1"); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), migrationCleanupTimeout)
-		_, _ = locker.session.ExecuteContext(cleanupCtx, "ROLLBACK")
-		cancel()
-		return fmt.Errorf("%w: SQLite 只读快照建立失败: %w", ErrMigrationLockUnavailable, err)
+		defer cancel()
+		return errors.Join(fmt.Errorf("%w: SQLite 只读快照建立失败: %w", ErrMigrationLockUnavailable, err), locker.Release(cleanupCtx, false))
 	}
 	return nil
 }
 
 func (locker *sqliteMigrationReadLocker) Release(ctx context.Context, _ bool) error {
-	if _, err := locker.session.ExecuteContext(ctx, "ROLLBACK"); err != nil {
+	_, rollbackErr := locker.session.ExecuteContext(ctx, "ROLLBACK")
+	if err := errors.Join(rollbackErr, locker.restoreBusyTimeout(ctx)); err != nil {
 		return fmt.Errorf("%w: SQLite 只读快照释放失败: %w", ErrMigrationLockLost, err)
 	}
 	return nil
@@ -305,7 +327,7 @@ func (locker *sqliteMigrationLocker) executeWithRetry(ctx context.Context, state
 		if err == nil {
 			return nil
 		}
-		if !isSQLiteBusyOrLocked(err) {
+		if errors.Is(err, db.ErrRowsAffectedUnknown) || !isSQLiteBusyOrLocked(err) {
 			return err
 		}
 		timer := time.NewTimer(delay)

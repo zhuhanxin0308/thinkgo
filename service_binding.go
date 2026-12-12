@@ -52,6 +52,8 @@ var (
 	ErrServiceNotReady = errors.New("服务尚未就绪")
 	// ErrServiceNotBound 表示容器中缺少目标服务或其依赖的绑定；应用尚未就绪时直接访问未绑定服务仍返回 ErrServiceNotReady。
 	ErrServiceNotBound = errors.New("服务尚未绑定")
+	// ErrAmbiguousServiceType 表示同一类型有多个绑定，需要按服务名显式选择。
+	ErrAmbiguousServiceType = errors.New("服务类型对应多个绑定")
 	// ErrServiceUnavailable 表示服务已有绑定，但实例解析或实例状态不可用。
 	ErrServiceUnavailable = errors.New("服务不可用")
 	// ErrServiceTypeMismatch 表示服务绑定实例与调用方期望的类型不一致。
@@ -84,6 +86,43 @@ const (
 	serviceKeyExceptionHandle = string(ServiceExceptionHandle)
 )
 
+// missingServiceBinding 记录本次调用查找的名称，保留原有生命周期错误分类。
+type missingServiceBinding struct {
+	name string
+	error
+}
+
+func (err *missingServiceBinding) Unwrap() error { return err.error }
+
+// IsServiceBindingMissing 判断当前名称是否直接缺少绑定，可据此尝试另一个服务名。
+// 第三方解析器可直接返回 ErrServiceNotBound；工厂内部的缺失和包裹错误不会触发名称回退。
+func IsServiceBindingMissing(err error, name string) bool {
+	if missing, ok := err.(*missingServiceBinding); ok {
+		return missing != nil && missing.name == name
+	}
+	return err == ErrServiceNotBound
+}
+
+// ServiceNameForType 按声明的 Go 类型查找唯一服务名，不执行工厂。
+// 取得名称后仍由当前请求或任务作用域解析，保留绑定的生命周期。
+func (app *App) ServiceNameForType(target reflect.Type) (string, error) {
+	if err := app.serviceAccessError(); err != nil {
+		return "", err
+	}
+	state := app.container.sharedState()
+	state.lock.RLock()
+	defer state.lock.RUnlock()
+	names := state.serviceNames[target]
+	switch len(names) {
+	case 0:
+		return "", fmt.Errorf("%w: %v", ErrServiceNotBound, target)
+	case 1:
+		return names[0], nil
+	default:
+		return "", fmt.Errorf("%w: %v (%s)", ErrAmbiguousServiceType, target, strings.Join(names, ", "))
+	}
+}
+
 // ResolveService 通过应用容器解析服务，并把未就绪、未绑定和解析失败统一转换为状态错误。
 //
 // 基础服务在构造阶段即可解析；缓存、Session、数据库等依赖配置的服务，
@@ -111,10 +150,11 @@ func (app *App) resolveService(name ServiceName, ctx context.Context, params ...
 
 	key := string(name)
 	if !app.Has(key) {
+		reason := ErrServiceNotBound
 		if state == ApplicationStateConstructed || state == ApplicationStateInitializing || state == ApplicationStateFailed {
-			return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotReady, name, state)
+			reason = ErrServiceNotReady
 		}
-		return nil, fmt.Errorf("%w: 服务 %q 当前状态为 %s", ErrServiceNotBound, name, state)
+		return nil, &missingServiceBinding{name: key, error: fmt.Errorf("%w: 服务 %q 当前状态为 %s", reason, name, state)}
 	}
 
 	var instance interface{}

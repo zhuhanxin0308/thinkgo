@@ -6,10 +6,35 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestSessionFilesUnderLongDirectory(t *testing.T) {
+	// 每个目录分量均合法，组合后会让会话的临时文件、数据文件和协调锁都超过传统 Windows 长度。
+	segment := strings.Repeat("session", 20)
+	store, err := NewFile(filepath.Join(t.TempDir(), segment, segment))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "orders"
+	for _, value := range []string{"first", "updated"} {
+		if err := store.Write(id, value); err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := store.Read(id); err != nil || !found || got != value {
+			t.Fatalf("长路径内会话读回失败: %q %t %v", got, found, err)
+		}
+	}
+	if err := store.Delete(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Read(id); err != nil || found {
+		t.Fatalf("删除的长路径会话仍可见: %t %v", found, err)
+	}
+}
 
 // newTestFileDriver 创建由 t.TempDir 托管且会自动清理的文件 Session 驱动。
 func newTestFileDriver(t *testing.T) (*File, string) {

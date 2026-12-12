@@ -35,6 +35,7 @@ type discoveredNativeApplication struct {
 	relativeDirectory     string
 	importAlias           string
 	controllerTypes       []string
+	controllerActions     []discoveredControllerActions
 	modelTypes            []string
 	validatorTypes        []string
 	validatorConstructors map[string]bool
@@ -199,11 +200,11 @@ func nativeApplicationDirectoryHasSource(root *os.Root, semantic *applicationSem
 
 func inspectNativeApplication(semanticContext *applicationSemanticContext, applicationDirectory, name, alias string) (discoveredNativeApplication, error) {
 	relativeDirectory := filepath.Join(applicationDirectory, name)
-	controllers, _, err := discoverApplicationStructTypesWithContext(semanticContext, filepath.Join(relativeDirectory, "controller"), "controller")
+	inspected, err := semanticContext.inspectApplicationPackage(filepath.Join(relativeDirectory, "controller"), "controller")
 	if err != nil {
 		return discoveredNativeApplication{}, err
 	}
-	controllers = excludeApplicationType(controllers, "BaseController")
+	controllers := excludeApplicationType(inspected.structTypeNames(), "BaseController")
 	models, _, err := discoverApplicationStructTypesWithContext(semanticContext, filepath.Join(relativeDirectory, "model"), "model")
 	if err != nil {
 		return discoveredNativeApplication{}, err
@@ -228,12 +229,17 @@ func inspectNativeApplication(semanticContext *applicationSemanticContext, appli
 	if err != nil {
 		return discoveredNativeApplication{}, err
 	}
+	actions := inspected.controllerActions(controllers, "", "applicationController")
+	for _, component := range nestedComponents {
+		actions = append(actions, component.actions...)
+	}
 	return discoveredNativeApplication{
 		name:                  name,
 		packageName:           name,
 		relativeDirectory:     relativeDirectory,
 		importAlias:           alias,
 		controllerTypes:       controllers,
+		controllerActions:     actions,
 		modelTypes:            models,
 		validatorTypes:        validators,
 		validatorConstructors: constructors,
@@ -290,10 +296,14 @@ func discoverApplicationEntryPoints(basePath, directory, packageName string) (ap
 
 func buildNativeApplicationSource(modulePath string, application discoveredNativeApplication) ([]byte, error) {
 	applicationImport := strings.TrimSuffix(modulePath, "/") + "/" + filepath.ToSlash(application.relativeDirectory)
+	actions, adapters := buildControllerActionSources(application.controllerActions)
 	var source strings.Builder
 	source.WriteString("// 此文件由 service:discover 根据当前业务应用生成，不需要开发者手工维护。\n\n")
 	source.WriteString("package " + application.packageName + "\n\n")
 	source.WriteString("import (\n")
+	if adapters != "" {
+		source.WriteString("\t\"reflect\"\n\n")
+	}
 	source.WriteString("\tframework \"github.com/zhuhanxin0308/thinkgo/v3\"\n")
 	if len(application.controllerTypes) > 0 {
 		source.WriteString(fmt.Sprintf("\tapplicationController %q\n", applicationImport+"/controller"))
@@ -316,8 +326,9 @@ func buildNativeApplicationSource(modulePath string, application discoveredNativ
 	source.WriteString(fmt.Sprintf("\treturn framework.ApplicationDefinition{Name: %q, Register: registerApplication}\n", application.name))
 	source.WriteString("}\n\n")
 	source.WriteString("func registerApplication(current *framework.App) error {\n")
-	writeNativeApplicationRegistrations(&source, application)
+	writeNativeApplicationRegistrations(&source, application, actions)
 	source.WriteString("}\n")
+	source.WriteString(adapters)
 	formatted, err := formatControllerDiscoverySource([]byte(source.String()))
 	if err != nil {
 		return nil, fmt.Errorf("格式化应用 %q 发现源码失败: %w", application.name, err)
@@ -325,7 +336,7 @@ func buildNativeApplicationSource(modulePath string, application discoveredNativ
 	return formatted, nil
 }
 
-func writeNativeApplicationRegistrations(source *strings.Builder, application discoveredNativeApplication) {
+func writeNativeApplicationRegistrations(source *strings.Builder, application discoveredNativeApplication, actions string) {
 	source.WriteString("\treturn current.RegisterApplicationComponents(framework.ApplicationComponents{\n")
 	if application.entryPoints.services {
 		source.WriteString("\t\tServices: Services(),\n")
@@ -346,6 +357,7 @@ func writeNativeApplicationRegistrations(source *strings.Builder, application di
 		}
 		writeNestedComponentRegistrations(source, application.nestedComponents, "controller")
 		source.WriteString("\t\t},\n")
+		source.WriteString(actions)
 	}
 	if len(application.modelTypes) > 0 || application.hasNestedLayer("model") {
 		source.WriteString("\t\tModels: map[string]interface{}{\n")

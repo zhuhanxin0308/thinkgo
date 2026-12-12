@@ -43,10 +43,15 @@ func (c *Redis) updateAtomicContext(parent context.Context, key string, ttl time
 	return c.updateAtomicTTLPolicyContext(parent, key, ttl, policy)
 }
 
-func (c *Redis) updateAtomicTTLPolicyContext(parent context.Context, key string, ttl time.Duration, update func(interface{}, bool) (interface{}, bool, bool, error)) error {
+func (c *Redis) updateAtomicTTLPolicyContext(parent context.Context, key string, ttl time.Duration, update func(interface{}, bool) (interface{}, bool, bool, error)) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if err := c.validateClient(); err != nil {
 		return err
 	}
@@ -59,14 +64,16 @@ func (c *Redis) updateAtomicTTLPolicyContext(parent context.Context, key string,
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
 	physicalKey := c.withPrefix(key)
+	route := c.epochRoute(parent, key)
+	if route != nil {
+		if !route.lease.available() {
+			return ErrRedisWritePermissionLost
+		}
+		physicalKey = route.physical
+	}
 	for attempt := 0; attempt < maxRedisAtomicUpdateRetries; attempt++ {
 		err := c.client.Watch(ctx, func(transaction *redis.Tx) error {
-			raw, getErr := transaction.Get(ctx, physicalKey).Bytes()
-			found := true
-			if errors.Is(getErr, redis.Nil) {
-				found = false
-				getErr = nil
-			}
+			raw, found, getErr := readRedisAtomicValue(ctx, transaction, physicalKey, route)
 			if getErr != nil {
 				return getErr
 			}
@@ -87,6 +94,9 @@ func (c *Redis) updateAtomicTTLPolicyContext(parent context.Context, key string,
 				if updateErr != nil {
 					return updateErr
 				}
+			}
+			if route != nil {
+				return route.commit(ctx, transaction, encoded, remove, preserveTTL, ttl, nil)
 			}
 			_, updateErr = transaction.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 				if remove {
@@ -126,5 +136,11 @@ func (c *Redis) ClearPrefixContext(parent context.Context, prefix string) error 
 	if prefix == "" {
 		return ErrInvalidCachePrefix
 	}
-	return c.clearPhysicalPrefixContext(parent, c.withPrefix(prefix))
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+	if _, scoped := c.epochOperation(parent); scoped {
+		return c.ClearPrefixIfContext(parent, prefix, nil, func(any) (bool, error) { return true, nil })
+	}
+	return c.clearDataPrefixContext(parent, prefix)
 }

@@ -6,36 +6,45 @@ import (
 	"net/http/httptest"
 
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 // ReportAndRender 统一异常上报和渲染顺序，并将处理器自身的 panic 交回宿主处理。
-func ReportAndRender(handler Handler, writer http.ResponseWriter, request *http.Request, recovered any) (err error) {
-	defer func() {
-		if nested := recover(); nested != nil {
-			if cause, ok := nested.(error); ok {
-				err = fmt.Errorf("异常渲染 panic: %w", cause)
-			} else {
-				err = fmt.Errorf("异常渲染 panic: %v", nested)
-			}
-		}
-	}()
+func ReportAndRender(handler Handler, writer http.ResponseWriter, request *http.Request, recovered any) error {
 	if handler == nil {
 		handler = &Handle{}
 	}
 	if request == nil {
 		request = httptest.NewRequest(http.MethodGet, "http://localhost/", nil)
 	}
-	handler.Report(recovered)
-	return handler.Render(writer, request, recovered)
+	return cleanup.Catch(func() error {
+		handler.Report(recovered)
+		return handler.Render(writer, request, recovered)
+	}, func(nested any) error {
+		if cause, ok := nested.(error); ok {
+			return fmt.Errorf("异常渲染 panic: %w", cause)
+		}
+		return fmt.Errorf("异常渲染 panic: %v", nested)
+	})
 }
 
 // RenderResponse 先在内存中完成渲染；任何失败都丢弃部分实体和响应头，返回安全的 500。
 func RenderResponse(handler Handler, request *http.Request, recovered any) (*fwcontext.Response, error) {
 	recorder := httptest.NewRecorder()
-	if err := ReportAndRender(handler, recorder, request, recovered); err != nil {
+	if err := ReportAndRender(handler, finalResponseRecorder{recorder}, request, recovered); err != nil {
 		return InternalServerErrorResponse(), err
 	}
 	return ResponseFromRecorder(recorder), nil
+}
+
+type finalResponseRecorder struct{ *httptest.ResponseRecorder }
+
+func (recorder finalResponseRecorder) WriteHeader(status int) {
+	// 内存响应只传递最终提交，临时提示保留可修改的头；101 仍进入原有协议升级限制。
+	if status >= http.StatusContinue && status < http.StatusOK && status != http.StatusSwitchingProtocols {
+		return
+	}
+	recorder.ResponseRecorder.WriteHeader(status)
 }
 
 // ResponseFromRecorder 将标准 HTTP 渲染结果适配为框架响应，协议级头由 HTTP 宿主管理。

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zhuhanxin0308/thinkgo/v3"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/cookie"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
@@ -281,10 +282,9 @@ func (*issue579PriceController) Quote(price float64) *fwcontext.Response {
 
 // TestIssue579ScalarFloatBindingRejectsNaNAndInf 验证闭包与控制器方法标量浮点绑定拒绝 NaN/±Inf 并返回 400 而非 500。
 func TestIssue579ScalarFloatBindingRejectsNaNAndInf(t *testing.T) {
-	app := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-	if err := app.BindFactory("Price", func() interface{} { return &issue579PriceController{} }); err != nil {
-		t.Fatal(err)
-	}
+	app := newActionHTTPApp(t, "Price", &issue579PriceController{}, map[string]framework.ControllerAction{
+		"Quote": {ParameterNames: []string{"price"}},
+	})
 	router := mustHTTPRoute(t, app)
 	if err := router.SetDefaultPattern(`[^/]+`); err != nil {
 		t.Fatal(err)
@@ -302,9 +302,7 @@ func TestIssue579ScalarFloatBindingRejectsNaNAndInf(t *testing.T) {
 	if _, err := router.Get("/quote/:price", "price/quote"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := router.Get("/query-price", func(v float64) *fwcontext.Response {
-		return fwcontext.NewResponse().Json(map[string]float64{"v": v})
-	}); err != nil {
+	if _, err := router.Get("/query-price", "price/quote"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -321,10 +319,16 @@ func TestIssue579ScalarFloatBindingRejectsNaNAndInf(t *testing.T) {
 	}
 	for _, badQuery := range []string{"NaN", "Inf", "%2BInf", "-Inf", "%2BInfinity"} {
 		rec := httptest.NewRecorder()
-		kernel.ServeHTTP(rec, httptest.NewRequest(stdhttp.MethodGet, "http://example.com/query-price?v="+badQuery, nil))
+		kernel.ServeHTTP(rec, httptest.NewRequest(stdhttp.MethodGet, "http://example.com/query-price?price="+badQuery, nil))
 		if rec.Code != stdhttp.StatusBadRequest {
-			t.Fatalf("GET /query-price?v=%s 应返回 400 Bad Request，实际返回 %d: %s", badQuery, rec.Code, rec.Body.String())
+			t.Fatalf("GET /query-price?price=%s 应返回 400 Bad Request，实际返回 %d: %s", badQuery, rec.Code, rec.Body.String())
 		}
+	}
+
+	queryOK := httptest.NewRecorder()
+	kernel.ServeHTTP(queryOK, httptest.NewRequest(stdhttp.MethodGet, "http://example.com/query-price?price=19.95", nil))
+	if queryOK.Code != stdhttp.StatusOK || strings.TrimSpace(queryOK.Body.String()) != `{"price":19.95}` {
+		t.Fatalf("同一查询字段应能读取合法浮点数: %d %s", queryOK.Code, queryOK.Body.String())
 	}
 
 	okRec := httptest.NewRecorder()

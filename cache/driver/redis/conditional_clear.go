@@ -20,10 +20,15 @@ func (c *Redis) ValidateClearPrefix(prefix string) error {
 }
 
 // ClearPrefixIfContext 使用 WATCH 保护每次条件删除，SCAN 后发生的新写入必须重新检查。
-func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, match func(string) bool, remove func(interface{}) (bool, error)) error {
+func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, match func(string) bool, remove func(interface{}) (bool, error)) (resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return err
+	}
+
 	if err := c.ValidateClearPrefix(prefix); err != nil {
 		return err
 	}
@@ -32,7 +37,15 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 	}
 	ctx, cancel := context.WithTimeout(parent, c.opTimeout*5)
 	defer cancel()
-	physicalPrefix := c.withPrefix(prefix)
+	scope := c.dataScope(prefix)
+	op, pinned := c.epochOperation(parent)
+	if pinned {
+		if !op.permission.available() {
+			return ErrRedisWritePermissionLost
+		}
+		scope = redisDataScope{lane: op.view.dataKey(""), physical: op.view.dataKey(prefix)}
+	}
+	physicalPrefix := scope.physical
 	var cursor uint64
 	for {
 		keys, next, err := c.client.Scan(ctx, cursor, redisScanPattern(physicalPrefix), 256).Result()
@@ -40,17 +53,21 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 			return err
 		}
 		for _, key := range keys {
-			eligible, scopeErr := redisClearKeyEligible(key, c.prefix, physicalPrefix)
+			eligible := strings.HasPrefix(key, physicalPrefix)
+			var scopeErr error
+			if !pinned {
+				eligible, scopeErr = c.clearKeyEligible(key, physicalPrefix)
+			}
 			if !eligible && scopeErr == nil {
 				continue
 			}
-			if match != nil && !match(strings.TrimPrefix(key, c.prefix)) {
+			if match != nil && !match(scope.logicalKey(key)) {
 				continue
 			}
 			if scopeErr != nil {
 				return scopeErr
 			}
-			err = c.updateAtomicContext(ctx, strings.TrimPrefix(key, c.prefix), 0, true, func(value interface{}, found bool) (interface{}, bool, error) {
+			err = c.updateAtomicContext(ctx, scope.logicalKey(key), 0, true, func(value interface{}, found bool) (interface{}, bool, error) {
 				if !found {
 					return nil, false, errConditionalClearPreserved
 				}
@@ -69,6 +86,10 @@ func (c *Redis) ClearPrefixIfContext(parent context.Context, prefix string, matc
 		}
 		cursor = next
 		if cursor == 0 {
+			if pinned {
+				const operationStillAuthorized = redisCheckEpochPermission + "return 1"
+				return redisEpochPermissionResult(c.client.Eval(ctx, operationStillAuthorized, op.permission.keys(), op.view.id))
+			}
 			return nil
 		}
 	}

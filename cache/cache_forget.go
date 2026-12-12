@@ -15,7 +15,7 @@ func (c *Cache) ForgetContext(ctx context.Context, key string) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if err := validatePublicCacheKey(key); err != nil {

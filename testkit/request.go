@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	testOrigin     = "http://example.com"
 	testRemoteAddr = "192.0.2.1:1234"
 )
 
@@ -41,10 +40,7 @@ func (host *Host) JSON(method, target string, body any) (*httptest.ResponseRecor
 		}
 		reader = bytes.NewReader(content)
 	}
-	if strings.HasPrefix(target, "/") {
-		target = testOrigin + target
-	}
-	request, err := http.NewRequest(method, target, reader)
+	request, err := newInboundTestRequest(method, target, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +50,30 @@ func (host *Host) JSON(method, target string, body any) (*httptest.ResponseRecor
 		request.Header.Set("Content-Type", "application/json")
 	}
 	return host.Do(request)
+}
+
+// newInboundTestRequest 保留返回错误的合同，同时由标准测试工具建立 TLS 与原始请求目标。
+func newInboundTestRequest(method, target string, body io.Reader) (request *http.Request, err error) {
+	// 先沿用原有语法检查，避免将目标中的控制字符解释为测试请求行或请求头。
+	validated, err := http.NewRequest(method, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	// httptest 对非法入站目标使用 panic；仅在这个标准构造边界适配成已有的 error 返回。
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			request = nil
+			err = fmt.Errorf("测试请求参数无效: %v", recovered)
+		}
+	}()
+	inboundTarget := target
+	if validated.URL.Scheme == "https" {
+		// URL 解析已将协议名转为小写；只规范化协议名，保留路径与查询原始字节。
+		inboundTarget = validated.URL.Scheme + target[len(validated.URL.Scheme):]
+	}
+	request = httptest.NewRequest(method, inboundTarget, body)
+	request.RequestURI = target
+	return request, nil
 }
 
 // DecodeJSON 校验媒体类型并解码单个 JSON 值，不消耗记录器原有响应体。
@@ -70,6 +90,10 @@ func DecodeJSON[T any](response *httptest.ResponseRecorder) (T, error) {
 	media, _, err := mime.ParseMediaType(contentType)
 	if err != nil || media != "application/json" && !strings.HasSuffix(media, "+json") {
 		return value, fmt.Errorf("测试响应不是 JSON: %q", contentType)
+	}
+	// 标准记录器允许关闭正文缓冲区，此时与普通空正文保持相同的错误合同。
+	if response.Body == nil {
+		return value, io.EOF
 	}
 	decoder := json.NewDecoder(bytes.NewReader(response.Body.Bytes()))
 	decoder.UseNumber()

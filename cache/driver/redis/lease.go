@@ -28,10 +28,15 @@ return 1
 `
 
 // UpdateIfLockOwnerContext 用 WATCH 保护数据版本，用原子脚本保护提交时的租约。
-func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl time.Duration, lockKey, owner string, update func(interface{}, bool) (interface{}, bool, error)) (bool, error) {
+func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl time.Duration, lockKey, owner string, update func(interface{}, bool) (interface{}, bool, error)) (committed bool, resultErr error) {
+	defer func() { resultErr = c.cacheLeaseError(parent, resultErr) }()
 	if parent == nil {
 		return false, ErrInvalidRedisContext
 	}
+	if err := c.requireEpochOperation(parent); err != nil {
+		return false, err
+	}
+
 	if err := c.validateClient(); err != nil {
 		return false, err
 	}
@@ -46,7 +51,16 @@ func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl
 	}
 	ctx, cancel := c.contextWithParent(parent)
 	defer cancel()
-	physicalKey, physicalLock := c.withPrefix(key), c.withPrefix(lockKey)
+	physicalKey, physicalLock := c.withPrefix(key), c.lockKey(lockKey)
+	route := c.epochRoute(parent, key)
+	if route != nil {
+		if !route.lease.available() {
+			return false, ErrRedisWritePermissionLost
+		}
+		physicalKey = route.physical
+		physicalLock = route.lease.view.lockKey(lockKey)
+	}
+
 	milliseconds := ttl.Milliseconds()
 	if ttl > 0 && milliseconds == 0 {
 		milliseconds = 1
@@ -63,9 +77,8 @@ func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl
 			if leaseOwner != owner {
 				return errRedisLeaseChanged
 			}
-			raw, err := transaction.Get(ctx, physicalKey).Bytes()
-			found := !errors.Is(err, redis.Nil)
-			if err != nil && found {
+			raw, found, err := readRedisAtomicValue(ctx, transaction, physicalKey, route)
+			if err != nil {
 				return err
 			}
 			var value interface{}
@@ -85,6 +98,9 @@ func (c *Redis) UpdateIfLockOwnerContext(parent context.Context, key string, ttl
 				if err != nil {
 					return err
 				}
+			}
+			if route != nil {
+				return route.commit(ctx, transaction, encoded, remove, false, ttl, nil, physicalLock, owner)
 			}
 			var result *redis.Cmd
 			_, err = transaction.TxPipelined(ctx, func(pipe redis.Pipeliner) error {

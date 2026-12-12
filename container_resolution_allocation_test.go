@@ -10,6 +10,51 @@ import (
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
 
+// 等待中的构建可同时派生多个依赖。重复登记同一条边不得撤销其它等待者的登记。
+func TestContainerOverlappingWaitEdgeAllocations(t *testing.T) {
+	for name, lifecycle := range map[string]LifecycleType{"单例": Singleton, "作用域": Scoped} {
+		t.Run(name, func(t *testing.T) {
+			var graph buildWaitGraph
+			parent := emptyResolution.push("parent", "parent@1", lifecycle)
+			child := parent.push("child", "child@2", lifecycle)
+			const other, target = "other@3", "target@4"
+			if _, err := graph.addEdgesLocked(parent, target, "target", lifecycle); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := graph.addEdgesLocked(child, other, "other", lifecycle); err != nil {
+				t.Fatal(err)
+			}
+			// 父节点已等待同一目标，子节点另有未结束的等待，可复用两者的邻接表。
+			allocations := testing.AllocsPerRun(100, func() {
+				added, err := graph.addEdgesLocked(child, target, "target", lifecycle)
+				if err != nil || len(added) != 1 || added[0] != "child@2" {
+					t.Fatalf("本次只应负责子节点新建的等待边：%v，错误 %v", added, err)
+				}
+				graph.removeEdgesLocked(added, target)
+			})
+			const allocationBudget = 1
+			if allocations > allocationBudget {
+				t.Errorf("等待边登记超出分配预算：%.1f > %d", allocations, allocationBudget)
+			}
+			// 两层都已等待 other，再次登记不应持有任何可撤销的边或额外分配。
+			repeated := testing.AllocsPerRun(100, func() {
+				added, err := graph.addEdgesLocked(child, other, "other", lifecycle)
+				if err != nil || len(added) != 0 {
+					t.Fatalf("重复登记不得取得旧边：%v，错误 %v", added, err)
+				}
+				graph.removeEdgesLocked(added, other)
+			})
+			if repeated != 0 {
+				t.Errorf("重复等待不应分配，实际 %.1f 次", repeated)
+			}
+			otherChain := emptyResolution.push("other", other, lifecycle)
+			if _, err := graph.addEdgesLocked(otherChain, "parent@1", "parent", lifecycle); err == nil {
+				t.Fatal("重复等待返回后必须保留旧边并能检出反向等待环")
+			}
+		})
+	}
+}
+
 // TestContainerContextFactoryAllocationBudget 防止首层解析状态与唯一栈帧重新拆为两次分配。
 func TestContainerContextFactoryAllocationBudget(t *testing.T) {
 	container := NewContainer()

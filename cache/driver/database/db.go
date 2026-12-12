@@ -262,9 +262,9 @@ func (c *DB) changeCounter(key string, step int64, subtract bool) (int64, error)
 			if err != nil {
 				return 0, err
 			}
-			storedValue, err := decodeCounterJSON(previous)
+			storedValue, err := decodeDatabaseCacheValue(previous)
 			if err != nil {
-				return 0, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
+				return 0, err
 			}
 			current, err = strictCounterValue(storedValue)
 			if err != nil {
@@ -283,7 +283,11 @@ func (c *DB) changeCounter(key string, step int64, subtract bool) (int64, error)
 		if err != nil {
 			return 0, err
 		}
-		encoded := strconv.FormatInt(value, 10)
+		encodedBytes, err := encodeDatabaseCacheValue(value)
+		if err != nil {
+			return 0, err
+		}
+		encoded := string(encodedBytes)
 		if row == nil {
 			data := map[string]interface{}{"key": physicalKey, "value": encoded, "expiry": expiry}
 			insertErr := requireCacheMutation(db.NewDB(c.conn).Table(c.table).Insert(data))
@@ -317,14 +321,9 @@ func (c *DB) getStored(key string) (interface{}, bool, int64, error) {
 	if err != nil || result == nil {
 		return nil, false, 0, err
 	}
-	encoded, err := databaseCacheBytes(result["value"])
+	value, err := decodeDatabaseCacheValue(result["value"])
 	if err != nil {
 		return nil, false, 0, err
-	}
-	var value interface{}
-	err = json.Unmarshal(encoded, &value)
-	if err != nil {
-		return nil, false, 0, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
 	}
 	return value, true, expiry, nil
 }
@@ -367,7 +366,7 @@ func (c *DB) writeStored(key string, value interface{}, expiry int64) error {
 	if err := c.validateKeySize(len(key), maxDBPhysicalKeyBytes); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(value)
+	encoded, err := encodeDatabaseCacheValue(value)
 	if err != nil {
 		return err
 	}

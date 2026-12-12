@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/snapshot"
 )
 
@@ -25,7 +25,7 @@ const (
 	// maxConfigCacheEntries 限制点路径缓存的最大条目数，避免动态查询键耗尽进程内存。
 	maxConfigCacheEntries = 512
 	// maxConfigFileBytes 限制单个 JSON 配置文件的最大字节数。
-	maxConfigFileBytes int64 = 8 * 1024 * 1024
+	maxConfigFileBytes = configjson.MaxFileBytes
 	// maxConfigTotalBytes 限制一次批量加载配置文件的总字节数。
 	maxConfigTotalBytes int64 = 64 * 1024 * 1024
 	// maxConfigFileCount 限制一次批量加载的 JSON 文件数量。
@@ -38,7 +38,7 @@ const (
 
 var (
 	// ErrConfigFileTooLarge 表示配置文件超过单文件大小限制。
-	ErrConfigFileTooLarge = errors.New("config file is too large")
+	ErrConfigFileTooLarge = configjson.ErrFileTooLarge
 	// ErrConfigTotalTooLarge 表示批量配置总大小超过限制。
 	ErrConfigTotalTooLarge = errors.New("config files are too large")
 	// ErrConfigFileCountExceeded 表示批量配置文件数量超过限制。
@@ -50,15 +50,17 @@ var (
 	// ErrConfigFileChanged 表示文件在检查与打开之间发生了替换。
 	ErrConfigFileChanged = errors.New("config file changed during open")
 	// ErrConfigDuplicateKey 表示同一 JSON 对象中存在重复键。
-	ErrConfigDuplicateKey = errors.New("duplicate config key")
+	ErrConfigDuplicateKey = configjson.ErrDuplicateKey
 	// ErrConfigDuplicateNamespace 表示批量加载时出现重复的配置命名空间。
 	ErrConfigDuplicateNamespace = errors.New("duplicate config namespace")
 	// ErrConfigJSONTooDeep 表示 JSON 嵌套深度超过限制。
-	ErrConfigJSONTooDeep = errors.New("config JSON is too deep")
+	ErrConfigJSONTooDeep = configjson.ErrTooDeep
 	// ErrConfigInvalidPath 表示点路径包含空路径段。
 	ErrConfigInvalidPath = errors.New("invalid config path")
 	// ErrConfigUnsupportedValue 表示程序式配置值无法安全隔离。
 	ErrConfigUnsupportedValue = errors.New("unsupported config snapshot value")
+	// ErrConfigSnapshotNodeLimit 表示 Set 构建快照时耗尽节点预算，返回错误也匹配 ErrConfigUnsupportedValue。
+	ErrConfigSnapshotNodeLimit = snapshot.ErrNodeLimit
 	// ErrConfigInvalidNamespace 表示配置命名空间不是单一的安全路径段。
 	ErrConfigInvalidNamespace = errors.New("invalid config namespace")
 	// ErrConfigPermissionsTooOpen 表示 Unix 配置文件可被组或其他用户改写。
@@ -71,8 +73,10 @@ type Config struct {
 	revision    uint64
 	lookupCache map[string]configLookupCacheEntry
 	lookupKeys  []string
+	lookupNext  int
 	pathCache   map[string][]string
 	pathKeys    []string
+	pathNext    int
 	lock        sync.RWMutex
 }
 
@@ -126,13 +130,14 @@ func (c *Config) ReplaceWithSnapshot(snapshot *Config) {
 	c.lock.Unlock()
 }
 
-// Load 加载一个 JSON 配置文件到命名空间。
+// Load 加载一个 JSON 配置文件到命名空间；名称空白按字面保留，空字符串表示根。
 func (c *Config) Load(file string, name string) error {
 	name, err := normalizeConfigNamespace(name)
 	if err != nil {
 		return err
 	}
-	data, err := loadConfigFile(file)
+	remaining := int64(maxConfigFileBytes)
+	data, err := loadConfigFile(file, &remaining)
 	if err != nil {
 		return err
 	}
@@ -141,30 +146,27 @@ func (c *Config) Load(file string, name string) error {
 	defer c.lock.Unlock()
 	c.ensureInitializedLocked()
 
-	if name != "" {
-		// ThinkPHP 的命名空间合并只在命名空间的第一层合并，嵌套 map 会整体替换。
-		existing, ok := c.config[name].(map[string]interface{})
-		if !ok || existing == nil {
-			existing = make(map[string]interface{})
-		}
-		mergeConfigMap(existing, data)
-		c.config[name] = existing
-	} else {
-		mergeConfigMap(c.config, data)
-	}
+	c.mergeLoadedLocked(name, data)
 	c.invalidateLookupCacheLocked()
 	return nil
 }
 
-// mergeConfigMap 按 ThinkPHP 的一层规则合并 map，后加载的同名键覆盖先加载的键。
-func mergeConfigMap(dst, src map[string]interface{}) {
-	for key, value := range src {
-		dst[key] = deepCopyValue(value)
+// mergeLoadedLocked 只接收本次文件解析独占的映射，按一级覆盖规则移交新值。
+func (c *Config) mergeLoadedLocked(name string, data map[string]any) {
+	dst := c.config
+	if name != "" {
+		existing, _ := c.config[name].(map[string]any)
+		if existing == nil {
+			c.config[name] = data
+			return
+		}
+		dst = existing
 	}
+	maps.Copy(dst, data)
 }
 
 // loadConfigFile 读取并校验单个 JSON 配置文件，所有 I/O 都在配置锁外完成。
-func loadConfigFile(file string) (map[string]interface{}, error) {
+func loadConfigFile(file string, remaining *int64) (map[string]interface{}, error) {
 	info, err := os.Lstat(file)
 	if err != nil {
 		return nil, err
@@ -196,170 +198,49 @@ func loadConfigFile(file string) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("%w: %s", ErrConfigFileChanged, file)
 	}
 
-	content, err := io.ReadAll(io.LimitReader(opened, maxConfigFileBytes+1))
+	// 目录元数据只用于保守预检，实际打开的文件版本按读取字节结算批次余额。
+	limit := min(maxConfigFileBytes, *remaining)
+	content, err := io.ReadAll(io.LimitReader(opened, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(content)) > maxConfigFileBytes {
+	size := int64(len(content))
+	if size > maxConfigFileBytes {
 		return nil, fmt.Errorf("%w: %s", ErrConfigFileTooLarge, file)
 	}
+	if size > *remaining {
+		return nil, fmt.Errorf("%w: %s", ErrConfigTotalTooLarge, file)
+	}
+	*remaining -= size
 	return decodeConfigJSON(content)
 }
 
-// decodeConfigJSON 在标准反序列化前检查重复键、尾随数据和嵌套深度。
+// decodeConfigJSON 与缓存发布使用相同的字节、深度和键唯一性检查。
 func decodeConfigJSON(content []byte) (map[string]interface{}, error) {
-	decoder := json.NewDecoder(bytes.NewReader(content))
-	if err := validateJSONValue(decoder, 0, "$"); err != nil {
-		return nil, err
-	}
-
-	var trailing interface{}
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return nil, errors.New("config JSON contains trailing data")
-		}
-		return nil, err
-	}
-
-	decoder = json.NewDecoder(bytes.NewReader(content))
-	decoder.UseNumber()
-	var decoded map[string]interface{}
-	if err := decoder.Decode(&decoded); err != nil {
-		return nil, err
-	}
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return nil, errors.New("config JSON contains trailing data")
-		}
-		return nil, err
-	}
-	if decoded == nil {
-		return nil, errors.New("config JSON root must be an object")
-	}
-	return normalizeConfigMap(decoded, 0, "$")
+	return configjson.ReadFile(content)
 }
 
-// validateJSONValue 使用 Token 遍历 JSON，确保对象键在大小写不敏感规则下唯一。
-func validateJSONValue(decoder *json.Decoder, depth int, path string) error {
-	if depth > maxConfigJSONDepth {
-		return fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
-	}
-
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	switch delimiter := token.(type) {
-	case json.Delim:
-		switch delimiter {
-		case '{':
-			keys := make(map[string]struct{})
-			for decoder.More() {
-				keyToken, tokenErr := decoder.Token()
-				if tokenErr != nil {
-					return tokenErr
-				}
-				key, ok := keyToken.(string)
-				if !ok {
-					return fmt.Errorf("config object key at %s is not a string", path)
-				}
-				canonicalKey := strings.ToLower(key)
-				if _, exists := keys[canonicalKey]; exists {
-					return fmt.Errorf("%w at %s.%s", ErrConfigDuplicateKey, path, key)
-				}
-				keys[canonicalKey] = struct{}{}
-				if err := validateJSONValue(decoder, depth+1, path+"."+key); err != nil {
-					return err
-				}
-			}
-			end, tokenErr := decoder.Token()
-			if tokenErr != nil {
-				return tokenErr
-			}
-			if end != json.Delim('}') {
-				return fmt.Errorf("config object at %s is not closed", path)
-			}
-		case '[':
-			index := 0
-			for decoder.More() {
-				if err := validateJSONValue(decoder, depth+1, fmt.Sprintf("%s[%d]", path, index)); err != nil {
-					return err
-				}
-				index++
-			}
-			end, tokenErr := decoder.Token()
-			if tokenErr != nil {
-				return tokenErr
-			}
-			if end != json.Delim(']') {
-				return fmt.Errorf("config array at %s is not closed", path)
-			}
-		default:
-			return fmt.Errorf("unexpected JSON delimiter %q at %s", delimiter, path)
-		}
-	}
-	return nil
-}
-
-// normalizeConfigMap 将 JSON 对象键统一为小写，并递归复制，保证点路径读取规则一致。
-func normalizeConfigMap(src map[string]interface{}, depth int, path string) (map[string]interface{}, error) {
-	if depth > maxConfigJSONDepth {
-		return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
-	}
-
-	dst := make(map[string]interface{}, len(src))
-	for key, value := range src {
-		canonicalKey := strings.ToLower(key)
-		if _, exists := dst[canonicalKey]; exists {
-			return nil, fmt.Errorf("%w at %s.%s", ErrConfigDuplicateKey, path, key)
-		}
-		normalized, err := normalizeConfigValue(value, depth+1, path+"."+key)
-		if err != nil {
-			return nil, err
-		}
-		dst[canonicalKey] = normalized
-	}
-	return dst, nil
-}
-
-// normalizeConfigValue 递归规范化 JSON 中的对象键，数组顺序和标量值保持不变。
-func normalizeConfigValue(value interface{}, depth int, path string) (interface{}, error) {
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		return normalizeConfigMap(typed, depth, path)
-	case []interface{}:
-		if depth > maxConfigJSONDepth {
-			return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
-		}
-		result := make([]interface{}, len(typed))
-		for index, item := range typed {
-			normalized, err := normalizeConfigValue(item, depth+1, fmt.Sprintf("%s[%d]", path, index))
-			if err != nil {
-				return nil, err
-			}
-			result[index] = normalized
-		}
-		return result, nil
-	default:
-		return value, nil
-	}
-}
-
-// Get 使用点路径读取配置；可变值始终在锁内生成递归快照。
+// Get 使用大小写不敏感的点路径读取配置，路径空白按字面保留。
+// 空字符串读取根，可变值始终在锁内生成递归快照。
 func (c *Config) Get(name string, def ...interface{}) interface{} {
-	rawName := strings.TrimSpace(name)
-	if rawName == "" {
-		c.lock.RLock()
-		value := deepCopyValue(c.config)
-		c.lock.RUnlock()
-		return value
+	value, found := c.lookupValue(name)
+	// 空根即使没有键也返回根快照，只有缺失的普通路径使用默认值。
+	if !found && value == nil && len(def) > 0 {
+		return def[0]
 	}
-	name, ok := normalizeConfigPath(rawName)
+	return value
+}
+
+// lookupValue 在同一快照中读取值和存在性，区分缺失、显式 nil 及空配置根。
+func (c *Config) lookupValue(name string) (interface{}, bool) {
+	if name == "" {
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		return deepCopyValue(c.config), len(c.config) > 0
+	}
+	name, ok := normalizeConfigPath(name)
 	if !ok {
-		if len(def) > 0 {
-			return def[0]
-		}
-		return nil
+		return nil, false
 	}
 
 	c.lock.RLock()
@@ -367,18 +248,15 @@ func (c *Config) Get(name string, def ...interface{}) interface{} {
 		if v, exists := c.config[name]; exists {
 			value := deepCopyValue(v)
 			c.lock.RUnlock()
-			return value
+			return value, true
 		}
 		c.lock.RUnlock()
-		if len(def) > 0 {
-			return def[0]
-		}
-		return nil
+		return nil, false
 	}
 	if cached, exists := c.lookupCache[name]; exists {
-		value := resolveLookupValue(cached, def...)
+		value := deepCopyValue(cached.value)
 		c.lock.RUnlock()
-		return value
+		return value, cached.found
 	}
 	c.lock.RUnlock()
 
@@ -387,7 +265,7 @@ func (c *Config) Get(name string, def ...interface{}) interface{} {
 	c.ensureInitializedLocked()
 
 	if cached, exists := c.lookupCache[name]; exists {
-		return resolveLookupValue(cached, def...)
+		return deepCopyValue(cached.value), cached.found
 	}
 
 	parts := c.getPathPartsLocked(name)
@@ -396,7 +274,7 @@ func (c *Config) Get(name string, def ...interface{}) interface{} {
 		value: value,
 		found: found,
 	})
-	return resolveLookupValue(c.lookupCache[name], def...)
+	return deepCopyValue(value), found
 }
 
 // GetString 安全读取字符串配置，类型不符或不存在时返回默认值。
@@ -417,8 +295,12 @@ func (c *Config) GetBool(name string, def ...bool) bool {
 	if len(def) > 0 {
 		fallback = def[0]
 	}
-	value, err := c.GetBoolStrict(name)
-	if err != nil || !c.Has(name) {
+	raw, found := c.lookupValue(name)
+	if !found {
+		return fallback
+	}
+	value, err := configBoolValue(name, raw)
+	if err != nil {
 		return fallback
 	}
 	return value
@@ -426,10 +308,15 @@ func (c *Config) GetBool(name string, def ...bool) bool {
 
 // GetBoolStrict 读取布尔配置并报告非法类型或非法字符串。
 func (c *Config) GetBoolStrict(name string) (bool, error) {
-	if !c.Has(name) {
+	value, found := c.lookupValue(name)
+	if !found {
 		return false, nil
 	}
-	switch value := c.Get(name).(type) {
+	return configBoolValue(name, value)
+}
+
+func configBoolValue(name string, raw interface{}) (bool, error) {
+	switch value := raw.(type) {
 	case bool:
 		return value, nil
 	case nil:
@@ -454,10 +341,11 @@ func (c *Config) GetInt(name string, def ...int) int {
 	if len(def) > 0 {
 		fallback = def[0]
 	}
-	if !c.Has(name) {
+	raw, found := c.lookupValue(name)
+	if !found {
 		return fallback
 	}
-	value, err := c.GetIntStrict(name)
+	value, err := configIntValue(name, raw)
 	if err != nil {
 		return fallback
 	}
@@ -466,10 +354,14 @@ func (c *Config) GetInt(name string, def ...int) int {
 
 // GetIntStrict 读取整数配置并检查范围、NaN、无穷大和小数。
 func (c *Config) GetIntStrict(name string) (int, error) {
-	if !c.Has(name) {
+	value, found := c.lookupValue(name)
+	if !found {
 		return 0, nil
 	}
-	value := c.Get(name)
+	return configIntValue(name, value)
+}
+
+func configIntValue(name string, value interface{}) (int, error) {
 	if value == nil {
 		return 0, nil
 	}
@@ -575,7 +467,7 @@ func deepCopyValue(value interface{}) interface{} {
 	}
 }
 
-// Set 设置一个点路径配置值，并返回路径或输入值校验错误。
+// Set 使用与 Get 相同的字面点路径写入配置，返回路径或输入值校验错误。
 // 对无法隔离的锁、资源状态和重叠存储视图，返回 ErrConfigUnsupportedValue。
 func (c *Config) Set(name string, value interface{}) error {
 	name, ok := normalizeConfigPath(name)
@@ -621,13 +513,12 @@ func (c *Config) Set(name string, value interface{}) error {
 
 // Has 检查配置路径是否存在，即使该路径显式配置为 nil 也返回 true。
 func (c *Config) Has(name string) bool {
-	rawName := strings.TrimSpace(name)
-	if rawName == "" {
+	if name == "" {
 		c.lock.RLock()
 		defer c.lock.RUnlock()
 		return len(c.config) > 0
 	}
-	name, ok := normalizeConfigPath(rawName)
+	name, ok := normalizeConfigPath(name)
 	if !ok {
 		return false
 	}
@@ -687,7 +578,7 @@ func (c *Config) LoadAll(dir string) error {
 
 		filename := filepath.Base(path)
 		rawName := strings.TrimSuffix(filename, filepath.Ext(filename))
-		if strings.TrimSpace(rawName) == "" {
+		if rawName == "" {
 			return fmt.Errorf("%w: %q", ErrConfigInvalidNamespace, filename)
 		}
 		name, namespaceErr := normalizeConfigNamespace(rawName)
@@ -708,9 +599,15 @@ func (c *Config) LoadAll(dir string) error {
 	sort.Slice(candidates, func(left, right int) bool {
 		return candidates[left].path < candidates[right].path
 	})
+	return c.loadCandidates(candidates, maxConfigTotalBytes)
+}
+
+// loadCandidates 在锁外完成整批读取与校验，只在所有文件成功后发布。
+func (c *Config) loadCandidates(candidates []configFileCandidate, remaining int64) error {
 	loaded := make([]map[string]interface{}, len(candidates))
 	for index, candidate := range candidates {
-		loaded[index], err = loadConfigFile(candidate.path)
+		var err error
+		loaded[index], err = loadConfigFile(candidate.path, &remaining)
 		if err != nil {
 			return fmt.Errorf("load config %s failed: %w", candidate.path, err)
 		}
@@ -719,16 +616,9 @@ func (c *Config) LoadAll(dir string) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.ensureInitializedLocked()
-	working := deepCopyMap(c.config)
 	for index, candidate := range candidates {
-		existing, ok := working[candidate.name].(map[string]interface{})
-		if !ok || existing == nil {
-			existing = make(map[string]interface{})
-		}
-		mergeConfigMap(existing, loaded[index])
-		working[candidate.name] = existing
+		c.mergeLoadedLocked(candidate.name, loaded[index])
 	}
-	c.config = working
 	c.invalidateLookupCacheLocked()
 	return nil
 }
@@ -748,26 +638,17 @@ func configDirectoryDepth(root, path string) int {
 	return depth
 }
 
-// normalizeConfigPath 统一点路径大小写并拒绝空路径段。
+// normalizeConfigPath 只统一大小写，保留字面空白，并拒绝点号分隔出的空段。
 func normalizeConfigPath(name string) (string, bool) {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
 		return "", false
 	}
-	parts := strings.Split(name, ".")
-	for index, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return "", false
-		}
-		parts[index] = part
-	}
-	return strings.Join(parts, "."), true
+	return strings.ToLower(name), true
 }
 
-// normalizeConfigNamespace 统一命名空间大小写，并拒绝会破坏点路径语义的字符。
+// normalizeConfigNamespace 保留字面空白并统一大小写，拒绝破坏命名空间的字符。
 func normalizeConfigNamespace(name string) (string, error) {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = strings.ToLower(name)
 	if name == "" {
 		return "", nil
 	}
@@ -811,12 +692,13 @@ func normalizeConfigInputValue(value interface{}, depth int, path string) (inter
 }
 
 func (normalizer *configInputNormalizer) normalize(value interface{}, depth int, path string) (interface{}, error) {
-	normalizer.remaining--
-	if normalizer.remaining < 0 {
-		return nil, fmt.Errorf("%w at %s: 配置快照节点数超过上限", ErrConfigUnsupportedValue, path)
+	if err := snapshot.CheckBudget(&normalizer.remaining, 1); err != nil {
+		return nil, fmt.Errorf("%w at %s: %w", ErrConfigUnsupportedValue, path, err)
 	}
+	// 动态容器在本层记账，其他值（含 nil）交给反射复制入口记账。
 	switch typed := value.(type) {
 	case map[string]interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
@@ -829,6 +711,9 @@ func (normalizer *configInputNormalizer) normalize(value interface{}, depth int,
 		}
 		if depth > maxConfigJSONDepth {
 			return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
+		}
+		if err := snapshot.CheckBudget(&normalizer.remaining, len(typed)); err != nil {
+			return nil, fmt.Errorf("%w at %s: %w", ErrConfigUnsupportedValue, path, err)
 		}
 		if normalizer.activeMaps == nil {
 			normalizer.activeMaps = make(map[uintptr]struct{})
@@ -850,6 +735,7 @@ func (normalizer *configInputNormalizer) normalize(value interface{}, depth int,
 		}
 		return result, nil
 	case []interface{}:
+		normalizer.remaining--
 		if typed == nil {
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
@@ -864,6 +750,9 @@ func (normalizer *configInputNormalizer) normalize(value interface{}, depth int,
 			}
 			if depth > maxConfigJSONDepth {
 				return nil, fmt.Errorf("%w at %s", ErrConfigJSONTooDeep, path)
+			}
+			if err := snapshot.CheckBudget(&normalizer.remaining, len(typed)); err != nil {
+				return nil, fmt.Errorf("%w at %s: %w", ErrConfigUnsupportedValue, path, err)
 			}
 			normalizer.spans.Record(reflected)
 			if normalizer.activeSlices == nil {
@@ -916,15 +805,8 @@ func (c *Config) getPathPartsLocked(name string) []string {
 	}
 
 	parts := strings.Split(name, ".")
-	if len(c.pathKeys) >= maxConfigCacheEntries {
-		oldest := c.pathKeys[0]
-		delete(c.pathCache, oldest)
-		copy(c.pathKeys, c.pathKeys[1:])
-		c.pathKeys[len(c.pathKeys)-1] = ""
-		c.pathKeys = c.pathKeys[:len(c.pathKeys)-1]
-	}
+	enqueueConfigCacheKey(c.pathCache, &c.pathKeys, &c.pathNext, name)
 	c.pathCache[name] = parts
-	c.pathKeys = append(c.pathKeys, name)
 	return parts
 }
 
@@ -932,16 +814,20 @@ func (c *Config) getPathPartsLocked(name string) []string {
 func (c *Config) storeLookupCacheLocked(name string, entry configLookupCacheEntry) {
 	c.ensureInitializedLocked()
 	if _, exists := c.lookupCache[name]; !exists {
-		if len(c.lookupKeys) >= maxConfigCacheEntries {
-			oldest := c.lookupKeys[0]
-			delete(c.lookupCache, oldest)
-			copy(c.lookupKeys, c.lookupKeys[1:])
-			c.lookupKeys[len(c.lookupKeys)-1] = ""
-			c.lookupKeys = c.lookupKeys[:len(c.lookupKeys)-1]
-		}
-		c.lookupKeys = append(c.lookupKeys, name)
+		enqueueConfigCacheKey(c.lookupCache, &c.lookupKeys, &c.lookupNext, name)
 	}
 	c.lookupCache[name] = entry
+}
+
+// enqueueConfigCacheKey 用固定容量的环形队列淘汰最早加入的条目。
+func enqueueConfigCacheKey[V any](cache map[string]V, keys *[]string, next *int, name string) {
+	if len(*keys) < maxConfigCacheEntries {
+		*keys = append(*keys, name)
+		return
+	}
+	delete(cache, (*keys)[*next])
+	(*keys)[*next] = name
+	*next = (*next + 1) % maxConfigCacheEntries
 }
 
 // resolvePathLocked 逐层解析点路径，调用方必须持有读锁或写锁。
@@ -967,15 +853,5 @@ func (c *Config) invalidateLookupCacheLocked() {
 	c.revision++
 	c.lookupCache = make(map[string]configLookupCacheEntry)
 	c.lookupKeys = nil
-}
-
-// resolveLookupValue 根据缓存命中结果返回配置值或默认值。
-func resolveLookupValue(entry configLookupCacheEntry, def ...interface{}) interface{} {
-	if entry.found {
-		return deepCopyValue(entry.value)
-	}
-	if len(def) > 0 {
-		return def[0]
-	}
-	return nil
+	c.lookupNext = 0
 }

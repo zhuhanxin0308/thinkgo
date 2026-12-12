@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 var (
@@ -20,6 +21,8 @@ var (
 	ErrProviderLifecycleClosed = errors.New("服务提供者生命周期已关闭")
 	// ErrProviderCallbackPanic 表示 Provider 回调 panic 已转换为错误。
 	ErrProviderCallbackPanic = errors.New("服务提供者回调发生 panic")
+	// ErrProviderCallbackAborted 表示提供者在返回阶段结果前退出了调用协程。
+	ErrProviderCallbackAborted = errors.New("服务提供者回调在返回前退出")
 )
 
 // ServiceProvider 定义可失败的注册与启动阶段。
@@ -36,6 +39,19 @@ type ServiceProvider interface {
 // Initialize 执行时，应用配置和环境覆盖已经完成，但应用尚未进入 Boot 阶段。
 type ServiceProviderInitializer interface {
 	Initialize(app *App) error
+}
+
+// ServiceProviderRegistrationInitializer 支持在初始化中同步装配条件依赖，
+// 迟到注册的原生 Provider 必须用此接口替代旧 Initialize(*App)。
+// 通过会话写入的业务绑定在该回调成功后共同提交。
+type ServiceProviderRegistrationInitializer interface {
+	Initialize(*ServiceRegistration) error
+}
+
+func hasProviderInitializer(p ServiceProvider) bool {
+	_, old := p.(ServiceProviderInitializer)
+	_, scoped := p.(ServiceProviderRegistrationInitializer)
+	return old || scoped
 }
 
 // ServiceProviderShutdown 是可选的资源释放阶段，按注册逆序执行。
@@ -92,6 +108,10 @@ func (app *App) RegisterProvider(provider ServiceProvider) error {
 		lifecycle.lock.Unlock()
 		return ErrProviderRegistrationClosed
 	}
+	if _, legacy := provider.(ServiceProviderInitializer); legacy && lifecycle.initialized {
+		lifecycle.lock.Unlock()
+		return fmt.Errorf("%w: %T.Initialize(*App) 只支持初始装配", ErrServiceRegistrationSessionRequired, provider)
+	}
 	if _, exists := lifecycle.identities[identity]; exists {
 		lifecycle.lock.Unlock()
 		return ErrDuplicateProvider
@@ -102,32 +122,29 @@ func (app *App) RegisterProvider(provider ServiceProvider) error {
 	lifecycle.registering++
 	lifecycle.lock.Unlock()
 
-	registerErr := safeProviderRegister(provider, app)
-	lifecycle.lock.Lock()
-	lifecycle.registering--
-	if registerErr != nil {
-		delete(lifecycle.identities, identity)
-		lifecycle.removeRegistrationLocked(registration)
-	} else {
-		registration.registered = true
-		// 没有 Initialize 阶段的 Provider 在 Register 完成后即可参与 Boot 和 Shutdown。
-		if _, ok := provider.(ServiceProviderInitializer); !ok {
-			registration.initialized = true
-		}
-	}
-	lifecycle.condition.Broadcast()
-	lifecycle.lock.Unlock()
-	if registerErr != nil {
-		wrapped := fmt.Errorf("服务提供者 %T 注册失败: %w", provider, registerErr)
-		app.recordStartupError(wrapped)
-		return wrapped
-	}
-	if lifecycle.providerWasInitialized(provider) {
-		if initializeErr := app.initializeLateProvider(registration); initializeErr != nil {
-			wrapped := fmt.Errorf("服务提供者 %T 初始化失败: %w", provider, initializeErr)
+	registerErr := settleProviderPhase(func() error {
+		return safeProviderRegister(provider, app)
+	}, func(err error) error {
+		lifecycle.lock.Lock()
+		defer lifecycle.lock.Unlock()
+		defer lifecycle.condition.Broadcast()
+		lifecycle.registering--
+		if err != nil {
+			delete(lifecycle.identities, identity)
+			lifecycle.removeRegistrationLocked(registration)
+			wrapped := &lifecycleStageError{fmt.Sprintf("服务提供者 %T 注册失败", provider), err}
 			app.recordStartupError(wrapped)
 			return wrapped
 		}
+		registration.registered = true
+		registration.initialized = !hasProviderInitializer(provider)
+		return nil
+	})
+	if registerErr != nil {
+		return registerErr
+	}
+	if lifecycle.providerWasInitialized(provider) {
+		return app.initializeLateProvider(registration)
 	}
 	return nil
 }
@@ -185,6 +202,27 @@ func (lifecycle *providerLifecycle) providerWasInitialized(provider ServiceProvi
 func (app *App) initializePendingProviders(finishInitialPhase bool) error {
 	lifecycle := &app.providers
 	initializeErrors := make([]error, 0)
+	var active *providerRegistration
+	// 回调未返回时不能重试它的副作用，也不能把同批尚未开始的条目标为已尝试。
+	defer func() {
+		if active == nil {
+			return
+		}
+		initializeErr := errors.Join(append(initializeErrors, &lifecycleStageError{fmt.Sprintf("服务提供者 %T 初始化失败", active.provider), ErrProviderCallbackAborted})...)
+		lifecycle.lock.Lock()
+		for _, registration := range lifecycle.providers {
+			registration.initializing = false
+		}
+		active.initialized = true
+		lifecycle.initializeErr = errors.Join(lifecycle.initializeErr, initializeErr)
+		if finishInitialPhase {
+			lifecycle.initialized = true
+			lifecycle.initializing = false
+		}
+		lifecycle.condition.Broadcast()
+		lifecycle.lock.Unlock()
+		app.recordStartupError(initializeErr)
+	}()
 	for {
 		lifecycle.lock.Lock()
 		for lifecycle.registering > 0 {
@@ -212,8 +250,9 @@ func (app *App) initializePendingProviders(finishInitialPhase bool) error {
 		}
 		lifecycle.lock.Unlock()
 		for _, registration := range pending {
+			active = registration
 			var initializeErr error
-			if _, ok := registration.provider.(ServiceProviderInitializer); ok {
+			if hasProviderInitializer(registration.provider) {
 				initializeErr = safeProviderInitialize(registration.provider, app)
 			}
 			lifecycle.lock.Lock()
@@ -221,8 +260,9 @@ func (app *App) initializePendingProviders(finishInitialPhase bool) error {
 			registration.initialized = true
 			lifecycle.condition.Broadcast()
 			lifecycle.lock.Unlock()
+			active = nil
 			if initializeErr != nil {
-				initializeErrors = append(initializeErrors, fmt.Errorf("服务提供者 %T 初始化失败: %w", registration.provider, initializeErr))
+				initializeErrors = append(initializeErrors, &lifecycleStageError{fmt.Sprintf("服务提供者 %T 初始化失败", registration.provider), initializeErr})
 			}
 		}
 	}
@@ -244,19 +284,24 @@ func (app *App) initializeLateProvider(registration *providerRegistration) error
 	registration.initializing = true
 	lifecycle.lock.Unlock()
 
-	var initializeErr error
-	if _, ok := registration.provider.(ServiceProviderInitializer); ok {
-		initializeErr = safeProviderInitialize(registration.provider, app)
-	}
-	lifecycle.lock.Lock()
-	registration.initializing = false
-	registration.initialized = true
-	if initializeErr != nil {
-		lifecycle.initializeErr = errors.Join(lifecycle.initializeErr, fmt.Errorf("服务提供者 %T 初始化失败: %w", registration.provider, initializeErr))
-	}
-	lifecycle.condition.Broadcast()
-	lifecycle.lock.Unlock()
-	return initializeErr
+	return settleProviderPhase(func() error {
+		if hasProviderInitializer(registration.provider) {
+			return safeProviderInitialize(registration.provider, app)
+		}
+		return nil
+	}, func(err error) error {
+		lifecycle.lock.Lock()
+		defer lifecycle.lock.Unlock()
+		defer lifecycle.condition.Broadcast()
+		registration.initializing = false
+		registration.initialized = true
+		if err != nil {
+			err = &lifecycleStageError{fmt.Sprintf("服务提供者 %T 初始化失败", registration.provider), err}
+			lifecycle.initializeErr = errors.Join(lifecycle.initializeErr, err)
+			app.recordStartupError(err)
+		}
+		return err
+	})
 }
 
 // BootProviders 确保框架构造器创建的应用先完成 Initialize，再关闭注册阶段并按确定顺序启动全部 Provider。
@@ -337,6 +382,32 @@ func (app *App) bootProviders() error {
 
 	lifecycle.phaseMu.Lock()
 	defer lifecycle.phaseMu.Unlock()
+	return settleProviderPhase(func() error {
+		return app.runProviderBoot(initializeStarted)
+	}, func(bootErr error) error {
+		lifecycle.lock.Lock()
+		lifecycle.booting = false
+		lifecycle.booted = true
+		lifecycle.bootErr = bootErr
+		lifecycle.condition.Broadcast()
+		lifecycle.lock.Unlock()
+		app.lifecycle.lock.Lock()
+		if bootErr != nil {
+			app.lifecycle.state = ApplicationStateFailed
+		} else if app.lifecycle.state == ApplicationStateBooting {
+			app.lifecycle.state = ApplicationStateInitialized
+		}
+		app.lifecycle.lock.Unlock()
+		if bootErr != nil {
+			app.recordStartupError(bootErr)
+		}
+		return bootErr
+	})
+}
+
+// runProviderBoot 执行已经获准的单次启动，调用者负责向其他生命周期阶段发布终态。
+func (app *App) runProviderBoot(initializeStarted bool) error {
+	lifecycle := &app.providers
 	lifecycle.lock.Lock()
 	initializeErr := lifecycle.initializeErr
 	if initializeStarted && initializeErr == nil {
@@ -359,26 +430,10 @@ func (app *App) bootProviders() error {
 	if bootErr == nil {
 		for _, provider := range providers {
 			if err := safeProviderBoot(provider, app); err != nil {
-				bootErr = fmt.Errorf("服务提供者 %T 启动失败: %w", provider, err)
+				bootErr = &lifecycleStageError{fmt.Sprintf("服务提供者 %T 启动失败", provider), err}
 				break
 			}
 		}
-	}
-	lifecycle.lock.Lock()
-	lifecycle.booting = false
-	lifecycle.booted = true
-	lifecycle.bootErr = bootErr
-	lifecycle.condition.Broadcast()
-	lifecycle.lock.Unlock()
-	app.lifecycle.lock.Lock()
-	if bootErr != nil {
-		app.lifecycle.state = ApplicationStateFailed
-	} else if app.lifecycle.state == ApplicationStateBooting {
-		app.lifecycle.state = ApplicationStateInitialized
-	}
-	app.lifecycle.lock.Unlock()
-	if bootErr != nil {
-		app.recordStartupError(bootErr)
 	}
 	return bootErr
 }
@@ -437,7 +492,7 @@ func (app *App) dispatchAppInit() error {
 	return app.appInitErr
 }
 
-func (app *App) shutdownProviders() error {
+func (app *App) shutdownProviders(result *error) {
 	lifecycle := &app.providers
 	lifecycle.lock.Lock()
 	lifecycle.initializeLocked()
@@ -456,33 +511,30 @@ func (app *App) shutdownProviders() error {
 	shouldInitializePending := lifecycle.initialized
 	lifecycle.lock.Unlock()
 
-	var initializeErr error
-	if shouldInitializePending {
-		initializeErr = app.initializePendingProviders(false)
-	}
-
 	lifecycle.lock.Lock()
 	lifecycle.registrationClosed = true
-	lifecycle.closed = true
-	// 关闭阶段沿用所有成功 Register 的 Provider；此时所有待初始化 Provider
-	// 已在上面的串行阶段完成 Initialize，避免释放未完成装配的资源。
 	providers := lifecycle.snapshotProvidersLocked()
 	lifecycle.lock.Unlock()
 
-	shutdownErrors := make([]error, 0, 1)
-	if initializeErr != nil {
-		shutdownErrors = append(shutdownErrors, initializeErr)
-	}
-	for index := len(providers) - 1; index >= 0; index-- {
-		shutdownProvider, ok := providers[index].(ServiceProviderShutdown)
-		if !ok {
-			continue
-		}
-		if err := safeProviderShutdown(shutdownProvider, app); err != nil {
-			shutdownErrors = append(shutdownErrors, fmt.Errorf("服务提供者 %T 关闭失败: %w", providers[index], err))
+	// 先登记所有关闭动作，逆序执行。较晚的提供者即便退出也不能跳过较早的依赖。
+	for _, provider := range providers {
+		if shutdown, ok := provider.(ServiceProviderShutdown); ok {
+			defer settleProviderPhase(func() error { return safeProviderShutdown(shutdown, app) }, func(err error) error {
+				if err != nil {
+					*result = errors.Join(*result, &lifecycleStageError{fmt.Sprintf("服务提供者 %T 关闭失败", provider), err})
+				}
+				return err
+			})
 		}
 	}
-	return errors.Join(shutdownErrors...)
+	defer func() {
+		lifecycle.lock.Lock()
+		lifecycle.closed = true
+		lifecycle.lock.Unlock()
+	}()
+	if shouldInitializePending {
+		cleanup.Run(result, "关闭前初始化提供者", func() error { return app.initializePendingProviders(false) })
+	}
 }
 
 func identifyProvider(provider ServiceProvider) (providerIdentity, error) {
@@ -497,27 +549,49 @@ func identifyProvider(provider ServiceProvider) (providerIdentity, error) {
 }
 
 func safeProviderRegister(provider ServiceProvider, app *App) (err error) {
-	defer recoverProviderPanic("Register", &err)
-	return provider.Register(app)
+	return catchProviderPanic("Register", func() error { return provider.Register(app) })
 }
 
 func safeProviderInitialize(provider ServiceProvider, app *App) (err error) {
-	defer recoverProviderPanic("Initialize", &err)
-	return provider.(ServiceProviderInitializer).Initialize(app)
+	return catchProviderPanic("Initialize", func() error {
+		if scoped, ok := provider.(ServiceProviderRegistrationInitializer); ok {
+			var writes serviceBindingWrites
+			if err := runServiceRegistration(app, true, &writes, scoped.Initialize); err != nil {
+				return err
+			}
+			return writes.commit(app, func() {})
+		}
+		return provider.(ServiceProviderInitializer).Initialize(app)
+	})
 }
 
 func safeProviderBoot(provider ServiceProvider, app *App) (err error) {
-	defer recoverProviderPanic("Boot", &err)
-	return provider.Boot(app)
+	return catchProviderPanic("Boot", func() error { return provider.Boot(app) })
 }
 
 func safeProviderShutdown(provider ServiceProviderShutdown, app *App) (err error) {
-	defer recoverProviderPanic("Shutdown", &err)
-	return provider.Shutdown(app)
+	return catchProviderPanic("Shutdown", func() error { return provider.Shutdown(app) })
 }
 
-func recoverProviderPanic(stage string, target *error) {
-	if recovered := recover(); recovered != nil {
-		*target = fmt.Errorf("%w: %s: %v", ErrProviderCallbackPanic, stage, recovered)
-	}
+// catchProviderPanic 区分旧模式下的空值 panic 与 Goexit，后者保留原协程退出语义。
+func catchProviderPanic(stage string, callback func() error) error {
+	return cleanup.Catch(callback, func(value any) error {
+		return fmt.Errorf("%w: %s: %v", ErrProviderCallbackPanic, stage, value)
+	})
 }
+
+// settleProviderPhase 始终在执行回调的原协程中结算。Goexit 展开 defer 时使用预留的失败结果。
+func settleProviderPhase(callback func() error, settle func(error) error) (err error) {
+	err = ErrProviderCallbackAborted
+	defer func() { err = settle(err) }()
+	return callback()
+}
+
+// 生命周期结算只保存外部错误，展示时才执行其 Error 或 Format，避免外部代码重入阶段锁。
+type lifecycleStageError struct {
+	stage string
+	cause error
+}
+
+func (err *lifecycleStageError) Error() string { return fmt.Sprintf("%s: %v", err.stage, err.cause) }
+func (err *lifecycleStageError) Unwrap() error { return err.cause }

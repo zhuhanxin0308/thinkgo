@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/envkey"
 )
 
 var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -106,8 +108,9 @@ func (e *Env) ReplaceWithSnapshot(snapshot *Env) {
 	}
 	frozen := snapshot.Snapshot()
 	e.mu.Lock()
-	e.data = cloneEnvironmentValues(frozen.data)
-	e.processSnapshot = cloneEnvironmentValues(frozen.processSnapshot)
+	// Snapshot 已为本次调用生成独立的两层映射，锁内只发布所有权。
+	e.data = frozen.data
+	e.processSnapshot = frozen.processSnapshot
 	e.mu.Unlock()
 }
 
@@ -163,11 +166,15 @@ func (e *Env) Load(file string) (err error) {
 	loaded := make(map[string]string)
 	loadedKeys := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(content))
-	scanner.Buffer(make([]byte, maxEnvLineBytes), maxEnvLineBytes+1)
+	scanner.Buffer(make([]byte, maxEnvLineBytes), maxEnvLineBytes+len("\r\n"))
 	lineNumber := 0
 	section := ""
 	for scanner.Scan() {
 		lineNumber++
+		// 行结束符不占内容预算；首行 BOM 仍按原始文件字节计入。
+		if len(scanner.Bytes()) > maxEnvLineBytes {
+			return fmt.Errorf("读取环境配置文件 %s 第 %d 行失败: %w", file, lineNumber, ErrEnvLineTooLong)
+		}
 		rawLine := scanner.Text()
 		if lineNumber == 1 {
 			rawLine = strings.TrimPrefix(rawLine, "\xef\xbb\xbf")
@@ -390,7 +397,7 @@ func currentProcessEnvironment() map[string]string {
 		}
 		normalized := normalizeEnvName(key)
 		// 仅筛选本次捕获的条目，不逐键重读进程环境，避免冻结跨时刻拼接的配置。
-		if processEnvironmentKeyMatches(key, normalized) {
+		if envkey.Matches(key, normalized) {
 			values[normalized] = value
 		}
 	}

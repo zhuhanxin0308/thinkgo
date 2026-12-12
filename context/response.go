@@ -1,7 +1,6 @@
 package context
 
 import (
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 	frameworksession "github.com/zhuhanxin0308/thinkgo/v3/session"
 )
 
@@ -83,6 +83,13 @@ func (e *responseTransmissionError) Unwrap() error {
 func IsResponseTransmissionError(err error) bool {
 	var transmissionErr *responseTransmissionError
 	return errors.As(err, &transmissionErr)
+}
+
+// ResponseTransmissionCause 返回一次 Send 结果中的实际发送错误，跳过并列的构建告警。
+// 流回调和底层写入同时失败时，返回的原因保留两者。
+func ResponseTransmissionCause(err error) error {
+	transmissionErr, _ := errors.AsType[*responseTransmissionError](err)
+	return transmissionErr.Unwrap()
 }
 
 func markResponseTransmissionError(err error) error {
@@ -275,12 +282,11 @@ func (r *Response) setHeader(key, value string, appendValue bool) *Response {
 	if r.header == nil {
 		r.header = &responseHeaders{}
 	}
-	sanitized, changed := sanitizeHeaderValue(value)
-	if changed {
+	if !isValidHeaderValue(value) {
 		r.addError(fmt.Errorf("%w: %s 的值包含控制字符", ErrInvalidResponseHeader, key))
 		return r
 	}
-	r.header.set(http.CanonicalHeaderKey(key), sanitized, appendValue)
+	r.header.set(http.CanonicalHeaderKey(key), value, appendValue)
 	return r
 }
 
@@ -379,7 +385,7 @@ func (r *Response) Content(content interface{}) *Response {
 	if r == nil {
 		return nil
 	}
-	text, err := responseContentString(content)
+	body, err := responseContentBytes(content)
 	if err != nil {
 		r.addError(err)
 		return r
@@ -391,7 +397,7 @@ func (r *Response) Content(content interface{}) *Response {
 	if !r.header.contentTypeSet || r.header.get("Content-Type") == "" {
 		r.header.set("Content-Type", "text/plain; charset=utf-8", false)
 	}
-	r.body = []byte(text)
+	r.body = body
 	return r
 }
 
@@ -408,7 +414,7 @@ func (r *Response) Json(data interface{}) *Response {
 	r.clearEntitySource()
 	r.data = data
 	r.Header("Content-Type", "application/json; charset=utf-8")
-	bytes, err := json.Marshal(NormalizeJSONTimes(data))
+	bytes, err := MarshalJSON(data)
 	if err != nil {
 		r.addError(fmt.Errorf("%w: JSON: %v", ErrResponseSerialization, err))
 		r.status = http.StatusInternalServerError
@@ -430,7 +436,7 @@ func (r *Response) Jsonp(callback string, data interface{}) *Response {
 		})
 	}
 
-	payload, err := json.Marshal(NormalizeJSONTimes(data))
+	payload, err := MarshalJSON(data)
 	if err != nil {
 		r.clearEntitySource()
 		r.addError(fmt.Errorf("%w: JSONP: %v", ErrResponseSerialization, err))
@@ -449,7 +455,7 @@ func (r *Response) Jsonp(callback string, data interface{}) *Response {
 }
 
 // Redirect 设置重定向响应。
-// target 中的 CR/LF 等控制字符会被剥离，防止 Location 头注入与 HTTP 响应拆分。
+// target 中的 CR/LF 等控制字符会被拒绝，防止 Location 头注入与 HTTP 响应拆分。
 // 注意：本方法不限制跳转目标的来源，若 target 来自用户输入，调用方需自行防范开放重定向。
 func (r *Response) Redirect(target string, code ...int) *Response {
 	if r == nil {
@@ -469,8 +475,7 @@ func (r *Response) Redirect(target string, code ...int) *Response {
 		status = code[0]
 	}
 	target = strings.TrimSpace(target)
-	_, changed := sanitizeHeaderValue(target)
-	if target == "" || changed || !isRedirectResponseStatus(status) {
+	if target == "" || !isValidHeaderValue(target) || !isRedirectResponseStatus(status) {
 		r.clearRedirectEntity()
 		r.addError(fmt.Errorf("%w: target=%q status=%d", ErrInvalidRedirect, target, status))
 		r.status = http.StatusInternalServerError
@@ -485,20 +490,15 @@ func (r *Response) Redirect(target string, code ...int) *Response {
 	return r
 }
 
-// sanitizeHeaderValue 移除可能导致响应头注入/拆分的控制字符（CR、LF、NUL）。
-func sanitizeHeaderValue(value string) (string, bool) {
-	changed := false
-	sanitized := strings.Map(func(char rune) rune {
-		if char == '\t' {
-			return char
+// isValidHeaderValue 按字节拒绝控制字符，保留合法 HTAB 和不透明高位字节。
+func isValidHeaderValue(value string) bool {
+	for index := 0; index < len(value); index++ {
+		char := value[index]
+		if char < 0x20 && char != '\t' || char == 0x7f {
+			return false
 		}
-		if char < 0x20 || char == 0x7f {
-			changed = true
-			return -1
-		}
-		return char
-	}, value)
-	return sanitized, changed
+	}
+	return true
 }
 
 // isValidHeaderName 按 HTTP token 规则校验响应头名，非法头名直接拒绝写入。
@@ -640,8 +640,7 @@ func (r *Response) Send(w http.ResponseWriter) error {
 		if err := r.saveSession(w); err != nil {
 			return errors.Join(r.err, err)
 		}
-		w.WriteHeader(r.status)
-		return r.err
+		return r.commitHeader(w)
 	}
 	if r.filePath != "" {
 		return r.sendFile(w)
@@ -665,8 +664,8 @@ func (r *Response) Send(w http.ResponseWriter) error {
 			if err := writeCompleteResponseBody(w, chunk); err != nil {
 				return errors.Join(r.err, markResponseTransmissionError(err))
 			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			if err := httpwriter.Flush(w); err != nil && !httpwriter.IsOnlyUnsupported(err) {
+				return errors.Join(r.err, markResponseTransmissionError(err))
 			}
 		}
 		return r.err
@@ -676,12 +675,12 @@ func (r *Response) Send(w http.ResponseWriter) error {
 		if r.body != nil {
 			setHeadContentLength(w, policy, r.status, int64(len(r.body)), r.body)
 		}
-		return r.commitHead(w)
+		return r.commitHeader(w)
+	}
+	if len(r.body) == 0 {
+		return r.commitHeader(w)
 	}
 	w.WriteHeader(r.status)
-	if len(r.body) == 0 {
-		return r.err
-	}
 	err := writeCompleteResponseBody(w, r.body)
 	return errors.Join(r.err, markResponseTransmissionError(err))
 }
@@ -714,7 +713,10 @@ func (w *deferredStreamWriter) Unwrap() http.ResponseWriter { return w.writer }
 // FlushError 提交并刷新小片段；刷新失败会保留到最终 Send 返回值中。
 func (w *deferredStreamWriter) FlushError() error {
 	w.commit()
-	err := http.NewResponseController(w.writer).Flush()
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	err := httpwriter.Flush(w.writer)
 	w.writeErr = errors.Join(w.writeErr, err)
 	return err
 }
@@ -727,6 +729,9 @@ func (w *deferredStreamWriter) Write(body []byte) (int, error) {
 		return 0, nil
 	}
 	w.commit()
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	written, err := w.writer.Write(body)
 	if err == nil && written != len(body) {
 		err = io.ErrShortWrite
@@ -741,6 +746,7 @@ func (w *deferredStreamWriter) commit() {
 	}
 	w.writer.WriteHeader(w.status)
 	w.committed = true
+	w.writeErr = errors.Join(w.writeErr, responseCommitError(w.writer))
 }
 
 // Xml 设置 XML 响应。

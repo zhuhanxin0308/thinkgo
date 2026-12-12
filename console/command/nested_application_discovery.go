@@ -17,6 +17,7 @@ type discoveredComponentPackage struct {
 	alias        string
 	types        []string
 	constructors map[string]bool
+	actions      []discoveredControllerActions
 }
 
 func discoverNestedComponents(semantic *applicationSemanticContext, applicationDirectory string) ([]discoveredComponentPackage, error) {
@@ -33,10 +34,11 @@ func discoverNestedComponents(semantic *applicationSemanticContext, applicationD
 			return nil, err
 		}
 		for _, directory := range directories {
-			types, _, err := discoverApplicationStructTypesWithContext(semantic, directory, "")
+			inspected, err := semantic.inspectApplicationPackage(directory, "")
 			if err != nil {
 				return nil, err
 			}
+			types := inspected.structTypeNames()
 			if layer == "controller" {
 				types = excludeApplicationType(types, "BaseController")
 			}
@@ -50,6 +52,9 @@ func discoverNestedComponents(semantic *applicationSemanticContext, applicationD
 			component := discoveredComponentPackage{
 				layer: layer, directory: directory, namespace: strings.ReplaceAll(filepath.ToSlash(relative), "/", "."),
 				alias: fmt.Sprintf("applicationNested%d", len(result)), types: types,
+			}
+			if layer == "controller" {
+				component.actions = inspected.controllerActions(types, component.namespace+".", component.alias)
 			}
 			if layer == "validate" {
 				component.constructors, err = discoverApplicationConstructorsWithContext(semantic, directory, "", types)

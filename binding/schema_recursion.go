@@ -9,10 +9,14 @@ import (
 // compileRootNode 在整个类型图就绪后校验递归 Schema；仅与文档有关的错误独立保留，
 // 运行时请求绑定可以继续使用原有的输入计划。
 func compileRootNode(typ reflect.Type, root, output bool) (*node, error) {
-	nodes := make(map[planKey]*node)
-	plan, err := compileNode(typ, root, output, nodes, 0)
+	compiler := nodeCompiler{output: output, nodes: make(map[planKey]*node), sensitive: make(map[reflect.Type]bool)}
+	plan, err := compiler.compileNode(typ, root, false, 0)
 	if err == nil {
-		plan.schemaErr = recursiveSchemaCodecError(nodes, output)
+		plan.schemaErr = recursiveSchemaCodecError(compiler.nodes, output)
+		if output && plan.schemaErr == nil {
+			compiler.projectResponseValueTextStructs()
+			plan.schemaErr = compiler.projectResponseDefaults()
+		}
 	}
 	return plan, err
 }

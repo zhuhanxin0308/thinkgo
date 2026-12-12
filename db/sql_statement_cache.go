@@ -7,6 +7,7 @@ import (
 )
 
 var errSQLPreparationCanceled = errors.New("预编译发起请求已取消，等待者重新获取语句")
+var errSQLPreparationInterrupted = errors.New("数据库驱动异常退出，未完成语句准备")
 
 // cachedSQLStatement 以使用计数分离缓存元数据与数据库 I/O 的生命周期。
 // ready 发布后 statement 和 err 不再改变；users、retired 仅在缓存锁内访问。
@@ -31,7 +32,7 @@ func (c *SQLConnection) acquireStatement(ctx context.Context, query string) (*ca
 }
 
 // acquireStatementAttempt 只执行一次合并准备，发起者取消后有效等待者可独立重试。
-func (c *SQLConnection) acquireStatementAttempt(ctx context.Context, query string) (*cachedSQLStatement, error) {
+func (c *SQLConnection) acquireStatementAttempt(ctx context.Context, query string) (acquired *cachedSQLStatement, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -64,12 +65,41 @@ func (c *SQLConnection) acquireStatementAttempt(ctx context.Context, query strin
 	entry.users++
 	c.statementUsers.Add(1)
 	c.statementMu.Unlock()
-	c.closeRetiredStatement(evicted)
+	// 从登记到成功交付之间，失败返回或外部回调异常退出都由这一个边界归还租约。
+	defer func() {
+		if acquired == nil {
+			c.releaseStatement(entry)
+		}
+	}()
 	if creator {
-		statement, err := c.DB.PrepareContext(ctx, query)
+		c.prepareCachedStatement(ctx, query, entry, evicted)
+	}
+	select {
+	case <-entry.ready:
+		if entry.err != nil {
+			if entry.canceled && ctx.Err() == nil {
+				return nil, errSQLPreparationCanceled
+			}
+			return nil, entry.err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return entry, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// prepareCachedStatement 先安装结算动作，再进入驱动；panic 和 Goexit 仍沿创建者的原始栈传播。
+func (c *SQLConnection) prepareCachedStatement(ctx context.Context, query string, entry *cachedSQLStatement, evicted *sql.Stmt) {
+	var statement *sql.Stmt
+	err := errSQLPreparationInterrupted
+	canceled := false
+	defer func() {
 		c.statementMu.Lock()
 		entry.statement, entry.err = statement, err
-		entry.canceled = err != nil && ctx.Err() != nil
+		entry.canceled = canceled
 		if err != nil && c.statements[query] == entry {
 			delete(c.statements, query)
 			for index, current := range c.statementOrder {
@@ -82,25 +112,11 @@ func (c *SQLConnection) acquireStatementAttempt(ctx context.Context, query strin
 		}
 		close(entry.ready)
 		c.statementMu.Unlock()
-	}
-	select {
-	case <-entry.ready:
-		if entry.err != nil {
-			c.releaseStatement(entry)
-			if entry.canceled && ctx.Err() == nil {
-				return nil, errSQLPreparationCanceled
-			}
-			return nil, entry.err
-		}
-		if err := ctx.Err(); err != nil {
-			c.releaseStatement(entry)
-			return nil, err
-		}
-		return entry, nil
-	case <-ctx.Done():
-		c.releaseStatement(entry)
-		return nil, ctx.Err()
-	}
+	}()
+	c.closeRetiredStatement(evicted)
+	statement, err = c.DB.PrepareContext(ctx, query)
+	// 调用方的上下文可能重入或退出，必须在缓存锁外分类，并保留上方的异常结算。
+	canceled = err != nil && ctx.Err() != nil
 }
 
 func (c *SQLConnection) releaseStatement(entry *cachedSQLStatement) {
@@ -111,8 +127,8 @@ func (c *SQLConnection) releaseStatement(entry *cachedSQLStatement) {
 		retired = entry.statement
 	}
 	c.statementMu.Unlock()
+	defer c.statementUsers.Done()
 	c.closeRetiredStatement(retired)
-	c.statementUsers.Done()
 }
 
 func (c *SQLConnection) closeRetiredStatement(statement *sql.Stmt) {

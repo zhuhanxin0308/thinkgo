@@ -31,7 +31,7 @@ func (c *Cache) UpdateContext(ctx context.Context, key string, ttl time.Duration
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if update == nil {
@@ -49,6 +49,12 @@ func (c *Cache) UpdateContext(ctx context.Context, key string, ttl time.Duration
 		return err
 	}
 	defer release()
+
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return err
+	}
+	defer endEpoch()
 	_, contextual := driver.(ContextualAtomicUpdater)
 	_, basic := driver.(AtomicUpdater)
 	if !contextual && !basic {
@@ -58,7 +64,7 @@ func (c *Cache) UpdateContext(ctx context.Context, key string, ttl time.Duration
 	runUpdate := func(ctx context.Context, cleanMetadata bool) (bool, error) {
 		removed := false
 		committedOrigin := uint64(0)
-		generation, _, err := c.withFreshAtomicFence(ctx, driver, key, fenceInvalidation, func(generation, started, invalidation uint64) error {
+		generation, _, err := c.withFreshAtomicFence(ctx, driver, key, fenceInvalidation, func(guarded context.Context, generation, started, invalidation uint64) error {
 			wrapped := func(raw interface{}, found bool) (interface{}, bool, error) {
 				value, found, origin, decodeErr := decodeAtomicCacheValue(raw, found, generation, started, invalidation)
 				if decodeErr != nil {
@@ -77,7 +83,7 @@ func (c *Cache) UpdateContext(ctx context.Context, key string, ttl time.Duration
 				return next, remove, updateErr
 			}
 			if contextualUpdater, ok := driver.(ContextualAtomicUpdater); ok {
-				return contextualUpdater.UpdateContext(ctx, key, resolvedTTL, wrapped)
+				return contextualUpdater.UpdateContext(guarded, key, resolvedTTL, wrapped)
 			}
 			return driver.(AtomicUpdater).Update(key, resolvedTTL, wrapped)
 		})
@@ -85,15 +91,8 @@ func (c *Cache) UpdateContext(ctx context.Context, key string, ttl time.Duration
 			return false, err
 		}
 		if generation > 0 {
-			current, fenceErr := c.invalidationForKey(ctx, driver, key)
-			if fenceErr != nil {
-				return false, fenceErr
-			}
-			if current > committedOrigin {
-				if !removed {
-					fenceErr = c.deleteExactGenerationContext(context.WithoutCancel(ctx), driver, key, generation)
-				}
-				return false, errors.Join(ErrCacheLockLost, fenceErr)
+			if err := c.verifyAtomicFenceCommitContext(ctx, driver, key, generation, committedOrigin, removed); err != nil {
+				return false, err
 			}
 		}
 		if !removed || !cleanMetadata {
@@ -136,7 +135,7 @@ func (c *Cache) ClearPrefixContext(ctx context.Context, prefix string) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if prefix == "" {

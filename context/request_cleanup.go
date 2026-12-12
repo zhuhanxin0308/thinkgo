@@ -8,6 +8,8 @@ import (
 	"mime/multipart"
 	"sync"
 	"sync/atomic"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 var (
@@ -47,8 +49,21 @@ func (r *Request) CleanupRequiresSupervisor() bool {
 	return r.serviceResolving != 0 || r.cleanupNeedsSupervisor.Load()
 }
 
+// StartCleanup 封闭新的服务解析、作用域绑定和表单解析，发起清理后立即返回。
+// 已准入的解析回调可以调用此方法，其作用域将在所有回调退出后释放。
+// 调用方可在回调外通过 Cleanup 或 CleanupContext 等待关闭结果。
+func (r *Request) StartCleanup() {
+	if r == nil {
+		return
+	}
+	r.cleanupNeedsSupervisor.Store(true)
+	if r.cleanupStarted.CompareAndSwap(false, true) {
+		r.startCleanup(stdcontext.Background())
+	}
+}
+
 // Cleanup 幂等释放 multipart 临时文件和请求作用域，并等待全部资源实际关闭。
-// 解析回调内需要主动清理时，应使用带截止时间的 CleanupContext，以便回调退出后完成释放。
+// 清理会等待已准入的解析回调退出，回调内不能同步调用 Cleanup，应调用 StartCleanup。
 func (r *Request) Cleanup() error {
 	return r.CleanupContext(stdcontext.Background())
 }
@@ -63,21 +78,7 @@ func (r *Request) CleanupContext(ctx stdcontext.Context) error {
 	if ctx == nil {
 		return ErrInvalidRequestCleanupContext
 	}
-	r.cleanupOnce.Do(func() {
-		// 先原子封闭新解析入口，不能为了取得 formMu/serviceMu 而让请求 goroutine
-		// 在监督器建立前无界等待正在执行的 multipart 或自定义解析器。
-		r.cleanupStarted.Store(true)
-		idleClosed, idleErr := r.cleanupIdleRequestScope()
-		if idleClosed {
-			r.formMu.Lock()
-			r.cleanupErr = errors.Join(r.cleanupErr, idleErr)
-			r.formMu.Unlock()
-			return
-		}
-		r.cleanupDone = make(chan struct{})
-		done := r.cleanupDone
-		go r.cleanupResources(ctx, done, idleErr)
-	})
+	r.startCleanup(ctx)
 	done := r.cleanupDone
 	if done == nil {
 		return r.requestCleanupError()
@@ -93,6 +94,27 @@ func (r *Request) CleanupContext(ctx stdcontext.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func (r *Request) startCleanup(ctx stdcontext.Context) {
+	r.cleanupOnce.Do(func() {
+		var idleErr error
+		if r.cleanupStarted.Swap(true) {
+			// StartCleanup 已先封闭准入，即使等待者先进入 Once，也要在后台独立归还。
+			ctx = stdcontext.Background()
+		} else {
+			var idleClosed bool
+			idleClosed, idleErr = r.cleanupIdleRequestScope()
+			if idleClosed {
+				r.formMu.Lock()
+				r.cleanupErr = errors.Join(r.cleanupErr, idleErr)
+				r.formMu.Unlock()
+				return
+			}
+		}
+		r.cleanupDone = make(chan struct{})
+		go r.cleanupResources(ctx, r.cleanupDone, idleErr)
+	})
 }
 
 // cleanupIdleRequestScope 为没有 multipart 临时文件且至多绑定一个空作用域的
@@ -157,14 +179,13 @@ func (r *Request) cleanupResources(
 	multipartForm := r.detachMultipartFormForCleanup()
 	serviceClosers := r.detachServiceClosersForCleanup()
 
+	// 按登记顺序压入 defer，使所有关闭器在 Goexit 时仍按原来的逆序执行；
+	// cleanupDone 的发布位于整条清理链之后，不会越过尚未结束的资源。
+	for _, closer := range serviceClosers {
+		defer cleanup.CloseContext(&cleanupErr, "请求作用域关闭", ctx, closer)
+	}
 	if multipartForm != nil {
 		cleanupErr = errors.Join(cleanupErr, runRequestCleanupTask(multipartForm.RemoveAll))
-	}
-	for index := len(serviceClosers) - 1; index >= 0; index-- {
-		closer := serviceClosers[index]
-		cleanupErr = errors.Join(cleanupErr, runRequestCleanupTask(func() error {
-			return closeRequestService(ctx, closer)
-		}))
 	}
 }
 
@@ -212,29 +233,6 @@ func runRequestCleanupTask(task func() error) (taskErr error) {
 		return nil
 	}
 	return task()
-}
-
-func closeRequestService(ctx stdcontext.Context, closer io.Closer) (err error) {
-	if closer == nil {
-		return nil
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("关闭请求作用域 panic: %v", recovered)
-		}
-	}()
-	if contextual, ok := closer.(interface {
-		CloseContext(stdcontext.Context) error
-	}); ok {
-		contextErr := contextual.CloseContext(ctx)
-		if ctx.Err() != nil && errors.Is(contextErr, ctx.Err()) {
-			// CloseContext 只结束当前等待；继续调用幂等 Close，确保后台清理真实完成后
-			// 请求的最终 Cleanup 才报告完成。
-			return closer.Close()
-		}
-		return contextErr
-	}
-	return closer.Close()
 }
 
 func (r *Request) requestCleanupError() error {

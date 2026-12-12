@@ -50,6 +50,14 @@ func DefaultSecurityHeadersConfig() SecurityHeadersConfig {
 	}
 }
 
+// BaselineSecurityHeaders 只设置 MIME 类型检查和来源策略，不强制限制页面内容或浏览器能力。
+func BaselineSecurityHeaders() Handler {
+	policy := &securityHeaders{headers: make(http.Header)}
+	policy.headers.Set("X-Content-Type-Options", "nosniff")
+	policy.headers.Set("Referrer-Policy", DefaultSecurityHeadersConfig().ReferrerPolicy)
+	return policy.Handle
+}
+
 // NewSecurityHeaders 校验并冻结安全策略，返回可放入全局管道的中间件。
 func NewSecurityHeaders(config SecurityHeadersConfig) (Handler, error) {
 	config = mergeSecurityHeaderDefaults(config)

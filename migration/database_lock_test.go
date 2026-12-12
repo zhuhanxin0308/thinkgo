@@ -11,6 +11,13 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
 )
 
+// 在给定测试会话上走完与物理固定连接相同的写锁和回执流程。
+func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) error {
+	return store.withMigrationWriteLock(ctx, func(_ context.Context, use func(db.PinnedSQLConnection) error) error {
+		return use(session)
+	}, callback)
+}
+
 type migrationLockSessionProbe struct {
 	dialect    string
 	statements []string

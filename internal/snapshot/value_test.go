@@ -45,12 +45,16 @@ func TestCopyRejectsUnsafeReferences(t *testing.T) {
 	}
 	cyclicMap := map[string]any{}
 	cyclicMap["self"] = cyclicMap
+	type namedMap map[string]any
+	namedCycle := map[string]any{}
+	namedCycle["self"] = namedMap(namedCycle)
 	values := []struct {
 		name  string
 		value any
 	}{
 		{"指针环", cyclic},
 		{"映射环", cyclicMap},
+		{"具名视图的映射环", namedCycle},
 		{"超过深度限制", deep},
 		{"锁", &sync.Mutex{}},
 		{"私有可变字段", struct{ hidden []int }{[]int{1}}},
@@ -99,5 +103,25 @@ func TestCopyValidatesOverlappingViewsAcrossBranches(t *testing.T) {
 	budget := 1
 	if _, err := CopyAtWithBudget([]int{1, 2, 3}, 0, nil, &budget); !errors.Is(err, ErrUnsupportedValue) {
 		t.Fatalf("超出节点预算应返回 ErrUnsupportedValue: %v", err)
+	}
+}
+
+func TestCopyPreservesConvertibleTaggedMapViews(t *testing.T) {
+	// Go 允许转换仅结构体标签不同的映射视图，两个类型描述不同但仍能表示同一映射。
+	type original map[string]struct {
+		ID int `json:"id"`
+	}
+	type display map[string]struct {
+		ID int `json:"order_id"`
+	}
+	input := original{"order": {42}}
+	value, err := Copy([2]any{input, display(input)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	views := value.([2]any)
+	delete(views[1].(display), "order")
+	if len(views[0].(original)) != 0 || len(input) != 1 {
+		t.Fatal("转换后的映射失去共享关系或改变了外部输入")
 	}
 }

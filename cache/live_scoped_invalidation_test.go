@@ -69,8 +69,54 @@ func liveScopedRedis(tb testing.TB) (*Cache, *Cache) {
 	return managers[0], managers[1]
 }
 
+// TestLiveRedisFlushDropsCoveredPhysicalScopes checks the namespace's real metadata, not just logical misses.
+func TestLiveRedisFlushDropsCoveredPhysicalScopes(t *testing.T) {
+	manager, _ := liveScopedRedis(t)
+	driver, release, err := manager.driver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	assertCoveredScopeCleanup(t, manager, driver)
+}
+
 // TestLiveRedisScopedInvalidation 验证实际 Redis namespace、标签失效、旧写者读取边界以及 Flush 保留活动锁。
 func TestLiveRedisScopedInvalidation(t *testing.T) {
+	t.Run("stored-ticket", func(t *testing.T) {
+		manager, _ := liveScopedRedis(t)
+		driver, release, err := manager.driver()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		assertReplacementRejectsStoredTicket(t, driver)
+	})
+	for _, stage := range []string{"commit", "rollback"} {
+		t.Run("stored-ticket-during-"+stage, func(t *testing.T) {
+			manager, _ := liveScopedRedis(t)
+			driver, release, err := manager.driver()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			assertLateStoredTicket(t, driver, stage)
+		})
+	}
+	for _, stage := range []string{"预检", "回滚", "回滚应答丢失"} {
+		t.Run("已写键同票异源/"+stage, func(t *testing.T) {
+			manager, _ := liveScopedRedis(t)
+			driver, release, err := manager.driver()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			assertBatchRollbackRejectsConflictingOrigin(t, driver, stage)
+		})
+	}
+	t.Run("equal-watermark", func(t *testing.T) {
+		manager, _ := liveScopedRedis(t)
+		assertWritesRejectEqualInvalidation(t, manager)
+	})
 	first, second := liveScopedRedis(t)
 	for _, manager := range []*Cache{first, second} {
 		if err := manager.Set("session:active", "saved", time.Minute); err != nil {

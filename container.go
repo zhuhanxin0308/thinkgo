@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,17 +35,18 @@ var (
 )
 
 type binding struct {
-	concrete   interface{}
-	factory    *factoryPlan
-	lifecycle  LifecycleType
-	generation uint64
+	concrete    interface{}
+	factory     *factoryPlan
+	serviceType reflect.Type
+	lifecycle   LifecycleType
+	generation  uint64
 }
 
 // missingBindingError 保留所在边界的诊断文本，只公开服务未绑定的错误分类。
 type missingBindingError string
 
 func bindingNotFound(name string) error {
-	return missingBindingError("binding not found: " + name)
+	return &missingServiceBinding{name: name, error: missingBindingError("binding not found: " + name)}
 }
 
 func (message missingBindingError) Error() string {
@@ -55,13 +57,12 @@ func (missingBindingError) Unwrap() error {
 	return ErrServiceNotBound
 }
 
-// buildState 保存一次单例构建的完成信号和最终结果。
+// buildState 保存一次共享构建的完成信号和最终结果。
 type buildState struct {
-	done       chan struct{}
-	instance   interface{}
-	err        error
-	generation uint64
-	node       string
+	done     chan struct{}
+	instance interface{}
+	err      error
+	node     string
 }
 
 // containerState 是所有作用域容器共享的并发状态。
@@ -70,22 +71,23 @@ type containerState struct {
 	owner        *App
 	lock         sync.RWMutex
 	bindings     map[string]binding
+	serviceNames map[reflect.Type][]string
 	instances    map[string]interface{}
 	building     map[string]*buildState
-	generations  map[string]uint64
-	waiting      map[string]map[string]struct{}
-	nodeSequence uint64
+	waiting      buildWaitGraph
+	sequence     uint64
 }
 
-// resolution 保存当前依赖解析链；作用域副本只共享不可变切片，已完成构建帧通过原子标记退役。
+// resolution 保存当前依赖解析链；作用域副本共享不可变祖先，已完成构建帧通过原子标记退役。
 type resolution struct {
-	stack           []resolutionFrame
+	stack           *resolutionFrame
 	context         context.Context
 	contextDone     *atomic.Bool
 	singletonOrigin bool
 }
 
 type resolutionFrame struct {
+	parent    *resolutionFrame
 	name      string
 	node      string
 	lifecycle LifecycleType
@@ -111,15 +113,15 @@ func NewContainer() *Container {
 
 func newContainerState() *containerState {
 	return &containerState{
-		bindings:    make(map[string]binding),
-		instances:   make(map[string]interface{}),
-		building:    make(map[string]*buildState),
-		generations: make(map[string]uint64),
-		waiting:     make(map[string]map[string]struct{}),
+		bindings:     make(map[string]binding),
+		serviceNames: make(map[reflect.Type][]string),
+		instances:    make(map[string]interface{}),
+		building:     make(map[string]*buildState),
+		waiting:      make(map[string]map[string]struct{}),
 	}
 }
 
-// Bind 注册单例绑定；同名重绑定会使旧实例和在途构建失效。
+// Bind 注册单例绑定。后续解析使用新绑定，已加入旧单例构建的调用共享其结果。
 //
 // 归属应用的容器在生命周期拒绝变更时会 panic；需要显式处理错误的调用方应使用 TryBind。
 func (c *Container) Bind(abstract string, concrete interface{}) {
@@ -136,43 +138,12 @@ func (c *Container) BindScoped(abstract string, concrete interface{}) {
 	mustContainerMutation(c.TryBindScoped(abstract, concrete))
 }
 
-func (c *Container) bindDirect(abstract string, concrete interface{}, lifecycle LifecycleType) {
-	factory := compileFactoryPlan(concrete)
-	state := c.sharedState()
-	state.lock.Lock()
-	generation := state.nextGenerationLocked(abstract)
-	state.bindings[abstract] = binding{
-		concrete:   concrete,
-		factory:    factory,
-		lifecycle:  lifecycle,
-		generation: generation,
-	}
-	delete(state.instances, abstract)
-	// 将旧构建从当前索引移除，使新绑定可以立即开始构建；旧构建完成时会因代际不符返回错误。
-	delete(state.building, abstract)
-	state.lock.Unlock()
-}
-
-// Instance 绑定已经创建的显式实例，并使同名旧工厂立即失效。
+// Instance 绑定已经创建的显式实例，后续解析立即取得该实例。
 //
 // 归属应用的容器在生命周期或内置服务契约拒绝变更时会 panic；
 // 需要显式处理错误的调用方应使用 TryInstance。
 func (c *Container) Instance(abstract string, instance interface{}) {
 	mustContainerMutation(c.TryInstance(abstract, instance))
-}
-
-func (c *Container) instanceDirect(abstract string, instance interface{}) {
-	state := c.sharedState()
-	state.lock.Lock()
-	generation := state.nextGenerationLocked(abstract)
-	state.bindings[abstract] = binding{
-		concrete:   instance,
-		lifecycle:  Singleton,
-		generation: generation,
-	}
-	state.instances[abstract] = instance
-	delete(state.building, abstract)
-	state.lock.Unlock()
 }
 
 // Make 解析服务；并发解析同名单例时共享一次构建结果。
@@ -226,20 +197,8 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 		return c.makeScoped(abstract, registered, scope, params...)
 	}
 	if registered.lifecycle == Factory {
-		generation := registered.generation
 		state.lock.RUnlock()
-		// Factory 不参与单例等待图，使用空节点即可避免为每次请求获取排他锁。
-		instance, err := c.build(registered, scope.push(abstract, "", Factory), params...)
-		if err != nil {
-			return nil, fmt.Errorf("build factory %s failed: %w", abstract, err)
-		}
-		state.lock.RLock()
-		currentGeneration := state.generations[abstract]
-		state.lock.RUnlock()
-		if currentGeneration != generation {
-			return nil, bindingChangedError(abstract)
-		}
-		return instance, nil
+		return c.buildFactory(abstract, registered, scope, params...)
 	}
 	state.lock.RUnlock()
 
@@ -256,7 +215,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 	if registered.lifecycle == Factory {
 		state.lock.Unlock()
-		return c.makeWithResolution(scope, abstract, params...)
+		return c.buildFactory(abstract, registered, scope, params...)
 	}
 	if registered.lifecycle == Scoped {
 		state.lock.Unlock()
@@ -267,7 +226,7 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 	}
 
 	if active, ok := state.building[abstract]; ok {
-		addedNodes, err := state.addWaitEdgesLocked(scope, active.node, abstract)
+		addedNodes, err := state.waiting.addEdgesLocked(scope, active.node, abstract, Singleton)
 		if err != nil {
 			state.lock.Unlock()
 			return nil, err
@@ -275,15 +234,14 @@ func (c *Container) makeWithResolution(scope *resolution, abstract string, param
 		state.lock.Unlock()
 		<-active.done
 		state.lock.Lock()
-		state.removeWaitEdgesLocked(addedNodes, active.node)
+		state.waiting.removeEdgesLocked(addedNodes, active.node)
 		state.lock.Unlock()
 		return active.instance, active.err
 	}
 
 	active := &buildState{
-		done:       make(chan struct{}),
-		generation: registered.generation,
-		node:       state.nextNodeLocked(abstract),
+		done: make(chan struct{}),
+		node: fmt.Sprintf("%s@%d", abstract, state.nextSequenceLocked()),
 	}
 	state.building[abstract] = active
 	state.lock.Unlock()
@@ -310,7 +268,7 @@ func (c *Container) Has(abstract string) bool {
 	return hasInstance || hasBinding
 }
 
-// Delete 删除绑定和实例，并使对应在途构建失效。
+// Delete 删除绑定和已发布实例，先前开始的构建不能重新发布该服务。
 //
 // 归属应用的容器在生命周期或内置服务契约拒绝变更时会 panic；
 // 需要显式处理错误的调用方应使用 TryDelete。
@@ -318,14 +276,13 @@ func (c *Container) Delete(abstract string) {
 	mustContainerMutation(c.TryDelete(abstract))
 }
 
-func (c *Container) deleteDirect(abstract string) {
-	state := c.sharedState()
-	state.lock.Lock()
-	state.nextGenerationLocked(abstract)
-	delete(state.bindings, abstract)
-	delete(state.instances, abstract)
-	delete(state.building, abstract)
-	state.lock.Unlock()
+// 普通工厂独立交付锁内选定绑定的产物，无需再次解析名称或发布到共享实例表。
+func (c *Container) buildFactory(abstract string, registered binding, scope *resolution, params ...interface{}) (interface{}, error) {
+	instance, err := c.build(registered, scope.push(abstract, "", Factory), params...)
+	if err != nil {
+		return nil, fmt.Errorf("build factory %s failed: %w", abstract, err)
+	}
+	return instance, nil
 }
 
 // build 构建普通值、reflect.Type 或工厂函数。
@@ -356,12 +313,15 @@ func (c *Container) build(registered binding, scope *resolution, params ...inter
 func (c *Container) callFactory(plan *factoryPlan, scope *resolution, params []interface{}) (result interface{}, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			result = nil
 			err = fmt.Errorf("工厂执行 panic: %v", recovered)
 			if cause, ok := recovered.(error); ok && factoryPanicIsMissingBinding(cause) {
 				// 仅传播缺少依赖这一分类；工厂内的其他错误不能触发外层解析器重试。
 				err = missingBindingError(err.Error())
 			}
+		}
+		// 工厂仅在成功时移交实例，失败后由工厂负责其半成品。
+		if err != nil {
+			result = nil
 		}
 	}()
 
@@ -449,8 +409,7 @@ func reflectArgument(parameter interface{}, targetType reflect.Type) (reflect.Va
 	return value, nil
 }
 
-// buildSingleton 提交构建结果前核对绑定代际，阻止删除或重绑定后的旧结果复活；
-// 构建退出后自动退役本次单例帧与构建上下文，并剥离调用方的临时请求作用域。
+// buildSingleton 向已加入本次构建的调用交付同一结果，只有仍被索引的构建可以发布单例。
 func (c *Container) buildSingleton(abstract string, registered binding, scope *resolution, active *buildState, params ...interface{}) (instance interface{}, err error) {
 	state := c.sharedState()
 	frameDone := &atomic.Bool{}
@@ -465,16 +424,11 @@ func (c *Container) buildSingleton(abstract string, registered binding, scope *r
 		}
 		state.lock.Lock()
 		defer state.lock.Unlock()
-		currentBinding, exists := state.bindings[abstract]
-		if err == nil && (!exists || currentBinding.generation != active.generation) {
-			err = bindingChangedError(abstract)
-		}
-		active.err = err
-		if err == nil {
-			active.instance = instance
-			state.instances[abstract] = instance
-		}
-		if current, ok := state.building[abstract]; ok && current == active {
+		active.instance, active.err = instance, err
+		if state.building[abstract] == active {
+			if err == nil {
+				state.instances[abstract] = instance
+			}
 			delete(state.building, abstract)
 		}
 		close(active.done)
@@ -485,10 +439,6 @@ func (c *Container) buildSingleton(abstract string, registered binding, scope *r
 		err = fmt.Errorf("build singleton %s failed: %w", abstract, err)
 	}
 	return instance, err
-}
-
-func bindingChangedError(abstract string) error {
-	return fmt.Errorf("binding changed while building: %s", abstract)
 }
 
 func (c *Container) sharedState() *containerState {
@@ -541,8 +491,7 @@ func (r *resolution) enclosingDone() *atomic.Bool {
 	if r == nil {
 		return nil
 	}
-	for index := len(r.stack) - 1; index >= 0; index-- {
-		frame := r.stack[index]
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.done != nil && !frame.done.Load() {
 			return frame.done
 		}
@@ -551,7 +500,7 @@ func (r *resolution) enclosingDone() *atomic.Bool {
 }
 
 func (r *resolution) contains(abstract string) bool {
-	for _, current := range r.stack {
+	for current := r.stack; current != nil; current = current.parent {
 		if current.isActive() && current.name == abstract {
 			return true
 		}
@@ -571,47 +520,66 @@ func (r *resolution) pushWithDone(abstract string, node string, lifecycle Lifecy
 	}
 	singletonOrigin := r.singletonOrigin || lifecycle == Singleton
 
-	activeCount := 0
-	for _, frame := range r.stack {
-		if frame.isActive() {
-			activeCount++
-		}
-	}
-	if activeCount == 0 {
-		// 首层解析状态与唯一栈帧共用一次分配；发布后仍保持不可变，嵌套解析继续复制栈。
-		next := &struct {
-			resolution
-			frame [1]resolutionFrame
-		}{}
-		next.frame[0] = resolutionFrame{name: abstract, node: node, lifecycle: lifecycle, done: done}
-		next.resolution = resolution{
-			stack:           next.frame[:],
-			context:         ctx,
-			contextDone:     ctxDone,
-			singletonOrigin: singletonOrigin,
-		}
-		return &next.resolution
-	}
-	stack := make([]resolutionFrame, 0, activeCount+1)
-	for _, frame := range r.stack {
-		if frame.isActive() {
-			stack = append(stack, frame)
-		}
-	}
-	stack = append(stack, resolutionFrame{name: abstract, node: node, lifecycle: lifecycle, done: done})
-	return &resolution{
-		stack:           stack,
+	// 解析状态和本层帧共用一次分配，只读祖先链共享，不再逐层复制整个依赖栈。
+	next := &struct {
+		resolution
+		frame resolutionFrame
+	}{}
+	next.frame = resolutionFrame{parent: r.activeStack(), name: abstract, node: node, lifecycle: lifecycle, done: done}
+	next.resolution = resolution{
+		stack:           &next.frame,
 		context:         ctx,
 		contextDone:     ctxDone,
 		singletonOrigin: singletonOrigin,
 	}
+	return &next.resolution
+}
+
+// activeStack 复制当前帧后共享只读祖先链，避免子解析持有父解析对象及其上下文。
+// 仅在出现退役祖先时压缩整条链，防止异步嵌套解析长期保留已完成的历史帧。
+// 帧的原子标记只会从活跃变为完成，第二遍收集可安全少于先前计数。
+func (r *resolution) activeStack() *resolutionFrame {
+	activeCount, retired := 0, false
+	for frame := r.stack; frame != nil; frame = frame.parent {
+		if frame.isActive() {
+			activeCount++
+		} else {
+			retired = true
+		}
+	}
+	if !retired {
+		if r.stack == nil {
+			return nil
+		}
+		head := *r.stack
+		return &head
+	}
+	if activeCount == 0 {
+		return nil
+	}
+	frames := make([]resolutionFrame, 0, activeCount)
+	for frame := r.stack; frame != nil; frame = frame.parent {
+		if frame.isActive() {
+			frames = append(frames, *frame)
+		}
+	}
+	if len(frames) == 0 {
+		return nil
+	}
+	for index := range frames {
+		frames[index].parent = nil
+		if index+1 < len(frames) {
+			frames[index].parent = &frames[index+1]
+		}
+	}
+	return &frames[0]
 }
 
 func (r *resolution) containsLifecycle(lifecycle LifecycleType) bool {
 	if lifecycle == Singleton && r.singletonOrigin {
 		return true
 	}
-	for _, frame := range r.stack {
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() && frame.lifecycle == lifecycle {
 			return true
 		}
@@ -620,32 +588,34 @@ func (r *resolution) containsLifecycle(lifecycle LifecycleType) bool {
 }
 
 func (r *resolution) circularError(abstract string) error {
-	chain := make([]string, 0, len(r.stack)+1)
-	for _, frame := range r.stack {
+	var chain []string
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if frame.isActive() {
 			chain = append(chain, frame.name)
 		}
 	}
+	slices.Reverse(chain)
 	chain = append(chain, abstract)
 	return fmt.Errorf("circular singleton dependency detected: %s", strings.Join(chain, " -> "))
 }
 
 func (r *resolution) circularWaitError(fromNode string, toName string, scoped bool) error {
-	chain := make([]string, 0, len(r.stack)+1)
-	started := false
-	for _, frame := range r.stack {
+	var chain []string
+	found := false
+	for frame := r.stack; frame != nil; frame = frame.parent {
 		if !frame.isActive() {
 			continue
 		}
+		chain = append(chain, frame.name)
 		if frame.node == fromNode {
-			started = true
-		}
-		if started {
-			chain = append(chain, frame.name)
+			found = true
+			break
 		}
 	}
-	if len(chain) == 0 {
-		chain = append(chain, fromNode)
+	if !found {
+		chain = []string{fromNode}
+	} else {
+		slices.Reverse(chain)
 	}
 	chain = append(chain, toName)
 	kind := "singleton"
@@ -655,56 +625,66 @@ func (r *resolution) circularWaitError(fromNode string, toName string, scoped bo
 	return fmt.Errorf("circular %s dependency detected: %s", kind, strings.Join(chain, " -> "))
 }
 
-func (s *containerState) nextGenerationLocked(abstract string) uint64 {
-	s.generations[abstract]++
-	return s.generations[abstract]
+// 绑定代际和单例构建节点都只需要唯一身份，共用锁内序号即可在删除绑定时释放名称。
+func (s *containerState) nextSequenceLocked() uint64 {
+	s.sequence++
+	return s.sequence
 }
 
-func (s *containerState) nextNodeLocked(abstract string) string {
-	s.nodeSequence++
-	return fmt.Sprintf("%s@%d", abstract, s.nodeSequence)
-}
+// buildWaitGraph 保存同一生命周期在途构建之间的等待边，由对应的容器或作用域锁保护。
+type buildWaitGraph map[string]map[string]struct{}
 
-// addWaitEdgesLocked 将当前解析链上所有未完成单例节点记为等待源，
-// 防止同协程嵌套构建或经由 Factory 中转时丢失持有边导致跨协程死锁。
-func (s *containerState) addWaitEdgesLocked(scope *resolution, toNode string, toName string) ([]string, error) {
+// addEdgesLocked 只检查并返回本次新增的边。已有边保持其原有归属，重复等待无需分配或重新查环。
+func (waiting *buildWaitGraph) addEdgesLocked(scope *resolution, toNode, toName string, lifecycle LifecycleType) ([]string, error) {
 	if scope == nil || toNode == "" {
 		return nil, nil
 	}
+	graph := *waiting
 	targets := make(map[string]struct{})
-	var sourceNodes []string
-	for _, frame := range scope.stack {
-		if frame.isActive() && frame.lifecycle == Singleton && frame.node != "" {
-			if _, seen := targets[frame.node]; !seen {
-				targets[frame.node] = struct{}{}
-				sourceNodes = append(sourceNodes, frame.node)
-			}
+	var source string
+	for frame := scope.stack; frame != nil; frame = frame.parent {
+		if !frame.isActive() || frame.lifecycle != lifecycle || frame.node == "" {
+			continue
 		}
+		if _, exists := graph[frame.node][toNode]; exists {
+			continue
+		}
+		source = frame.node
+		targets[source] = struct{}{}
 	}
-	if len(sourceNodes) == 0 {
+	if len(targets) == 0 {
 		return nil, nil
 	}
-	if hitNode, found := findReachableWaitTarget(s.waiting, toNode, targets, make(map[string]bool)); found {
-		return nil, scope.circularWaitError(hitNode, toName, false)
+	if hitNode, found := findReachableWaitTarget(graph, toNode, targets, make(map[string]bool)); found {
+		return nil, scope.circularWaitError(hitNode, toName, lifecycle == Scoped)
 	}
-	added := make([]string, 0, len(sourceNodes))
+	if graph == nil {
+		graph = make(buildWaitGraph)
+		*waiting = graph
+	}
+	// 这些边在同一把锁内一起生效和撤销，诊断中的依赖顺序由解析栈提供。
+	sourceNodes := make([]string, 0, len(targets))
+	if len(targets) == 1 {
+		sourceNodes = append(sourceNodes, source)
+	} else {
+		for fromNode := range targets {
+			sourceNodes = append(sourceNodes, fromNode)
+		}
+	}
 	for _, fromNode := range sourceNodes {
-		if s.waiting[fromNode] == nil {
-			s.waiting[fromNode] = make(map[string]struct{})
+		if graph[fromNode] == nil {
+			graph[fromNode] = make(map[string]struct{})
 		}
-		if _, exists := s.waiting[fromNode][toNode]; !exists {
-			s.waiting[fromNode][toNode] = struct{}{}
-			added = append(added, fromNode)
-		}
+		graph[fromNode][toNode] = struct{}{}
 	}
-	return added, nil
+	return sourceNodes, nil
 }
 
-func (s *containerState) removeWaitEdgesLocked(fromNodes []string, toNode string) {
+func (graph buildWaitGraph) removeEdgesLocked(fromNodes []string, toNode string) {
 	for _, from := range fromNodes {
-		delete(s.waiting[from], toNode)
-		if len(s.waiting[from]) == 0 {
-			delete(s.waiting, from)
+		delete(graph[from], toNode)
+		if len(graph[from]) == 0 {
+			delete(graph, from)
 		}
 	}
 }

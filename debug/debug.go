@@ -3,6 +3,7 @@ package debug
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
@@ -13,7 +14,9 @@ const (
 	defaultMemStatsSampleInterval = 5 * time.Second
 	unsupportedDebugVariable      = "[无法安全复制的调试值]"
 
-	// RequestKey 是请求上下文中存放调试 collector 的统一键。
+	// RequestKey 是旧版请求调试数据使用的字符串键。
+	//
+	// Deprecated: 使用 AttachToRequest 和 FromRequest。此键不再绑定调试对象。
 	RequestKey = "_debug"
 	// MaxLogEntries 是单个请求保留的最大日志条数。
 	MaxLogEntries = 200
@@ -57,12 +60,17 @@ var defaultMemSampler = newMemStatsSampler(defaultMemStatsSampleInterval, runtim
 
 // memStatsSampler 负责对运行时内存统计做时间窗口缓存，避免请求路径频繁触发 ReadMemStats。
 type memStatsSampler struct {
-	lock         sync.Mutex
-	interval     time.Duration
-	reader       func(*runtime.MemStats)
-	now          func() time.Time
-	lastSampleAt time.Time
-	lastAlloc    uint64
+	lock     sync.Mutex
+	interval time.Duration
+	reader   func(*runtime.MemStats)
+	now      func() time.Time
+	latest   atomic.Pointer[memStatsSample]
+}
+
+// 采样开始时间与采样值一起发布，发布后只读。
+type memStatsSample struct {
+	at    time.Time
+	alloc uint64
 }
 
 // newMemStatsSampler 创建内存采样器。
@@ -86,22 +94,31 @@ func (s *memStatsSampler) CurrentAlloc() uint64 {
 		return 0
 	}
 
+	clock := s.now
+	if clock == nil {
+		clock = time.Now
+	}
+	// 先取得快照再读时钟，避免用较早的时刻检查其后才发布的慢样本。
+	if sample := s.latest.Load(); sample.freshAt(clock(), s.interval) {
+		return sample.alloc
+	}
+
 	s.lock.Lock()
 	defer s.lock.Unlock()
-
-	now := time.Now()
-	if s.now != nil {
-		now = s.now()
-	}
-	if !s.lastSampleAt.IsZero() && now.Sub(s.lastSampleAt) < s.interval {
-		return s.lastAlloc
+	// 等待刷新锁期间可能已有新样本。以获取锁后的时间重新判断窗口。
+	now := clock()
+	if sample := s.latest.Load(); sample.freshAt(now, s.interval) {
+		return sample.alloc
 	}
 
 	var stats runtime.MemStats
 	s.reader(&stats)
-	s.lastSampleAt = now
-	s.lastAlloc = stats.Alloc
-	return s.lastAlloc
+	s.latest.Store(&memStatsSample{at: now, alloc: stats.Alloc})
+	return stats.Alloc
+}
+
+func (sample *memStatsSample) freshAt(now time.Time, interval time.Duration) bool {
+	return sample != nil && !sample.at.IsZero() && now.Sub(sample.at) < interval
 }
 
 // Debug 调试信息管理器（每个请求应创建独立实例）
@@ -183,12 +200,17 @@ func (d *Debug) nowLocked() time.Time {
 	return now().In(location)
 }
 
-// FromRequest 返回请求私有的调试 collector；请求为空、未挂载或类型错误时返回 nil。
+var requestCollectorKey = new(context.RequestValueKey[*Debug])
+
+// AttachToRequest 为当前请求绑定调试对象，不占用业务字符串键。
+// 空请求不做操作；传入 nil 后 FromRequest 不再返回调试对象。
+func AttachToRequest(request *context.Request, collector *Debug) {
+	requestCollectorKey.Store(request, collector)
+}
+
+// FromRequest 返回请求绑定的调试对象；请求为空、未绑定或已解除绑定时返回 nil。
 func FromRequest(request *context.Request) *Debug {
-	if request == nil {
-		return nil
-	}
-	collector, _ := request.GetData(RequestKey).(*Debug)
+	collector, _ := requestCollectorKey.Load(request)
 	return collector
 }
 

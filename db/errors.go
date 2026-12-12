@@ -29,6 +29,14 @@ var (
 	ErrConnectionNotFound = errors.New("数据库连接不存在")
 	// ErrDatabaseManagerClosed 表示连接管理器已经关闭。
 	ErrDatabaseManagerClosed = errors.New("数据库连接管理器已关闭")
+	// ErrConnectionFactoryAborted 表示连接工厂在返回前退出，等待者可以重新发起构建。
+	ErrConnectionFactoryAborted = errors.New("数据库连接工厂在返回前退出")
+	// ErrConnectionDependencyCycle 表示本次构建的动态解析会形成等待环。
+	ErrConnectionDependencyCycle = errors.New("数据库连接工厂依赖循环")
+	// ErrConnectionResolverExpired 表示解析器所属工厂回调已经退出。
+	ErrConnectionResolverExpired = errors.New("数据库连接工厂解析器已失效")
+	// ErrConnectionCloseAborted 表示驱动在报告物理连接的关闭结果前异常退出。
+	ErrConnectionCloseAborted = errors.New("数据库连接在报告关闭结果前退出")
 	// ErrTimestampOverflow 表示 Unix 时间戳无法安全写入字段当前整数类型。
 	ErrTimestampOverflow = errors.New("自动时间戳整数溢出")
 	// ErrInvalidQuery 表示查询器依赖、状态或参数非法。
@@ -62,13 +70,16 @@ var (
 	// ErrInvalidRelation 表示关联定义或关联数据不完整。
 	ErrInvalidRelation = errors.New("数据库关联非法")
 	// ErrInvalidDatabaseRow 表示结果列重复或扫描值不满足行映射约束。
-	ErrInvalidDatabaseRow = errors.New("数据库结果行非法")
+	ErrInvalidDatabaseRow = contract.ErrInvalidDatabaseRow
 	// ErrUnsupportedCursorKey 表示游标类型的顺序依赖数据库类型或 collation，必须显式提供 codec。
 	ErrUnsupportedCursorKey = errors.New("数据库游标键需要显式排序编解码器")
 	// ErrInsertIDUnavailable 表示当前写入没有可证明的真实主键。
 	ErrInsertIDUnavailable = errors.New("数据库插入主键不可用")
 	// ErrPartialWrite 表示数据库写入已经完成，但本地结果绑定失败。
 	ErrPartialWrite = errors.New("数据库写入已完成但本地结果绑定失败")
+	// ErrRowsAffectedUnknown 表示 SQL 已执行成功，但驱动无法提供影响行数；此时返回的数量无效。
+	// 当前事务仍由其所有者决定提交或回滚，错误链保留驱动原因。
+	ErrRowsAffectedUnknown = errors.New("SQL 已执行但影响行数未知")
 	// ErrUnsafeExpression 表示低层驱动收到无法证明来源安全的表达式。
 	ErrUnsafeExpression = errors.New("数据库表达式来源不安全")
 	// ErrInvalidOperationResult 表示驱动返回的写入数量或主键状态互相矛盾。

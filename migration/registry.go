@@ -39,6 +39,14 @@ func (registry *Registry) Register(current Migration) error {
 	return nil
 }
 
+// FreezeAndCount 冻结当前迁移定义并返回数量，供部署门禁判断非 SQL 目标是否需要迁移。
+func (registry *Registry) FreezeAndCount() int {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	registry.frozen = true
+	return len(registry.migrations)
+}
+
 func (registry *Registry) freezeSnapshot() ([]Migration, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("%w: 迁移注册表为空", ErrInvalidMigration)

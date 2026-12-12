@@ -13,6 +13,10 @@ import (
 	"unsafe"
 )
 
+func testMemoryBudget(limit uint64) *memoryBudgetPolicy {
+	return &memoryBudgetPolicy{MemoryBudget: MemoryBudget{MaxValueBytes: limit}}
+}
+
 func testBudgetMemory(t *testing.T, entries int, value, total uint64, locks int) *Memory {
 	t.Helper()
 	m, err := NewMemoryWithBudget(MemoryBudget{MaxEntries: entries, MaxValueBytes: value, MaxBytes: total, MaxLocks: locks})
@@ -76,7 +80,7 @@ func TestMemoryBudgetGraphsAndOwnership(t *testing.T) {
 		map[string]interface{}{"a": []int{1, 2}, "b": nil},
 	}
 	for _, input := range inputs {
-		clone, _, err := budgetSnapshot(input, 1<<20)
+		clone, _, err := testMemoryBudget(1 << 20).snapshot(input)
 		if err != nil || !reflect.DeepEqual(clone, input) || reflect.TypeOf(clone) != reflect.TypeOf(input) {
 			t.Fatalf("snapshot %T: %v %#v", input, err, clone)
 		}
@@ -84,7 +88,7 @@ func TestMemoryBudgetGraphsAndOwnership(t *testing.T) {
 
 	backing := strings.Repeat("x", 10000)
 	piece := backing[100:110]
-	clone, _, err := budgetSnapshot(piece, 100)
+	clone, _, err := testMemoryBudget(100).snapshot(piece)
 	if err != nil || unsafe.StringData(piece) == unsafe.StringData(clone.(string)) {
 		t.Fatal("substring storage retained", err)
 	}
@@ -131,7 +135,7 @@ func TestMemoryBudgetRejectsUnaccountableGraphsBeforeCommit(t *testing.T) {
 	}
 	unsupported := []interface{}{
 		make(chan int), (func())(nil), unsafe.Pointer(&integer), uintptr(1),
-		hidden{value: "hidden"}, time.Now(), map[*int]int{&integer: 1}, map[interface{}]int{1: 1}, map[float64]int{1: 1}, map[complex128]int{1: 1},
+		hidden{value: "hidden"}, time.Now().In(time.FixedZone("foreign", 0)), map[*int]int{&integer: 1}, map[interface{}]int{1: 1}, map[float64]int{1: 1}, map[complex128]int{1: 1},
 	}
 	m := testBudgetMemory(t, 2, 2048, 4096, 2)
 	if err := m.Set("existing", "keep", 0); err != nil {
@@ -149,7 +153,7 @@ func TestMemoryBudgetRejectsUnaccountableGraphsBeforeCommit(t *testing.T) {
 			t.Fatalf("accepted large graph %T: %v", value, err)
 		}
 	}
-	if _, _, err := budgetSnapshot(deep, 1<<20); !errors.Is(err, ErrMemoryValueTooLarge) {
+	if _, _, err := testMemoryBudget(1 << 20).snapshot(deep); !errors.Is(err, ErrMemoryValueTooLarge) {
 		t.Fatal("depth budget bypass", err)
 	}
 }
@@ -215,11 +219,11 @@ func TestMemoryBudgetOwnsOverwrittenKeysAndLockOwners(t *testing.T) {
 	shared := []byte{1, 2}
 	withSharing := []interface{}{shared, shared}
 	withoutSharing := []interface{}{[]byte{1, 2}, []byte{1, 2}}
-	sharedCharge, err := budgetValueCharge(withSharing, 4096)
+	sharedCharge, err := testMemoryBudget(4096).valueCharge(withSharing)
 	if err != nil {
 		t.Fatal(err)
 	}
-	separateCharge, err := budgetValueCharge(withoutSharing, 4096)
+	separateCharge, err := testMemoryBudget(4096).valueCharge(withoutSharing)
 	if err != nil || sharedCharge >= separateCharge {
 		t.Fatal("shared allocation should count once", sharedCharge, separateCharge, err)
 	}

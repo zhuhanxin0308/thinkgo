@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type applicationRegistry struct {
 	lock              sync.RWMutex
 	applicationLoader ApplicationLoader
 	controllers       map[string]reflect.Type
+	controllerActions map[reflect.Type]map[string]ControllerAction
 	models            map[string]reflect.Type
 	modelBindings     map[reflect.Type]string
 	routeLoaders      []RouteLoader
@@ -50,7 +52,7 @@ func (registry *applicationRegistry) registerApplicationLoader(loader Applicatio
 	return nil
 }
 
-func (registry *applicationRegistry) registerController(name string, controller interface{}) error {
+func (registry *applicationRegistry) registerController(name string, controller any, actions map[string]ControllerAction) error {
 	if err := validateRegistrationName(name); err != nil {
 		return err
 	}
@@ -65,11 +67,25 @@ func (registry *applicationRegistry) registerController(name string, controller 
 		return fmt.Errorf("%w: 控制器 %q 必须是结构体或结构体指针", ErrInvalidRegistration, name)
 	}
 	methods := reflect.PointerTo(controllerType)
+	var snapshot map[string]ControllerAction
+	if len(actions) != 0 {
+		snapshot = make(map[string]ControllerAction, len(actions))
+	}
 	for index := 0; index < methods.NumMethod(); index++ {
 		method := methods.Method(index)
 		if err := requestbinding.ValidateSignature(method.Type); err != nil {
 			return fmt.Errorf("%w: 控制器 %s.%s: %w", ErrInvalidRegistration, name, method.Name, err)
 		}
+		if action, ok := actions[method.Name]; ok {
+			if len(action.ParameterNames) != method.Type.NumIn()-1 {
+				return fmt.Errorf("%w: 控制器 %s.%s 形参数量与发现清单不符，请重新执行 service:discover", ErrInvalidRegistration, name, method.Name)
+			}
+			action.ParameterNames = slices.Clone(action.ParameterNames)
+			snapshot[method.Name] = action
+		}
+	}
+	if len(snapshot) != len(actions) {
+		return fmt.Errorf("%w: 控制器 %q 的发现清单包含不存在的方法，请重新执行 service:discover", ErrInvalidRegistration, name)
 	}
 
 	registry.lock.Lock()
@@ -79,6 +95,13 @@ func (registry *applicationRegistry) registerController(name string, controller 
 	}
 	if _, exists := registry.controllers[name]; exists {
 		return fmt.Errorf("%w: 控制器 %q", ErrDuplicateRegistration, name)
+	}
+	// 同一类型的别名共享方法集，避免重复登记时替换已经发布的调用函数。
+	if snapshot != nil && registry.controllerActions[controllerType] == nil {
+		if registry.controllerActions == nil {
+			registry.controllerActions = make(map[reflect.Type]map[string]ControllerAction)
+		}
+		registry.controllerActions[controllerType] = snapshot
 	}
 	registry.controllers[name] = controllerType
 	return nil
@@ -210,6 +233,10 @@ func (app *App) RegisterApplicationLoader(loader ApplicationLoader) error {
 
 // RegisterController 在当前应用实例中注册控制器类型。
 func (app *App) RegisterController(name string, controller interface{}) error {
+	return app.registerController(name, controller, nil)
+}
+
+func (app *App) registerController(name string, controller any, actions map[string]ControllerAction) error {
 	if app == nil {
 		return ErrNilApplication
 	}
@@ -218,7 +245,23 @@ func (app *App) RegisterController(name string, controller interface{}) error {
 	if err := app.ensureRegistrationOpen(); err != nil {
 		return err
 	}
-	return app.registry.registerController(name, controller)
+	return app.registry.registerController(name, controller, actions)
+}
+
+// ControllerAction 在编译调度计划时按真实类型和导出方法名读取动作快照。
+// 调用方可以独立保存形参名，直接调用时须传入控制器指针。
+func (app *App) ControllerAction(controller reflect.Type, method string) (ControllerAction, bool) {
+	if app == nil || controller == nil {
+		return ControllerAction{}, false
+	}
+	if controller.Kind() == reflect.Pointer {
+		controller = controller.Elem()
+	}
+	app.registry.lock.RLock()
+	action, ok := app.registry.controllerActions[controller][method]
+	app.registry.lock.RUnlock()
+	action.ParameterNames = slices.Clone(action.ParameterNames)
+	return action, ok
 }
 
 // RegisterModel 注册由 service:discover 自动找到的业务模型类型。

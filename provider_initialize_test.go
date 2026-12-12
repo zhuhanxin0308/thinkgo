@@ -21,7 +21,7 @@ func (p *initializationStageProvider) Register(app *App) error {
 	return nil
 }
 
-func (p *initializationStageProvider) Initialize(app *App) error {
+func (p *initializationStageProvider) Initialize(_ *ServiceRegistration) error {
 	p.initializeCount++
 	*p.order = append(*p.order, "initialize:"+p.name)
 	if p.panicInitialize {
@@ -229,7 +229,7 @@ type blockedInitializeProvider struct {
 
 func (p *blockedInitializeProvider) Register(*App) error { return nil }
 
-func (p *blockedInitializeProvider) Initialize(*App) error {
+func (p *blockedInitializeProvider) Initialize(*ServiceRegistration) error {
 	p.initializeCount.Add(1)
 	close(p.initializeStarted)
 	<-p.allowInitialize
@@ -259,7 +259,7 @@ func (p *shutdownDuringRegistrationProvider) Register(*App) error {
 	return nil
 }
 
-func (p *shutdownDuringRegistrationProvider) Initialize(*App) error {
+func (p *shutdownDuringRegistrationProvider) Initialize(*ServiceRegistration) error {
 	p.initializeCount.Add(1)
 	close(p.initializeStarted)
 	<-p.allowInitialize
@@ -303,7 +303,11 @@ func TestProviderShutdownInitializesAdmittedProvider(t *testing.T) {
 	}
 
 	shutdownDone := make(chan error, 1)
-	go func() { shutdownDone <- app.shutdownProviders() }()
+	go func() {
+		var err error
+		app.shutdownProviders(&err)
+		shutdownDone <- err
+	}()
 	deadline := time.Now().Add(time.Second)
 	for {
 		app.providers.lock.Lock()

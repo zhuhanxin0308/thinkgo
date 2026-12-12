@@ -15,8 +15,12 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/config"
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/driver/mongo"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/driver/neo4j"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/apppath"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/operational"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/probe"
 	"github.com/zhuhanxin0308/thinkgo/v3/migration"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 	"github.com/zhuhanxin0308/thinkgo/v3/telemetry"
@@ -31,6 +35,8 @@ const (
 	LevelPass Level = "PASS"
 	LevelWarn Level = "WARN"
 	LevelFail Level = "FAIL"
+	// LevelBusy 表示执行容量不足，本项未能完成；可在容量恢复后重试。与失败一样阻断部署。
+	LevelBusy Level = "BUSY"
 	// defaultCheckTimeout 限制单项外部资源检查，避免部署命令被数据库或文件系统永久阻塞。
 	defaultCheckTimeout = 10 * time.Second
 	// maximumOrphanedChecks 限制不遵守 context 契约的扩展检查最多占用的后台槽位。
@@ -60,6 +66,8 @@ func (report Report) Failed(strict bool) bool {
 	for _, result := range report.Results {
 		switch result.Level {
 		case LevelPass:
+		case LevelFail, LevelBusy:
+			return true
 		case LevelWarn:
 			if strict {
 				return true
@@ -100,7 +108,7 @@ func (check checkFunc) Run(ctx context.Context, app *framework.App) Result {
 // normalizeCheckResult 在统一边界校验扩展结果，保证名称可定位且非法状态阻断部署。
 func normalizeCheckResult(name string, result Result) Result {
 	result.Name = name
-	if result.Level != LevelPass && result.Level != LevelWarn && result.Level != LevelFail {
+	if result.Level != LevelPass && result.Level != LevelWarn && result.Level != LevelFail && result.Level != LevelBusy {
 		result.Level = LevelFail
 		result.Message = "检查器返回了非法状态"
 	}
@@ -186,36 +194,22 @@ func (auditor *Auditor) runCheckWithDeadline(ctx context.Context, app *framework
 	if err := ctx.Err(); err != nil {
 		return Result{Name: checkName, Level: LevelFail, Message: "部署检查超时或上下文已取消"}
 	}
-	select {
-	case auditor.executionSlots <- struct{}{}:
-		// 获取执行槽后才启动 goroutine，避免上下文已取消时创建无效后台任务。
-	default:
-		return Result{Name: checkName, Level: LevelFail, Message: "部署检查执行槽已耗尽；存在未遵守 context 的检查"}
-	}
-	resultChannel := make(chan Result, 1)
-	go func() {
-		// 在向通道发布结果之前归还执行槽，避免调用方立刻启动下一项检查时误判执行槽耗尽；
-		// 内层 defer 同时保证检查调用 runtime.Goexit 时不会泄漏执行槽。
-		resultChannel <- func() Result {
-			defer func() { <-auditor.executionSlots }()
-			return runCheckSafely(ctx, app, check)
-		}()
-	}()
-	select {
-	case result := <-resultChannel:
-		return result
-	case <-ctx.Done():
+	aborted := Result{Name: checkName, Level: LevelFail, Message: "部署检查在返回结果前退出"}
+	result, outcome := probe.TryRun(ctx, auditor.executionSlots, aborted, func() Result {
+		return cleanup.Catch(func() Result {
+			return normalizeCheckResult(checkName, check.Run(ctx, app))
+		}, func(value any) Result {
+			return Result{Name: checkName, Level: LevelFail, Message: fmt.Sprintf("检查 panic: %v", value)}
+		})
+	})
+	switch outcome {
+	case probe.Busy:
+		return Result{Name: checkName, Level: LevelBusy, Message: "执行槽已满，本项未运行；请在容量恢复后重试"}
+	case probe.Canceled:
 		return Result{Name: checkName, Level: LevelFail, Message: "部署检查超时或上下文已取消"}
+	default:
+		return result
 	}
-}
-
-func runCheckSafely(ctx context.Context, app *framework.App, check Check) (result Result) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			result = Result{Name: check.Name(), Level: LevelFail, Message: fmt.Sprintf("检查 panic: %v", recovered)}
-		}
-	}()
-	return normalizeCheckResult(check.Name(), check.Run(ctx, app))
 }
 
 func checkApplicationLifecycle(_ context.Context, app *framework.App) Result {
@@ -352,6 +346,9 @@ func checkSecurityHeaders(_ context.Context, app *framework.App) Result {
 		return fail(err.Error())
 	}
 	if !configuration.GetBool("security_headers.enable") {
+		if !configuration.Has("security_headers.enable") && configuration.GetBool("security_headers.baseline") {
+			return warn("基础安全响应头不能替代显式启用的完整浏览器策略；严格发布门禁要求 security_headers.enable=true")
+		}
 		return warn("security_headers.enable 未启用；严格发布门禁要求框架统一输出浏览器安全响应头")
 	}
 	return pass("浏览器安全响应头中间件已显式启用")
@@ -390,15 +387,40 @@ func checkDatabaseConnectivity(ctx context.Context, app *framework.App) Result {
 	if err != nil {
 		return fail("数据库服务不可用: " + err.Error())
 	}
-	statement := "SELECT 1 AS ready"
-	if database.DialectName() == "oracle" {
-		statement = "SELECT 1 AS ready FROM DUAL"
+	// 在同一连接租约中选择探针；原生探针返回任何错误都是真实故障，
+	// 只有没有探针但有可取消原生查询的旧 SQL 驱动才使用单行探测。
+	err = database.WithConnection(func(connection db.Connection) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if pinger, ok := connection.(db.ConnectionPinger); ok {
+			return pinger.PingContext(ctx)
+		}
+		raw, ok := connection.(db.ContextualRawQueryable)
+		if !ok {
+			return fmt.Errorf("%w: 连接没有健康探针或原生 SQL 查询能力", db.ErrUnsupportedFeature)
+		}
+		dialect := database.DialectName()
+		if named, ok := connection.(interface{ DialectName() string }); ok {
+			dialect = named.DialectName()
+		}
+		statement := "SELECT 1 AS ready"
+		if strings.EqualFold(dialect, "oracle") {
+			statement += " FROM DUAL"
+		}
+		rows, err := raw.QueryContext(ctx, statement)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			return fmt.Errorf("SQL 探测应返回一行，实际 %d 行", len(rows))
+		}
+		return nil
+	})
+	if err != nil {
+		return fail("默认数据库健康探测失败: " + err.Error())
 	}
-	rows, err := database.QueryContext(ctx, statement)
-	if err != nil || len(rows) != 1 {
-		return fail(fmt.Sprintf("数据库探测失败: rows=%d err=%v", len(rows), err))
-	}
-	return pass("默认数据库连接可查询")
+	return pass("默认数据库连接健康探测通过")
 }
 
 func checkMigrations(ctx context.Context, app *framework.App) Result {
@@ -412,6 +434,23 @@ func checkMigrations(ctx context.Context, app *framework.App) Result {
 	database, err := framework.ResolveServiceAs[*db.DB](app, framework.ServiceDB)
 	if err != nil {
 		return fail("迁移数据库不可用: " + err.Error())
+	}
+	// 只对已知非 SQL 驱动判定不适用。未知方言、真实 SQL 历史或已关闭的连接不能被跳过。
+	var nonSQL bool
+	if err := database.WithConnection(func(connection db.Connection) error {
+		switch connection.(type) {
+		case *mongo.MongoConnection, *neo4j.Neo4jConnection:
+			nonSQL = true
+		}
+		return nil
+	}); err != nil {
+		return fail("迁移数据库不可用: " + err.Error())
+	}
+	if nonSQL {
+		if registry.FreezeAndCount() != 0 {
+			return fail("默认数据库不支持 SQL 迁移，但应用已注册 SQL 迁移")
+		}
+		return pass("不适用：非 SQL 默认数据库且未注册 SQL 迁移")
 	}
 	store, err := migration.NewDatabaseStore(database)
 	if err != nil {

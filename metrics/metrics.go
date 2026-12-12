@@ -34,8 +34,14 @@ var durationBucketBounds = [durationBucketCount]float64{
 
 // Registry 保存低基数 HTTP 指标。默认关闭，避免兼容应用在未启用观测时承担采集开销。
 type Registry struct {
-	enabled         atomic.Bool
-	inFlight        atomic.Int64
+	enabled  atomic.Bool
+	inFlight atomic.Int64
+	current  atomic.Pointer[observationCounts]
+	initial  observationCounts
+}
+
+// 每次完整观测只取得一份计数组。Reset 可以替换整组，不会拆开状态码、耗时和接管计数。
+type observationCounts struct {
 	requests        atomic.Uint64
 	errors          atomic.Uint64
 	statusClasses   [statusClassCount]atomic.Uint64
@@ -101,7 +107,7 @@ func (r *Registry) End(active bool, status int, duration time.Duration) {
 		return
 	}
 	r.inFlight.Add(-1)
-	r.observe(status, duration)
+	r.counts().observe(status, duration)
 }
 
 // EndHijacked 结束已接管连接的观测；状态为 0 时记录专门的未知状态计数。
@@ -109,12 +115,14 @@ func (r *Registry) EndHijacked(active bool, status int, duration time.Duration) 
 	if r == nil || !active {
 		return
 	}
+	counts := r.counts()
 	if status == 0 {
-		r.hijackedUnknown.Add(1)
+		counts.hijackedUnknown.Add(1)
 	} else {
-		r.hijackedKnown.Add(1)
+		counts.hijackedKnown.Add(1)
 	}
-	r.End(active, status, duration)
+	r.inFlight.Add(-1)
+	counts.observe(status, duration)
 }
 
 // Observe 直接记录一次已经完成的请求，不改变 in-flight 数量。
@@ -122,10 +130,17 @@ func (r *Registry) Observe(status int, duration time.Duration) {
 	if !r.Enabled() {
 		return
 	}
-	r.observe(status, duration)
+	r.counts().observe(status, duration)
 }
 
-func (r *Registry) observe(status int, duration time.Duration) {
+func (r *Registry) counts() *observationCounts {
+	if counts := r.current.Load(); counts != nil {
+		return counts
+	}
+	return &r.initial
+}
+
+func (r *observationCounts) observe(status int, duration time.Duration) {
 	r.requests.Add(1)
 	if status >= http.StatusInternalServerError && status < http.StatusInternalServerError+100 {
 		r.errors.Add(1)
@@ -153,24 +168,28 @@ func (r *Registry) observe(status int, duration time.Duration) {
 // Snapshot 返回当前指标快照。累计桶在同一次读取中构造，保证非递减且 +Inf 等于 DurationCount；
 // 其它计数和耗时总和仍是独立原子读取的近似快照。
 func (r *Registry) Snapshot() Snapshot {
-	var snapshot Snapshot
+	return r.snapshot(r.Enabled())
+}
+
+func (r *Registry) snapshot(enabled bool) Snapshot {
+	snapshot := Snapshot{Enabled: enabled}
 	if r == nil {
 		return snapshot
 	}
-	snapshot.Enabled = r.Enabled()
 	snapshot.InFlight = r.inFlight.Load()
-	snapshot.Requests = r.requests.Load()
-	snapshot.Errors = r.errors.Load()
+	counts := r.counts()
+	snapshot.Requests = counts.requests.Load()
+	snapshot.Errors = counts.errors.Load()
 	for index := range snapshot.StatusClasses {
-		snapshot.StatusClasses[index] = r.statusClasses[index].Load()
+		snapshot.StatusClasses[index] = counts.statusClasses[index].Load()
 	}
-	snapshot.OtherStatuses = r.otherStatuses.Load()
-	snapshot.HijackedKnown = r.hijackedKnown.Load()
-	snapshot.HijackedUnknown = r.hijackedUnknown.Load()
-	snapshot.DurationSum = math.Float64frombits(r.durationSum.Load())
+	snapshot.OtherStatuses = counts.otherStatuses.Load()
+	snapshot.HijackedKnown = counts.hijackedKnown.Load()
+	snapshot.HijackedUnknown = counts.hijackedUnknown.Load()
+	snapshot.DurationSum = math.Float64frombits(counts.durationSum.Load())
 	var cumulative uint64
 	for index := range snapshot.DurationBuckets {
-		cumulative += r.durationBucket[index].Load()
+		cumulative += counts.durationBucket[index].Load()
 		snapshot.DurationBuckets[index] = cumulative
 	}
 	snapshot.DurationCount = cumulative
@@ -182,18 +201,7 @@ func (r *Registry) Reset() {
 	if r == nil {
 		return
 	}
-	r.requests.Store(0)
-	r.errors.Store(0)
-	for index := range r.statusClasses {
-		r.statusClasses[index].Store(0)
-	}
-	r.otherStatuses.Store(0)
-	r.hijackedKnown.Store(0)
-	r.hijackedUnknown.Store(0)
-	r.durationSum.Store(0)
-	for index := range r.durationBucket {
-		r.durationBucket[index].Store(0)
-	}
+	r.current.Store(new(observationCounts))
 }
 
 // Prometheus 返回 Prometheus text exposition 格式的低基数指标。
@@ -201,7 +209,7 @@ func (r *Registry) Prometheus() string {
 	if !r.Enabled() {
 		return ""
 	}
-	snapshot := r.Snapshot()
+	snapshot := r.snapshot(true)
 	var builder strings.Builder
 	builder.Grow(1024)
 	writeMetricHeader(&builder, "thinkgo_http_requests_total", "counter", "HTTP 请求总数。")
@@ -233,13 +241,14 @@ func (r *Registry) Prometheus() string {
 
 // ServeHTTP 导出 Prometheus 指标；未启用时返回 404，避免意外暴露观测端点。
 func (r *Registry) ServeHTTP(writer http.ResponseWriter, _ *http.Request) {
-	if r == nil || !r.Enabled() {
+	output := r.Prometheus()
+	if output == "" {
 		http.NotFound(writer, nil)
 		return
 	}
 	writer.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
-	_, _ = writer.Write([]byte(r.Prometheus()))
+	_, _ = writer.Write([]byte(output))
 }
 
 func writeMetricHeader(builder *strings.Builder, name, metricType, help string) {

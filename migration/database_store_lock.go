@@ -17,9 +17,7 @@ func (store *DatabaseStore) WithMigrationLock(ctx context.Context, callback func
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return store.database.WithPinnedSQLConnection(ctx, func(session db.PinnedSQLConnection) error {
-		return store.withMigrationSession(ctx, session, callback)
-	})
+	return store.withMigrationWriteLock(ctx, store.database.WithPinnedSQLConnection, callback)
 }
 
 // WithMigrationReadLock 在不建表、不推进 fencing token 的前提下取得同一数据库级锁，提供一致的只读快照边界。
@@ -35,16 +33,27 @@ func (store *DatabaseStore) WithMigrationReadLock(ctx context.Context, callback 
 	})
 }
 
-// withMigrationSession 集中管理锁生命周期，便于验证主错误、解锁错误与会话失效语义。
-func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db.PinnedSQLConnection, callback func(Store) error) (resultErr error) {
-	return store.withAcquiredMigrationSession(ctx, session, false, func() (bool, error) {
-		bound := &DatabaseStore{
-			database:     store.database,
-			dialect:      store.dialect,
-			executor:     session,
-			session:      session,
-			sqliteLocked: store.dialect == "sqlite",
-		}
+// 将回执保存在实际交给回调的目标上，覆盖物理解锁和固定连接归还。
+func (store *DatabaseStore) withMigrationWriteLock(ctx context.Context, pin func(context.Context, func(db.PinnedSQLConnection) error) error, callback func(Store) error) error {
+	bound := &DatabaseStore{
+		database:     store.database,
+		dialect:      store.dialect,
+		sqliteLocked: store.dialect == "sqlite",
+	}
+	err := pin(ctx, func(session db.PinnedSQLConnection) error {
+		bound.executor, bound.session = session, session
+		return bound.withWriteSession(ctx, callback)
+	})
+	if err != nil {
+		bound.sessionMu.Lock()
+		bound.lockErr = err
+		bound.sessionMu.Unlock()
+	}
+	return err
+}
+
+func (bound *DatabaseStore) withWriteSession(ctx context.Context, callback func(Store) error) error {
+	return bound.withAcquiredMigrationSession(ctx, bound.session, false, func() (bool, error) {
 		if err := bound.Ensure(ctx); err != nil {
 			return false, err
 		}
@@ -53,8 +62,16 @@ func (store *DatabaseStore) withMigrationSession(ctx context.Context, session db
 			return false, err
 		}
 		bound.fencingToken = token
-		// callback 返回错误时仍需提交其已经持久化的 failed/applying journal。
-		return true, callback(bound)
+		callbackErr := callback(bound)
+		if cleanupErr := bound.sqliteSavepointFailure(); cleanupErr != nil {
+			// 业务层可能捕获 panic 或忽略返回错误；保存点清理不确定时仍必须回滚整笔事务。
+			if !containsMigrationCause(callbackErr, cleanupErr) {
+				callbackErr = errors.Join(callbackErr, cleanupErr)
+			}
+			return false, callbackErr
+		}
+		// 保存点成功回滚的业务错误仍需提交其已经持久化的 failed/applying journal。
+		return true, callbackErr
 	})
 }
 
@@ -106,25 +123,42 @@ func (store *DatabaseStore) withAcquiredMigrationSession(
 	}
 
 	safeSQLiteCommit := false
+	callbackReturned := false
+	// 只观察跨越本次 Runner 回调的 SQLite 写锁，装饰存储可在回调前后使用其它锁。
+	observation, _ := ctx.Value(migrationResultKey{}).(*migrationResultObservation)
+	observe := observation != nil && !observation.returned.Load()
 	defer func() {
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), migrationCleanupTimeout)
 		defer cancelCleanup()
-		if recovered := recover(); recovered != nil {
-			if releaseErr := locker.Release(cleanupCtx, false); releaseErr != nil {
-				session.Invalidate()
-			}
-			panic(recovered)
-		}
-		commit := true
+		// 只用实际返回标记决定能否提交，禁止 recover 吞掉旧式 nil panic。
+		commit := callbackReturned
 		if store.dialect == "sqlite" {
-			commit = safeSQLiteCommit
+			commit = callbackReturned && safeSQLiteCommit
 		}
 		releaseErr := locker.Release(cleanupCtx, commit)
+		if !readOnly && !callbackReturned {
+			// 原生调用会继续展开异常；外部锁若自行吸收，仍能从真实目标读到已发生的收尾。
+			store.sessionMu.Lock()
+			store.lockErr = errors.Join(errors.New("原生迁移写锁回调异常退出"), releaseErr)
+			store.sessionMu.Unlock()
+		}
+		if sqlite, ok := locker.(*sqliteMigrationLocker); ok {
+			if store.sqliteLocked && sqlite.committed {
+				// SQLite 释放锁时才知道写入是否持久化，回执只属于这次实际绑定的写会话。
+				store.sessionMu.Lock()
+				store.sqliteCommitted = true
+				store.sessionMu.Unlock()
+			}
+			if observe && observation.returned.Load() && !sqlite.committed {
+				observation.unconfirmed.Store(true)
+			}
+		}
 		if releaseErr != nil {
 			session.Invalidate()
 		}
 		resultErr = errors.Join(resultErr, releaseErr)
 	}()
 	safeSQLiteCommit, resultErr = callback()
+	callbackReturned = true
 	return resultErr
 }

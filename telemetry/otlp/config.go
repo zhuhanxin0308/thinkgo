@@ -8,10 +8,11 @@ import (
 	"math"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -26,8 +27,6 @@ const (
 	maximumHeaderCount        = 64
 	maximumHeaderValueBytes   = 8 * 1024
 )
-
-var headerNamePattern = regexp.MustCompile(`^[!#$%&'*+.^_` + "`" + `|~0-9A-Za-z-]+$`)
 
 type providerConfig struct {
 	Enabled            bool
@@ -190,7 +189,7 @@ func strictHeaders(raw interface{}) (map[string]string, error) {
 			return nil, fmt.Errorf("telemetry.headers 中的 %q 由 OTLP HTTP 传输管理，不能自定义", name)
 		}
 		value, ok := rawValue.(string)
-		if !ok || !headerNamePattern.MatchString(name) || len(value) > maximumHeaderValueBytes || strings.ContainsAny(value, "\r\n\x00") {
+		if !ok || !httpguts.ValidHeaderFieldName(name) || len(value) > maximumHeaderValueBytes || !httpguts.ValidHeaderFieldValue(value) {
 			return nil, fmt.Errorf("telemetry.headers 中的 %q 非法", name)
 		}
 		// HTTP 字段名不区分 ASCII 大小写，不能让 map 遍历顺序决定最终凭据。
@@ -243,8 +242,8 @@ func decodeHeaderJSON(encoded string) (map[string]interface{}, error) {
 		if _, duplicate := values[name]; duplicate {
 			return nil, fmt.Errorf("telemetry.headers 包含重复字段 %q", name)
 		}
-		var value string
-		if err := decoder.Decode(&value); err != nil {
+		value, err := decoder.Token()
+		if _, valid := value.(string); err != nil || !valid {
 			return nil, fmt.Errorf("telemetry.headers.%s 必须是字符串", name)
 		}
 		values[name] = value
@@ -328,5 +327,36 @@ func validateEndpoint(endpoint string) error {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return errors.New("telemetry.endpoint 只支持 http 或 https")
 	}
+	if !preservesCollectorPath(parsed) {
+		return errors.New("telemetry.endpoint 路径无法由当前 OTLP HTTP exporter 无损发送，请使用 Collector 支持的规范路径拼写")
+	}
 	return nil
+}
+
+func preservesCollectorPath(endpoint *url.URL) bool {
+	// SDK 只保存解码后的 Path，去除首尾空白后再构造请求。无路径时双方均发送 /。
+	request := url.URL{Path: strings.TrimSpace(endpoint.Path)}
+	escaped := endpoint.EscapedPath()
+	if escaped != request.EscapedPath() {
+		return false
+	}
+	raw := endpoint.RawPath
+	if raw == "" || escaped == raw {
+		return true
+	}
+	// 字面 UTF-8 等字符会使 net/url 整体放弃 RawPath，连同合法的 %2F 等一并丢弃。
+	// 已解析路径中的百分号必属于有效转义；保留其拼写，仅编码不能原样上网的字节。
+	for index := range len(raw) {
+		part := raw[index : index+1]
+		if part != "%" {
+			literal := url.URL{Path: part, RawPath: part}
+			part = literal.EscapedPath()
+		}
+		var matches bool
+		escaped, matches = strings.CutPrefix(escaped, part)
+		if !matches {
+			return false
+		}
+	}
+	return escaped == ""
 }

@@ -1,0 +1,28 @@
+package main
+
+import (
+    "context"
+    "fmt"
+    "os"
+    "os/signal"
+    "syscall"
+    "github.com/zhuhanxin0308/thinkgo/v3"
+    "github.com/zhuhanxin0308/thinkgo/v3/console"
+    "github.com/zhuhanxin0308/thinkgo/v3/console/launcher"
+)
+
+// registerBusiness 由运行时标签入口提供，源码命令不提前加载业务。
+var registerBusiness func(*framework.App) error
+
+// projectCommands 在运行时入口中加载静态清单，普通源码入口保留自动发现能力。
+var projectCommands []console.ICommand
+
+func main() {
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    err := launcher.RunWithCommands(ctx, "", os.Args[1:], os.Stdout, os.Stderr, registerBusiness, projectCommands...)
+    stop()
+    if err != nil {
+        fmt.Fprintf(os.Stderr, "ThinkGo command failed: %q\n", err.Error())
+        os.Exit(1)
+    }
+}

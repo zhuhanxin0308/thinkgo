@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -57,6 +58,7 @@ type Request struct {
 
 	metadataMu      sync.RWMutex
 	methodValue     string
+	disableOverride bool
 	urlValue        string
 	urlSet          bool
 	baseURLValue    string
@@ -103,10 +105,11 @@ type Request struct {
 	jsonStateMu   sync.RWMutex
 	jsonValidated bool
 
-	formOnce sync.Once
+	formOnce     sync.Once
+	formFinished atomic.Bool
 
 	errorMu sync.RWMutex
-	bodyErr error
+	bodyErr atomic.Pointer[error]
 	jsonErr error
 	formErr error
 
@@ -166,11 +169,12 @@ func (r *Request) Method(origin ...bool) string {
 	}
 	r.metadataMu.RLock()
 	method := r.methodValue
+	clientOverride := !r.disableOverride
 	r.metadataMu.RUnlock()
 	if method != "" {
 		return method
 	}
-	if r.raw != nil && original == http.MethodPost {
+	if clientOverride && r.raw != nil && original == http.MethodPost {
 		if values := r.raw.Header.Values("X-HTTP-Method-Override"); len(values) == 1 {
 			switch override := strings.ToUpper(strings.TrimSpace(values[0])); override {
 			case http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -179,6 +183,16 @@ func (r *Request) Method(origin ...bool) string {
 		}
 	}
 	return original
+}
+
+// WithoutClientMethodOverride 禁止从客户端头读取方法覆写，不影响框架的 SetMethod。
+func WithoutClientMethodOverride(r *Request) error {
+	if r != nil {
+		r.metadataMu.Lock()
+		r.disableOverride = true
+		r.metadataMu.Unlock()
+	}
+	return nil
 }
 
 // SetMethod 设置当前请求方法，不改变 Method(true) 返回的原始方法。
@@ -309,15 +323,11 @@ func (r *Request) All() map[string]interface{} {
 	result := make(map[string]interface{})
 	if r != nil {
 		r.routeMu.RLock()
-		for key, value := range r.routeParams {
-			result[key] = deepCloneRequestValue(value)
-		}
+		maps.Copy(result, r.routeParams)
 		r.routeMu.RUnlock()
 	}
-	if values, configured := r.getSnapshot(); configured {
-		for key, value := range values {
-			result[key] = value
-		}
+	if values, _ := r.getOverrides(); values != nil {
+		maps.Copy(result, values)
 	} else {
 		for key, values := range r.queryValues() {
 			result[key] = normalizeStringSliceValue(values)
@@ -326,29 +336,26 @@ func (r *Request) All() map[string]interface{} {
 
 	method := r.Method(true)
 	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch {
-		if values, configured := r.postSnapshot(); configured {
-			for key, value := range values {
-				result[key] = value
-			}
+		if values, configured := r.postOverrides(); configured {
+			maps.Copy(result, values)
 		} else {
 			mediaType, _ := r.parsedMediaType()
 			if isFormMediaType(mediaType) {
-				_ = r.ensureFormParsed()
-				if r.raw != nil {
-					for key, values := range r.raw.PostForm {
-						result[key] = normalizeStringSliceValue(values)
-					}
+				for key, values := range r.compatiblePostForm() {
+					result[key] = normalizeStringSliceValue(values)
 				}
 			}
 			if isJSONMediaType(mediaType) {
 				r.parseJSONBody()
-				for key, value := range r.jsonBody {
-					result[key] = deepCloneRequestValue(value)
-				}
+				maps.Copy(result, r.jsonBody)
 			}
 		}
 	}
-	return r.filteredRequestMap(result)
+	// 只复制最终胜出的值。每个图在复制时过滤，避免改写同一图里不应过滤的强类型视图。
+	for key, value := range result {
+		result[key] = r.filteredRequestValue(value)
+	}
+	return result
 }
 
 // Only 返回指定字段的参数快照，缺失字段使用空字符串保持原 API 语义。
@@ -419,15 +426,10 @@ func (r *Request) BodyReadError() error {
 	if r == nil {
 		return nil
 	}
-	if input, configured := r.inputOverride(); configured {
-		if int64(len(input)) > r.maxBodyBytes {
-			return fmt.Errorf("%w: 上限 %d 字节", ErrRequestBodyTooLarge, r.maxBodyBytes)
-		}
-		return nil
+	if _, err, configured := r.boundedInputOverride(); configured {
+		return err
 	}
-	r.errorMu.RLock()
-	defer r.errorMu.RUnlock()
-	return r.bodyErr
+	return r.originalBodyError()
 }
 
 // Parse 根据 Content-Type 预解析结构化请求体，用于在业务逻辑前阻断非法输入。
@@ -471,6 +473,9 @@ func (r *Request) parseBody(materialize bool) error {
 	// 没有请求体时不触发 io.ReadAll 和 ParseForm；查询参数仍由 Get/All 惰性读取。
 	_, inputConfigured := r.inputOverride()
 	if !r.hasOriginalBody() && !inputConfigured {
+		if err := r.originalBodyError(); !errors.Is(err, ErrRequestBodyUnavailable) {
+			return err
+		}
 		return nil
 	}
 	switch {
@@ -492,7 +497,7 @@ func (r *Request) ParseError() error {
 	}
 	_, contentTypeErr := r.parsedMediaType()
 	r.errorMu.RLock()
-	bodyErr := r.bodyErr
+	bodyErr := r.originalBodyError()
 	jsonErr := r.jsonErr
 	formErr := r.formErr
 	r.errorMu.RUnlock()
@@ -780,9 +785,9 @@ func (r *Request) readBody() ([]byte, error) {
 	if r == nil {
 		return []byte{}, nil
 	}
-	if input, configured := r.inputOverride(); configured {
-		if int64(len(input)) > r.maxBodyBytes {
-			return nil, fmt.Errorf("%w: 上限 %d 字节", ErrRequestBodyTooLarge, r.maxBodyBytes)
+	if input, err, configured := r.boundedInputOverride(); configured {
+		if err != nil {
+			return nil, err
 		}
 		return []byte(input), nil
 	}
@@ -795,7 +800,7 @@ func (r *Request) readOriginalBody() ([]byte, error) {
 		return []byte{}, nil
 	}
 	r.bodyOnce.Do(func() {
-		source := r.originalBody()
+		source := r.boundedOriginalBody()
 		if source == nil || source == http.NoBody {
 			r.bodyCache = []byte{}
 			return
@@ -823,10 +828,7 @@ func (r *Request) readOriginalBody() ([]byte, error) {
 		r.bodyCacheSize.Store(int64(len(body)))
 		r.replaceOriginalBody(io.NopCloser(bytes.NewReader(body)))
 	})
-	r.errorMu.RLock()
-	err := r.bodyErr
-	r.errorMu.RUnlock()
-	return r.bodyCache, err
+	return r.bodyCache, r.originalBodyError()
 }
 
 func (r *Request) ensureFormParsed() error {
@@ -837,6 +839,7 @@ func (r *Request) ensureFormParsed() error {
 		return ErrRequestCleaned
 	}
 	r.formOnce.Do(func() {
+		defer r.formFinished.Store(true)
 		if r.cleanupStarted.Load() {
 			r.setFormError(ErrRequestCleaned)
 			return
@@ -880,8 +883,8 @@ func (r *Request) ensureFormParsed() error {
 			r.bodyOnce.Do(func() {
 				r.setBodyError(ErrRequestBodyUnavailable)
 			})
-			if err := r.raw.ParseMultipartForm(r.multipartMemoryLimit); err != nil {
-				r.setFormError(fmt.Errorf("%w: %w", ErrInvalidFormBody, normalizeBodyReadError(err, r.maxBodyBytes)))
+			if err := r.parseBoundedMultipartForm(); err != nil {
+				r.setFormError(fmt.Errorf("%w: %w", ErrInvalidFormBody, err))
 			}
 		}
 	})
@@ -900,31 +903,17 @@ func (r *Request) getJSONBodyValue(key string) (interface{}, bool) {
 }
 
 func (r *Request) paramValue(key string) (interface{}, bool) {
-	if r == nil {
-		return nil, false
-	}
-	method := r.Method(true)
-	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch {
-		if value, exists := r.postValue(key); exists {
-			return value, true
-		}
-	}
-	if value, exists := r.getValue(key); exists {
-		return value, true
+	if value, exists := r.inputValue(key); exists || r == nil {
+		return value, exists
 	}
 	r.routeMu.RLock()
 	value, ok := r.routeParams[key]
 	r.routeMu.RUnlock()
-	if ok {
-		return value, true
-	}
-	return nil, false
+	return value, ok
 }
 
 func (r *Request) setBodyError(err error) {
-	r.errorMu.Lock()
-	r.bodyErr = err
-	r.errorMu.Unlock()
+	r.bodyErr.Store(&err)
 }
 
 func (r *Request) setJSONError(err error) {
@@ -957,12 +946,13 @@ func normalizeBodyReadError(err error, limit int64) error {
 
 type bodyLimitReadCloser struct {
 	source    io.ReadCloser
+	limit     int64
 	remaining int64
 	consumed  atomic.Int64
 }
 
 func newBodyLimitReadCloser(source io.ReadCloser, limit int64) *bodyLimitReadCloser {
-	return &bodyLimitReadCloser{source: source, remaining: limit}
+	return &bodyLimitReadCloser{source: source, limit: limit, remaining: limit}
 }
 
 func (r *bodyLimitReadCloser) Read(buffer []byte) (int, error) {

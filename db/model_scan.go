@@ -18,7 +18,7 @@ func (mq *ModelQuery) Find(target any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	row, raw, err := mq.findRecordRow()
+	row, raw, err := mq.findRecordRow(metadata.modelPath != nil)
 	if err != nil {
 		return false, err
 	}
@@ -28,19 +28,21 @@ func (mq *ModelQuery) Find(target any) (bool, error) {
 	if row == nil {
 		return false, nil
 	}
-	candidate := reflect.New(destination.Type()).Elem()
-	candidate.Set(destination)
+	candidate := &modelScanCandidate{value: reflect.New(destination.Type()).Elem()}
+	candidate.value.Set(destination)
 	oracleDialect := mq.isOracleDialect()
 	if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
 		return false, err
 	}
-	if err := mq.bindScannedRecord(candidate, destination, normalizeOracleModelRecordRow(mq, metadata, raw)); err != nil {
-		return false, err
+	if metadata.modelPath != nil {
+		if err := mq.bindScannedRecord(candidate, destination, normalizeOracleModelRecordRow(mq, metadata, raw, oracleDialect)); err != nil {
+			return false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	destination.Set(candidate)
+	destination.Set(candidate.value)
 	return true, nil
 }
 
@@ -56,7 +58,7 @@ func (mq *ModelQuery) Select(target any) error {
 	if err != nil {
 		return err
 	}
-	rows, rawRows, err := mq.selectRecordRows()
+	rows, rawRows, err := mq.selectRecordRows(metadata.modelPath != nil)
 	if err != nil {
 		return err
 	}
@@ -87,14 +89,20 @@ func (mq *ModelQuery) scanModelRows(ctx context.Context, sliceType reflect.Type,
 			record.Set(reflect.New(record.Type().Elem()))
 			record = record.Elem()
 		}
-		candidate := reflect.New(record.Type()).Elem()
+		candidate := &modelScanCandidate{value: record}
+		if metadata.modelPath != nil {
+			// 可保存记录的取值器能保留内联字段地址，快照回调应继续使用独立暂存。
+			candidate.value = reflect.New(record.Type()).Elem()
+		}
 		if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
 			return reflect.Value{}, fmt.Errorf("第 %d 条模型结果映射失败: %w", index+1, err)
 		}
-		if err := mq.bindScannedRecord(candidate, record, normalizeOracleModelRecordRow(mq, metadata, rawRows[index])); err != nil {
-			return reflect.Value{}, fmt.Errorf("第 %d 条模型记录绑定失败: %w", index+1, err)
+		if metadata.modelPath != nil {
+			if err := mq.bindScannedRecord(candidate, record, normalizeOracleModelRecordRow(mq, metadata, rawRows[index], oracleDialect)); err != nil {
+				return reflect.Value{}, fmt.Errorf("第 %d 条模型记录绑定失败: %w", index+1, err)
+			}
+			record.Set(candidate.value)
 		}
-		record.Set(candidate)
 	}
 	if err := ctx.Err(); err != nil {
 		return reflect.Value{}, err
@@ -156,16 +164,16 @@ func modelScanDestination(target any, multiple bool) (reflect.Value, modelMetada
 }
 
 // mapModelScanRow 按稳定的字段顺序映射，未选择的字段保留原值，未知结果列允许忽略。
-func mapModelScanRow(ctx context.Context, candidate reflect.Value, row map[string]any, metadata modelMetadata, oracleDialect bool) error {
+func mapModelScanRow(ctx context.Context, candidate *modelScanCandidate, row map[string]any, metadata modelMetadata, oracleDialect bool) error {
 	return mapModelScanFieldsWithDialect(ctx, candidate, row, metadata, false, oracleDialect, make(map[uintptr]bool))
 }
 
 // mapModelScanFields 在只读投影内部递归转换，普通数据库字段保持严格的标量语义。
 func mapModelScanFields(ctx context.Context, candidate reflect.Value, row map[string]any, metadata modelMetadata, projection bool, visiting map[uintptr]bool) error {
-	return mapModelScanFieldsWithDialect(ctx, candidate, row, metadata, projection, false, visiting)
+	return mapModelScanFieldsWithDialect(ctx, &modelScanCandidate{value: candidate}, row, metadata, projection, false, visiting)
 }
 
-func mapModelScanFieldsWithDialect(ctx context.Context, candidate reflect.Value, row map[string]any, metadata modelMetadata, projection bool, oracleDialect bool, visiting map[uintptr]bool) error {
+func mapModelScanFieldsWithDialect(ctx context.Context, candidate *modelScanCandidate, row map[string]any, metadata modelMetadata, projection bool, oracleDialect bool, visiting map[uintptr]bool) error {
 	if projection {
 		identity := reflect.ValueOf(row).Pointer()
 		if visiting[identity] {
@@ -184,7 +192,7 @@ func mapModelScanFieldsWithDialect(ctx context.Context, candidate reflect.Value,
 			continue
 		}
 		matched = true
-		value, err := writableModelScanField(candidate, field.indexPath)
+		value, err := candidate.writableField(field.indexPath)
 		if err != nil {
 			return err
 		}
@@ -203,12 +211,17 @@ func mapModelScanFieldsWithDialect(ctx context.Context, candidate reflect.Value,
 	return ctx.Err()
 }
 
-// writableModelScanField 逐层复制匿名指针嵌入，保证失败时不会修改原目标引用的结构体。
-func writableModelScanField(candidate reflect.Value, path []int) (reflect.Value, error) {
+type modelScanCandidate struct {
+	value reflect.Value
+	// 按指针字段本身的地址记录已分离路径，直接字段不需要分配此表。
+	detached map[any]bool
+}
+
+func (candidate *modelScanCandidate) writableField(path []int) (reflect.Value, error) {
 	if len(path) == 0 {
 		return reflect.Value{}, fmt.Errorf("%w: 模型字段路径不能为空", ErrInvalidModel)
 	}
-	current := candidate
+	current := candidate.value
 	for position, index := range path {
 		if current.Kind() != reflect.Struct || index < 0 || index >= current.NumField() {
 			return reflect.Value{}, fmt.Errorf("%w: 模型字段路径无效", ErrInvalidModel)
@@ -224,12 +237,19 @@ func writableModelScanField(candidate reflect.Value, path []int) (reflect.Value,
 			if field.Type().Elem().Kind() != reflect.Struct {
 				return reflect.Value{}, fmt.Errorf("%w: 嵌入字段必须指向结构体", ErrInvalidModel)
 			}
-			cloned := reflect.New(field.Type().Elem())
-			if !field.IsNil() {
-				cloned.Elem().Set(field.Elem())
+			slot := field.Addr().Interface()
+			if !candidate.detached[slot] {
+				cloned := reflect.New(field.Type().Elem())
+				if !field.IsNil() {
+					cloned.Elem().Set(field.Elem())
+				}
+				field.Set(cloned)
+				if candidate.detached == nil {
+					candidate.detached = make(map[any]bool)
+				}
+				candidate.detached[slot] = true
 			}
-			field.Set(cloned)
-			field = cloned.Elem()
+			field = field.Elem()
 		}
 		current = field
 	}

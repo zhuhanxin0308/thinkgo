@@ -42,11 +42,11 @@ func TestLiteralLikeSQLDialects(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := literalLikeSQL(PredicateNode{Values: []any{"x"}}, "name", &literalLikeUnknownBuilder{}); !errors.Is(err, ErrUnsupportedFeature) {
+	if _, _, err := literalLikeSQL(PredicateNode{Values: []any{"x"}}, "name", &literalLikeUnknownBuilder{}, true); !errors.Is(err, ErrUnsupportedFeature) {
 		t.Fatalf("unknown dialect accepted: %v", err)
 	}
 	for _, values := range [][]any{nil, {"x", "y"}, {1}} {
-		if _, _, err := literalLikeSQL(PredicateNode{Values: values}, "name", &builder.Mysql{}); !errors.Is(err, ErrInvalidQuery) {
+		if _, _, err := literalLikeSQL(PredicateNode{Values: values}, "name", &builder.Mysql{}, true); !errors.Is(err, ErrInvalidQuery) {
 			t.Fatalf("malformed node accepted: %v", err)
 		}
 	}
@@ -79,7 +79,12 @@ func TestLiteralLikeQuerySnapshotsAndValidation(t *testing.T) {
 		t.Fatal("node snapshot aliases query")
 	}
 	model := NewModel(db, "users").Where("tenant_id", 7).WhereLikeLiteral("name", "_")
-	if model.query.err != nil || model.query.predicate.nodes[1].Kind != PredicateLikeLiteral {
+	modelPredicate, err := model.query.Predicate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelNodes, err := modelPredicate.Nodes()
+	if err != nil || len(modelNodes) != 2 || modelNodes[1].Kind != PredicateLikeLiteral {
 		t.Fatal("model wrapper did not retain literal")
 	}
 	for _, bad := range []string{"x\x00%", string([]byte{0xff})} {
@@ -101,7 +106,7 @@ func FuzzLiteralLikeEscapeRoundTrip(f *testing.F) {
 			return
 		}
 		for _, b := range []Builder{&builder.Pgsql{}, &builder.Sqlsrv{}} {
-			_, args, err := literalLikeSQL(PredicateNode{Values: []any{s}}, "name", b)
+			_, args, err := literalLikeSQL(PredicateNode{Values: []any{s}}, "name", b, true)
 			if err != nil {
 				t.Fatal(err)
 			}

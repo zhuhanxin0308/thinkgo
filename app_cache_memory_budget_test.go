@@ -3,8 +3,11 @@ package framework
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	cacheDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver"
 )
@@ -81,5 +84,36 @@ func TestAppMemoryBudgetCacheFacade(t *testing.T) {
 	}
 	if _, found, err := manager.Get("value"); err != nil || found {
 		t.Fatal(found, err)
+	}
+}
+
+func TestAppMemoryBudgetLocalTimestampFromCacheJSON(t *testing.T) {
+	root := t.TempDir()
+	writeBatch5BaseConfigs(t, root, `{"app_name":"budget-time","app_env":"test"}`)
+	if err := os.WriteFile(filepath.Join(root, "config", "cache.json"), []byte(`{"default":"memory","stores":{"memory":{"type":"memory","max_entries":64,"max_value_bytes":16384,"max_bytes":1048576,"max_locks":8}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := NewAppUninitialized(root)
+	t.Cleanup(func() { _ = app.Close() })
+	if err := app.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	type event struct {
+		At  time.Time
+		IDs []int
+	}
+	input := []event{{At: now, IDs: []int{7}}}
+	if err := app.Cache().Set("stamp", input, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	input[0].IDs[0] = 8
+	got, found, err := app.Cache().Get("stamp")
+	if err != nil || !found {
+		t.Fatalf("timestamp not found: %v, %v", found, err)
+	}
+	entry := got.([]event)[0]
+	if entry.At != now || entry.IDs[0] != 7 {
+		t.Fatalf("timestamp or nested copy changed: %+v", entry)
 	}
 }

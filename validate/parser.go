@@ -2,6 +2,7 @@ package validate
 
 import (
 	"fmt"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -35,7 +36,9 @@ type compiledRule struct {
 	hasParam   bool
 	pattern    *regexp.Regexp
 	parameters []string
-	dateField  bool
+	// 数值边界在发布前解析一次，运行时只比较，不修改共享 Rat。
+	bounds    [2]*big.Rat
+	dateField bool
 }
 
 func (r compiledRule) requiresPresence() bool {
@@ -273,6 +276,7 @@ func validateCompiledRule(rule *compiledRule) error {
 		if !ok || minimum.Cmp(maximum) > 0 {
 			return fmt.Errorf("上界无效或小于下界")
 		}
+		rule.bounds = [2]*big.Rat{minimum, maximum}
 		return nil
 	case "length":
 		rule.parameters = splitAndTrim(rule.param)
@@ -294,9 +298,11 @@ func validateCompiledRule(rule *compiledRule) error {
 		if !rule.hasParam || rule.param == "" {
 			return fmt.Errorf("缺少数值边界")
 		}
-		if _, ok := parseNumericString(rule.param); !ok {
+		boundary, ok := parseNumericString(rule.param)
+		if !ok {
 			return fmt.Errorf("边界不是有效数值")
 		}
+		rule.bounds[0] = boundary
 		return nil
 	case "regex":
 		if !rule.hasParam || rule.param == "" {

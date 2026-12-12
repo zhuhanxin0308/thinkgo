@@ -24,7 +24,7 @@ func (*repositoryController) Show(repository businessRepository) string { return
 // TestAllHTTPHandlersInjectServiceInterfaces 验证控制器、普通回调与 OpenAPI 共用服务接口分类。
 func TestAllHTTPHandlersInjectServiceInterfaces(t *testing.T) {
 	application := newTestHTTPApp(t, t.TempDir(), map[string]interface{}{"enable": false})
-	if err := application.Instance("businessRepository", &memoryBusinessRepository{}); err != nil {
+	if err := application.Bind("orders.reader", func() businessRepository { return &memoryBusinessRepository{} }); err != nil {
 		t.Fatal(err)
 	}
 	if err := application.BindFactory("Repository", func() interface{} { return &repositoryController{} }); err != nil {

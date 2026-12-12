@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"net"
 	"net/http"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
 
 // adaptiveResponseWriter 隐藏具体包装器的固定方法集，只按原始 writer 的真实能力构造 facade。
@@ -16,6 +18,13 @@ type adaptiveResponseWriter struct {
 type responseWriterBridge struct{ http.ResponseWriter }
 
 func (w responseWriterBridge) FrameworkResponseWriter() http.ResponseWriter { return w.ResponseWriter }
+
+// 标识已经按真实传输能力裁剪过的框架外观，后继适配不得将拒绝入口重新视为能力。
+func (w responseWriterBridge) adaptiveCapabilities() {}
+
+// 不具备刷新能力的 facade 也必须截断标准控制器的穿透，防止绕开框架提交边界。
+// 可刷新的四种 facade 通过自己的 FlushError 实现覆盖此结果。
+func (w responseWriterBridge) FlushError() error { return http.ErrNotSupported }
 
 func (w *adaptiveResponseWriter) Unwrap() http.ResponseWriter {
 	return unwrapAdaptiveTarget(w.controllerTarget, w.ResponseWriter)
@@ -164,7 +173,7 @@ type adaptiveWriterStorage struct {
 
 func (s *adaptiveWriterStorage) adapt(writer http.ResponseWriter, capabilitySource http.ResponseWriter) http.ResponseWriter {
 	s.writer = adaptiveResponseWriter{responseWriterBridge: responseWriterBridge{writer}, controllerTarget: capabilitySource}
-	_, canFlush := capabilitySource.(http.Flusher)
+	canFlush := responseWriterCanFlush(capabilitySource)
 	_, canHijack := capabilitySource.(http.Hijacker)
 	_, canPush := capabilitySource.(http.Pusher)
 	switch {
@@ -187,6 +196,26 @@ func (s *adaptiveWriterStorage) adapt(writer http.ResponseWriter, capabilitySour
 	}
 }
 
+// responseWriterCanFlush 与标准控制器按相同顺序沿透明包装查找，保证刷新经过框架边界。
+func responseWriterCanFlush(writer http.ResponseWriter) bool {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
+		if _, adapted := writer.(interface{ adaptiveCapabilities() }); adapted {
+			_, supported := writer.(http.Flusher)
+			return supported
+		}
+		switch writer.(type) {
+		case interface{ FlushError() error }, http.Flusher:
+			return true
+		}
+		wrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		writer = wrapper.Unwrap()
+	}
+	return false
+}
+
 func unwrapAdaptiveTarget(target, fallback http.ResponseWriter) http.ResponseWriter {
 	if target != nil {
 		return target
@@ -201,75 +230,59 @@ func adaptResponseWriterCapabilities(writer http.ResponseWriter, capabilitySourc
 }
 
 func beforeCommitThrough(writer http.ResponseWriter, hook func(http.Header) error) error {
-	for current := writer; current != nil; {
-		if registrar, ok := current.(interface {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
+		if registrar, ok := writer.(interface {
 			BeforeCommit(func(http.Header) error) error
 		}); ok {
 			return registrar.BeforeCommit(hook)
 		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			break
 		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
+		writer = unwrapper.Unwrap()
 	}
 	return http.ErrNotSupported
 }
 
 func statusThrough(writer http.ResponseWriter) int {
-	for current := writer; current != nil; {
-		if provider, ok := current.(interface{ Status() int }); ok {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
+		if provider, ok := writer.(interface{ Status() int }); ok {
 			return provider.Status()
 		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			break
 		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
+		writer = unwrapper.Unwrap()
 	}
 	return http.StatusOK
 }
 
 func commitErrorThrough(writer http.ResponseWriter) error {
-	for current := writer; current != nil; {
-		if provider, ok := current.(interface{ CommitError() error }); ok {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
+		if provider, ok := writer.(interface{ CommitError() error }); ok {
 			return provider.CommitError()
 		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			break
 		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
+		writer = unwrapper.Unwrap()
 	}
 	return nil
 }
 
 func resetUncommittedThrough(writer http.ResponseWriter) bool {
-	for current := writer; current != nil; {
-		if resetter, ok := current.(interface{ ResetUncommitted() bool }); ok {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
+		if resetter, ok := writer.(interface{ ResetUncommitted() bool }); ok {
 			return resetter.ResetUncommitted()
 		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			break
 		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
+		writer = unwrapper.Unwrap()
 	}
 	return false
 }
@@ -278,7 +291,7 @@ func flushAdaptedResponse(writer http.ResponseWriter) error {
 	if provider, ok := writer.(interface{ flushResponse() error }); ok {
 		return provider.flushResponse()
 	}
-	return http.NewResponseController(writer).Flush()
+	return httpwriter.Flush(writer)
 }
 
 func hijackAdaptedResponse(writer http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
@@ -300,7 +313,7 @@ func pushAdaptedResponse(writer http.ResponseWriter, target string, options *htt
 }
 
 func pushThroughResponseWriter(writer http.ResponseWriter, target string, options *http.PushOptions) error {
-	for writer != nil {
+	for depth := 0; writer != nil && depth < httpwriter.MaxLayers; depth++ {
 		if pusher, ok := writer.(http.Pusher); ok {
 			return pusher.Push(target, options)
 		}
@@ -308,11 +321,7 @@ func pushThroughResponseWriter(writer http.ResponseWriter, target string, option
 		if !ok {
 			break
 		}
-		next := unwrapper.Unwrap()
-		if next == writer {
-			break
-		}
-		writer = next
+		writer = unwrapper.Unwrap()
 	}
 	return http.ErrNotSupported
 }

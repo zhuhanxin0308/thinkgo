@@ -20,7 +20,13 @@ func MigrationStatementCommand(text, dialect string) string {
 		}
 		if current == '#' && mysql || strings.HasPrefix(text[index:], "--") &&
 			(!mysql || index+2 == len(text) || text[index+2] <= ' ' || text[index+2] == 0x7f) {
-			lineEnd := strings.IndexAny(text[index:], "\r\n")
+			// MySQL 行注释只在 LF 或输入结束时终止；保留 Oracle 的 CR/LF 边界。
+			var lineEnd int
+			if mysql {
+				lineEnd = strings.IndexByte(text[index:], '\n')
+			} else {
+				lineEnd = strings.IndexAny(text[index:], "\r\n")
+			}
 			if lineEnd < 0 {
 				break
 			}
@@ -103,6 +109,10 @@ func migrationQuotedEnd(text string, start int, mysql bool) (int, bool) {
 		return migrationStandardQuotedEnd(text, start, false)
 	}
 	plain, plainClosed := migrationStandardQuotedEnd(text, start, false)
+	if text[start] == '`' {
+		// 反引号标识符靠双写反引号转义，反斜线始终是名称的一部分。
+		return plain, plainClosed
+	}
 	escaped, escapedClosed := migrationStandardQuotedEnd(text, start, true)
 	// MySQL 会话可能启用 NO_BACKSLASH_ESCAPES，只在两种模式边界一致时自动使用事务。
 	return plain, plainClosed && escapedClosed && plain == escaped

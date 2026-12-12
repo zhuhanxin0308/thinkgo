@@ -14,6 +14,28 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
+func TestLogFilesUnderLongDirectory(t *testing.T) {
+	// 目录协调锁和日志持有者文件随日志分段创建并关闭，两者都需要支持深目录。
+	segment := strings.Repeat("logs", 35)
+	dir := filepath.Join(t.TempDir(), segment, segment)
+	logger, err := NewFileWithOptions(dir, FileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Now().UTC()
+	entry := &log.LogEntry{Time: day, Level: "info", Message: "order completed"}
+	if err := logger.WriteEntry(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, day.Format(time.DateOnly)+".log"))
+	if err != nil || !strings.Contains(string(data), entry.Message) {
+		t.Fatalf("长路径日志关闭后缺少业务记录: %q %v", data, err)
+	}
+}
+
 // TestFileDriverDefaultsToUTC 验证日志轮转日期不依赖部署机器时区。
 func TestFileDriverDefaultsToUTC(t *testing.T) {
 	driver := NewFile(t.TempDir())

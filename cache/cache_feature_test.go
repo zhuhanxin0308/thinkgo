@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cacheDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver"
@@ -198,86 +199,104 @@ func TestTaggedCacheCapacityFailurePreservesMetadata(t *testing.T) {
 
 // TestCacheDistinguishesNilHitAndCoalescesRemember 验证 nil 值仍是命中，且并发 Remember 只执行一次回调。
 func TestCacheDistinguishesNilHitAndCoalescesRemember(t *testing.T) {
-	manager := NewCache(nil, cacheDriver.NewMemory())
-	if err := manager.Set("nil-value", nil, time.Minute); err != nil {
-		t.Fatalf("写入 nil 缓存失败: %v", err)
-	}
-	value, found, err := manager.Get("nil-value")
-	if err != nil || !found || value != nil {
-		t.Fatalf("nil 缓存命中语义错误: value=%#v found=%t err=%v", value, found, err)
-	}
-
-	const workers = 32
-	var callbackCount atomic.Int32
-	var wait sync.WaitGroup
-	errorsChannel := make(chan error, workers)
-	for index := 0; index < workers; index++ {
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			value, err := manager.Remember("coalesced", time.Minute, func() (interface{}, error) {
-				callbackCount.Add(1)
-				time.Sleep(10 * time.Millisecond)
-				return "computed", nil
-			})
-			if err != nil {
-				errorsChannel <- err
-				return
-			}
-			if value != "computed" {
-				errorsChannel <- errors.New("Remember 返回值错误")
-			}
-		}()
-	}
-	wait.Wait()
-	close(errorsChannel)
-	for err := range errorsChannel {
-		if err != nil {
-			t.Fatalf("并发 Remember 失败: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		manager := NewCache(nil, cacheDriver.NewMemory())
+		if err := manager.Set("nil-value", nil, time.Minute); err != nil {
+			t.Fatalf("写入 nil 缓存失败: %v", err)
 		}
-	}
-	if callbackCount.Load() != 1 {
-		t.Fatalf("并发 Remember 回调只能执行一次，实际为 %d", callbackCount.Load())
-	}
+		value, found, err := manager.Get("nil-value")
+		if err != nil || !found || value != nil {
+			t.Fatalf("nil 缓存命中语义错误: value=%#v found=%t err=%v", value, found, err)
+		}
+
+		const workers = 32
+		var callbackCount atomic.Int32
+		var wait sync.WaitGroup
+		errorsChannel := make(chan error, workers)
+		finishLoad := make(chan struct{})
+		for index := 0; index < workers; index++ {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				value, err := manager.Remember("coalesced", time.Minute, func() (interface{}, error) {
+					callbackCount.Add(1)
+					<-finishLoad
+					return "computed", nil
+				})
+				if err != nil {
+					errorsChannel <- err
+					return
+				}
+				if value != "computed" {
+					errorsChannel <- errors.New("Remember 返回值错误")
+				}
+			}()
+		}
+		// 等待所有请求走到加载回调、等待现有加载或锁重试，不依赖调度速度。
+		synctest.Wait()
+		if started := callbackCount.Load(); started != 1 {
+			t.Errorf("释放加载回调前只有一次加载应开始，实际为 %d", started)
+		}
+		close(finishLoad)
+		wait.Wait()
+		close(errorsChannel)
+		for err := range errorsChannel {
+			if err != nil {
+				t.Fatalf("并发 Remember 失败: %v", err)
+			}
+		}
+		if callbackCount.Load() != 1 {
+			t.Fatalf("并发 Remember 回调只能执行一次，实际为 %d", callbackCount.Load())
+		}
+	})
 }
 
 // TestRememberWithLockCoalescesAcrossCacheManagers 验证显式分布式 Remember 能跨管理器合并缓存未命中加载。
 func TestRememberWithLockCoalescesAcrossCacheManagers(t *testing.T) {
-	driver := cacheDriver.NewMemory()
-	managerA := NewCache(nil, driver)
-	managerB := NewCache(nil, driver)
-	const workers = 24
-	var callbackCount atomic.Int32
-	var wait sync.WaitGroup
-	errorsChannel := make(chan error, workers)
-	for index := 0; index < workers; index++ {
-		wait.Add(1)
-		go func(index int) {
-			defer wait.Done()
-			manager := managerA
-			if index%2 == 1 {
-				manager = managerB
-			}
-			value, err := manager.RememberWithLock("distributed", time.Minute, time.Second, func() (interface{}, error) {
-				callbackCount.Add(1)
-				time.Sleep(20 * time.Millisecond)
-				return "computed", nil
-			})
-			if err != nil || value != "computed" {
-				errorsChannel <- fmt.Errorf("value=%#v err=%v", value, err)
-			}
-		}(index)
-	}
-	wait.Wait()
-	close(errorsChannel)
-	for err := range errorsChannel {
-		if err != nil {
-			t.Fatalf("跨管理器 RememberWithLock 失败: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		driver := cacheDriver.NewMemory()
+		managerA := NewCache(nil, driver)
+		managerB := NewCache(nil, driver)
+		const workers = 24
+		var callbackCount atomic.Int32
+		var wait sync.WaitGroup
+		errorsChannel := make(chan error, workers)
+		finishLoad := make(chan struct{})
+		for index := 0; index < workers; index++ {
+			wait.Add(1)
+			go func(index int) {
+				defer wait.Done()
+				manager := managerA
+				if index%2 == 1 {
+					manager = managerB
+				}
+				value, err := manager.RememberWithLock("distributed", time.Minute, time.Second, func() (interface{}, error) {
+					callbackCount.Add(1)
+					<-finishLoad
+					return "computed", nil
+				})
+				if err != nil || value != "computed" {
+					errorsChannel <- fmt.Errorf("value=%#v err=%v", value, err)
+				}
+			}(index)
 		}
-	}
-	if callbackCount.Load() != 1 {
-		t.Fatalf("跨管理器 RememberWithLock 回调次数错误: %d", callbackCount.Load())
-	}
+		// 等待所有请求走到加载回调、等待现有加载或锁重试，不依赖调度速度。
+		synctest.Wait()
+		if started := callbackCount.Load(); started != 1 {
+			t.Errorf("释放加载回调前只有一次加载应开始，实际为 %d", started)
+		}
+		close(finishLoad)
+		wait.Wait()
+		close(errorsChannel)
+		for err := range errorsChannel {
+			if err != nil {
+				t.Fatalf("跨管理器 RememberWithLock 失败: %v", err)
+			}
+		}
+		if callbackCount.Load() != 1 {
+			t.Fatalf("跨管理器 RememberWithLock 回调次数错误: %d", callbackCount.Load())
+		}
+	})
 }
 
 // TestTaggedCacheHonorsCrossManagerMutationLock 验证标签写入不会绕过其它管理器持有的标签锁。
@@ -308,17 +327,40 @@ func TestRememberWithLockReleasesAfterPanic(t *testing.T) {
 
 // TestRememberWithLockRenewsLease 验证长于初始租约的回调会自动续租并安全写回结果。
 func TestRememberWithLockRenewsLease(t *testing.T) {
-	manager := NewCache(nil, cacheDriver.NewMemory())
-	value, err := manager.RememberWithLock("expired-load", time.Minute, 100*time.Millisecond, func() (interface{}, error) {
-		time.Sleep(250 * time.Millisecond)
-		return "stale", nil
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			key          = "expired-load"
+			initialLease = 100 * time.Millisecond
+			loadDuration = 250 * time.Millisecond
+		)
+		backend := cacheDriver.NewMemory()
+		manager := NewCache(nil, backend)
+		contender, err := NewCache(nil, backend).Lock(key, time.Second)
+		if err != nil {
+			t.Fatalf("创建竞争者锁失败: %v", err)
+		}
+		start := time.Now()
+		value, err := manager.RememberWithLock(key, time.Minute, initialLease, func() (interface{}, error) {
+			time.Sleep(loadDuration)
+			// 原租约已过，续租应使另一个管理器仍然无法获得锁。
+			if acquired, acquireErr := contender.Acquire(); acquireErr != nil || acquired {
+				return nil, fmt.Errorf("自动续租期间竞争者获取锁: acquired=%t err=%v", acquired, acquireErr)
+			}
+			return "loaded", nil
+		})
+		if value != "loaded" || err != nil || time.Since(start) != loadDuration {
+			t.Fatalf("自动续租后应在回调结束时返回且不丢锁: value=%#v err=%v elapsed=%v", value, err, time.Since(start))
+		}
+		if cached, found, getErr := manager.Get(key); getErr != nil || !found || cached != "loaded" {
+			t.Fatalf("自动续租后应写入结果: cached=%#v found=%t err=%v", cached, found, getErr)
+		}
+		if acquired, acquireErr := contender.Acquire(); acquireErr != nil || !acquired {
+			t.Fatalf("加载返回后应释放锁: acquired=%t err=%v", acquired, acquireErr)
+		}
+		if released, releaseErr := contender.Release(); releaseErr != nil || !released {
+			t.Fatalf("释放竞争者锁失败: released=%t err=%v", released, releaseErr)
+		}
 	})
-	if value != "stale" || err != nil {
-		t.Fatalf("自动续租后应返回回调值且不丢锁: value=%#v err=%v", value, err)
-	}
-	if cached, found, getErr := manager.Get("expired-load"); getErr != nil || !found || cached != "stale" {
-		t.Fatalf("自动续租后应写入结果: cached=%#v found=%t err=%v", cached, found, getErr)
-	}
 }
 
 // TestRememberWithLockRejectsNonRenewableLocker 验证仅实现基础锁接口的自定义驱动不会执行无法安全写回的回调。

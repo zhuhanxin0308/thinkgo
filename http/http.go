@@ -18,6 +18,8 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/responseend"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
@@ -68,8 +70,8 @@ type Http struct {
 	allowApplications   bool
 	applicationHost     *nativeApplicationHost
 	endStateMu          sync.Mutex
+	unadmittedEndKey    responseend.Key
 	endStates           map[*context.ResponseIdentity]*requestEndState
-	requestTasks        map[*context.Request]requestTaskEntry
 }
 
 const (
@@ -80,6 +82,7 @@ const (
 
 type requestServeState struct {
 	raw               *http.Request
+	traceContext      stdcontext.Context
 	req               *context.Request
 	response          *context.Response
 	statusWriter      *statusTrackingResponseWriter
@@ -128,7 +131,6 @@ func newHttp(app *framework.App, allowApplications bool) (*Http, error) {
 		routeCallbackPlans: make(map[reflect.Type]*routeCallbackPlan),
 		staticMisses:       make(map[string]staticPrefixEntry),
 		endStates:          make(map[*context.ResponseIdentity]*requestEndState),
-		requestTasks:       make(map[*context.Request]requestTaskEntry),
 		allowApplications:  allowApplications,
 	}
 	// 已显式初始化的 App 继续在构造期报告配置错误，兼容嵌入式宿主；
@@ -322,8 +324,9 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 		return
 	}
 	if h.telemetry != nil && h.telemetry.Enabled() {
-		traceContext, _ := h.telemetry.StartServer(raw.Context(), raw.Header, raw.Method, "", "")
-		raw = raw.WithContext(traceContext)
+		// 仅保存本次启动的服务端 Span 所在的上下文，早退时保留调用方的 Span。
+		state.traceContext, _ = h.telemetry.StartServer(raw.Context(), raw.Header, raw.Method, "", "")
+		raw = raw.WithContext(state.traceContext)
 		state.raw = raw
 	}
 	if !h.isAllowedHost(raw.Host) {
@@ -380,11 +383,10 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 	}
 	state.req = req
 	state.statusWriter.method = req
-	h.rememberRequestTask(req, task, true)
 	if application, exists := resolvedApplication(raw); exists {
 		req.SetApplicationContext(application)
 	}
-	state.response = h.run(req, publicOnly, false)
+	state.response = h.run(&requestRunState{request: req, hostManaged: true}, publicOnly, false)
 	// ServeContent 可能依据条件请求返回 206/304；把真实状态回写到同一
 	// Response，确保随后 Http.End 收到的状态与客户端一致。
 	if state.response != nil && state.response.Committed() && state.statusWriter.Written() {
@@ -396,8 +398,8 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 	if err = state.response.Send(state.writer); err != nil {
 		state.transmissionErr = err
 		h.logHTTPError("发送 HTTP 响应失败", err)
-		// 提交钩子失败时已提交完整的失败响应，无需中断其传输。
-		if context.IsResponseTransmissionError(err) && !errors.Is(err, state.statusWriter.CommitError()) {
+		// 构建告警留在原错误与日志中；宿主只据实际发送结果决定是否中止。
+		if cause := context.ResponseTransmissionCause(err); cause != nil && !state.statusWriter.handledTransmissionError(cause) {
 			if state.statusWriter.Written() {
 				state.abortResponse = true
 			} else {
@@ -418,7 +420,6 @@ func (h *Http) replaceUncommittedSendFailure(state *requestServeState) {
 	} else if !state.statusWriter.ResetUncommitted() {
 		return
 	}
-	previous := state.response
 	fallback := context.NewResponse().
 		Header("Content-Type", "text/plain; charset=utf-8").
 		Header("X-Content-Type-Options", "nosniff").
@@ -426,7 +427,6 @@ func (h *Http) replaceUncommittedSendFailure(state *requestServeState) {
 		Code(http.StatusInternalServerError).
 		Content(http.StatusText(http.StatusInternalServerError))
 	state.response = fallback
-	h.transferRequestEndState(previous, fallback)
 	if err := fallback.Send(state.writer); err != nil {
 		h.logHTTPError("发送 HTTP 降级响应失败", err)
 	}
@@ -501,7 +501,8 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	if state.req == nil {
 		defer state.task.Release()
 	}
-	boundedEnd := h.requestEndRequiresSupervisor(state)
+	endPlan := h.requestEndPlan()
+	boundedEnd := h.requestEndRequiresSupervisor(state, endPlan)
 	endContext := stdcontext.Background()
 	cancelEnd := func() {}
 	if boundedEnd {
@@ -513,9 +514,6 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}
 	defer cancelEnd()
 	requestErr := state.transmissionErr
-	if recovered != nil && recovered != http.ErrAbortHandler {
-		requestErr = fmt.Errorf("HTTP 请求 panic: %v", recovered)
-	}
 	// 指标和服务端 Span 必须覆盖完整请求生命周期，但不能被扩展回调的
 	// panic 绕过；请求收尾自身有独立截止时间，因此该 defer 最终必定执行。
 	defer func() {
@@ -529,15 +527,43 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 				state.metricsRegistry.End(state.metricsActive, status, duration)
 			}
 		}
-		if h != nil && h.telemetry != nil && h.telemetry.Enabled() && state.raw != nil {
+		if state.traceContext != nil {
+			if state.abortResponse && requestErr == nil {
+				requestErr = http.ErrAbortHandler
+			}
 			if hijacked {
-				telemetry.EndHijackedHTTPServer(state.raw.Context(), status, requestErr)
+				telemetry.EndHijackedHTTPServer(state.traceContext, status, requestErr)
 			} else {
-				telemetry.EndHTTPServer(state.raw.Context(), status, requestErr)
+				telemetry.EndHTTPServer(state.traceContext, status, requestErr)
+			}
+		}
+	}()
+	// 异常渲染、响应提交和访问日志都可能调用扩展；先登记收尾，再执行这些步骤。
+	defer func() {
+		writer := state.statusWriter
+		hijacked := writer.Hijacked()
+		needsCheck := !hijacked && writer.representation != nil
+		transportErr := writer.transportErr
+		completed, endErr := h.endServedRequest(endContext, state, boundedEnd, endPlan)
+		requestErr = errors.Join(requestErr, endErr)
+		if completed {
+			hijacked = writer.Hijacked()
+			if !hijacked {
+				transportErr = writer.finalTransportError()
+			}
+		} else if needsCheck {
+			// 终结任务仍持有原生响应头；此时不能并发读取，也不能确认已编码或被拒绝的表示完整。
+			state.abortResponse = true
+		}
+		if transportErr != nil {
+			requestErr = errors.Join(requestErr, transportErr)
+			if !hijacked {
+				state.abortResponse = true
 			}
 		}
 	}()
 	if recovered != nil && recovered != http.ErrAbortHandler {
+		requestErr = fmt.Errorf("HTTP 请求 panic: %v", recovered)
 		if !state.statusWriter.Written() {
 			state.statusWriter.ResetUncommitted()
 			if state.compressionWriter != nil {
@@ -607,6 +633,9 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	if accessLogErr != nil {
 		requestErr = errors.Join(requestErr, wrapRequestEndError("访问日志入队", accessLogErr))
 	}
+}
+
+func (h *Http) endServedRequest(endContext stdcontext.Context, state *requestServeState, boundedEnd bool, plan event.TerminalPlan) (bool, error) {
 	terminatorResponse := state.response
 	// 文件、流和提交钩子都可能在 Send 内改变最终状态，结束阶段统一使用真实传输结果。
 	if terminatorResponse != nil && state.statusWriter.Written() {
@@ -614,24 +643,20 @@ func (h *Http) finishRequest(state *requestServeState, recovered interface{}) {
 	}
 	if terminatorResponse == nil && state.req != nil {
 		terminatorResponse = context.NewResponse().ObserveTransmission(state.statusWriter.Status(), state.statusWriter.Hijacked())
-		h.rememberRequestEndState(terminatorResponse, state.req)
 	}
-	if terminatorResponse != nil {
-		var endErr error
-		if boundedEnd {
-			endErr = h.endWithContext(endContext, terminatorResponse)
-		} else {
-			endErr = h.endRequestInline(terminatorResponse)
-		}
-		requestErr = errors.Join(requestErr, endErr)
-		if endErr != nil {
-			if boundedEnd {
-				requestErr = errors.Join(requestErr, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", endErr))
-			} else {
-				requestErr = errors.Join(requestErr, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", endErr))
-			}
-		}
+	if terminatorResponse == nil {
+		return true, nil
 	}
+	owned := newRequestEndState(state.req, state.task)
+	if boundedEnd {
+		// ServeHTTP 在进入本函数前已选择实际应用，保持该宿主捕获的计划与资源归属一致。
+		if completed, err := h.endRequestContext(endContext, terminatorResponse, owned, plan); err != nil {
+			return completed, errors.Join(err, h.logHTTPErrorContext(endContext, "HTTP 请求收尾失败", err))
+		}
+	} else if err := h.endRequestInlineOwned(terminatorResponse, owned, plan); err != nil {
+		return true, errors.Join(err, h.logHTTPErrorNonBlocking("HTTP 请求收尾失败", err))
+	}
+	return true, nil
 }
 
 // ensureRouteFrozen 在启动阶段或直接 ServeHTTP 的首个请求中冻结路由，成功后仅执行原子读。
@@ -709,7 +734,11 @@ func safeCloseCompressionWriter(writer *CompressionResponseWriter) (err error) {
 			err = fmt.Errorf("关闭压缩器 panic: %v", recovered)
 		}
 	}()
-	return writer.Close()
+	err = writer.Close()
+	if writer.bodyPolicy.handledTransmissionError(err) {
+		return nil
+	}
+	return err
 }
 
 func (h *Http) writeAccessLogContext(ctx stdcontext.Context, state *requestServeState) error {
@@ -800,18 +829,25 @@ func (h *Http) runTerminators(
 	req *context.Request,
 	resp *context.Response,
 	terminators []middleware.TerminationCallback,
-) error {
-	var terminateErr error
-	for index, callback := range terminators {
-		err := invokeRequestTerminator(ctx, callback, req, resp)
-		if err != nil {
-			terminateErr = errors.Join(
-				terminateErr,
-				fmt.Errorf("第 %d 个 HTTP terminate 回调失败: %w", index+1, err),
-			)
+	next int,
+	result *error,
+) {
+	// 正常完成时只迭代一次；当前协程提前退出时，defer 接续尚未执行的回调。
+	defer func() {
+		if next < len(terminators) {
+			h.runTerminators(ctx, req, resp, terminators, next, result)
 		}
+	}()
+	for next < len(terminators) {
+		index := next
+		next++
+		cleanup.Run(result, "HTTP terminate 回调", func() error {
+			if err := invokeRequestTerminator(ctx, terminators[index], req, resp); err != nil {
+				return fmt.Errorf("第 %d 个 HTTP terminate 回调失败: %w", index+1, err)
+			}
+			return nil
+		})
 	}
-	return terminateErr
 }
 
 func invokeRequestTerminator(

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/resourceidentity"
 )
 
@@ -29,7 +30,7 @@ type containerScopeState struct {
 	lock         sync.Mutex
 	instances    map[string]scopedInstance
 	building     map[scopedBuildKey]*buildState
-	waiting      map[string]map[string]struct{}
+	waiting      buildWaitGraph
 	created      []interface{}
 	resolving    int
 	drained      chan struct{}
@@ -220,6 +221,7 @@ func (s *ContainerScope) close(ctx context.Context, done chan struct{}) {
 	state.lock.Unlock()
 
 	closed := make(map[resourceidentity.Identity]struct{}, len(instances))
+	closers := instances[:0]
 	for _, instance := range instances {
 		closer, ok := instance.(io.Closer)
 		if !ok || isNilServiceInstance(closer) {
@@ -231,7 +233,13 @@ func (s *ContainerScope) close(ctx context.Context, done chan struct{}) {
 			}
 			closed[identity] = struct{}{}
 		}
-		closeErr = errors.Join(closeErr, closeScopedServiceContext(ctx, closer))
+		closers = append(closers, closer)
+	}
+	// 沿用已确定的逆序和去重结果，先登记完整 defer 链；一个关闭器 Goexit
+	// 也会继续执行余下资源，最后才由上方的完成 defer 发布结果。
+	for index := len(closers) - 1; index >= 0; index-- {
+		closer := closers[index].(io.Closer)
+		defer cleanup.CloseContext(&closeErr, "作用域服务关闭", ctx, closer)
 	}
 }
 
@@ -253,7 +261,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 	}
 	key := scopedBuildKey{name: abstract, generation: registered.generation}
 	if active, ok := state.building[key]; ok {
-		addedNodes, err := addScopeWaitEdgesLocked(state, resolutionScope, active.node, abstract)
+		addedNodes, err := state.waiting.addEdgesLocked(resolutionScope, active.node, abstract, Scoped)
 		if err != nil {
 			state.lock.Unlock()
 			return nil, err
@@ -261,15 +269,14 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		state.lock.Unlock()
 		<-active.done
 		state.lock.Lock()
-		removeScopeWaitEdgesLocked(state, addedNodes, active.node)
+		state.waiting.removeEdgesLocked(addedNodes, active.node)
 		state.lock.Unlock()
 		return active.instance, active.err
 	}
 	state.nodeSequence++
 	active := &buildState{
-		done:       make(chan struct{}),
-		generation: registered.generation,
-		node:       fmt.Sprintf("scope:%s@%d", abstract, state.nodeSequence),
+		done: make(chan struct{}),
+		node: fmt.Sprintf("scope:%s@%d", abstract, state.nodeSequence),
 	}
 	if state.building == nil {
 		state.building = make(map[scopedBuildKey]*buildState)
@@ -280,7 +287,7 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 	global := c.sharedState()
 	frameDone := &atomic.Bool{}
 	scopedResolution := resolutionScope.pushWithDone(abstract, active.node, Scoped, frameDone)
-	var returned, constructed bool
+	returned := false
 	defer func() {
 		frameDone.Store(true)
 		if !returned {
@@ -288,16 +295,16 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		}
 		global.lock.RLock()
 		defer global.lock.RUnlock()
-		current, exists := global.bindings[abstract]
-		if err == nil && (!exists || current.generation != registered.generation || current.lifecycle != Scoped) {
-			err = bindingChangedError(abstract)
-		}
-
 		state.lock.Lock()
 		defer state.lock.Unlock()
-		// 工厂成功后所有权已经交给作用域；即使绑定失效，也必须保留到统一逆序关闭。
-		if constructed {
+		if err == nil {
+			// 成功构建的资源先由作用域接管；失效代际不再向任何解析者交付实例。
 			state.created = append(state.created, instance)
+			current, exists := global.bindings[abstract]
+			if !exists || current.generation != registered.generation || current.lifecycle != Scoped {
+				instance = nil
+				err = fmt.Errorf("binding changed while building: %s", abstract)
+			}
 		}
 		active.err = err
 		if err == nil {
@@ -311,74 +318,9 @@ func (c *Container) makeScoped(abstract string, registered binding, resolutionSc
 		close(active.done)
 	}()
 	instance, err = c.build(registered, scopedResolution, params...)
-	returned, constructed = true, err == nil
+	returned = true
 	if err != nil {
 		err = fmt.Errorf("build scoped %s failed: %w", abstract, err)
 	}
 	return instance, err
-}
-
-// addScopeWaitEdgesLocked 将当前解析链上所有未完成的作用域节点记为等待源，
-// 覆盖同作用域嵌套构建及 Factory 中转链路的环路检测。
-func addScopeWaitEdgesLocked(state *containerScopeState, scope *resolution, toNode string, toName string) ([]string, error) {
-	if scope == nil || toNode == "" {
-		return nil, nil
-	}
-	targets := make(map[string]struct{})
-	var sourceNodes []string
-	for _, frame := range scope.stack {
-		if frame.isActive() && frame.lifecycle == Scoped && frame.node != "" {
-			if _, seen := targets[frame.node]; !seen {
-				targets[frame.node] = struct{}{}
-				sourceNodes = append(sourceNodes, frame.node)
-			}
-		}
-	}
-	if len(sourceNodes) == 0 {
-		return nil, nil
-	}
-	if hitNode, found := findReachableWaitTarget(state.waiting, toNode, targets, make(map[string]bool)); found {
-		return nil, scope.circularWaitError(hitNode, toName, true)
-	}
-	if state.waiting == nil {
-		state.waiting = make(map[string]map[string]struct{})
-	}
-	added := make([]string, 0, len(sourceNodes))
-	for _, fromNode := range sourceNodes {
-		if state.waiting[fromNode] == nil {
-			state.waiting[fromNode] = make(map[string]struct{})
-		}
-		if _, exists := state.waiting[fromNode][toNode]; !exists {
-			state.waiting[fromNode][toNode] = struct{}{}
-			added = append(added, fromNode)
-		}
-	}
-	return added, nil
-}
-
-func removeScopeWaitEdgesLocked(state *containerScopeState, fromNodes []string, toNode string) {
-	for _, from := range fromNodes {
-		delete(state.waiting[from], toNode)
-		if len(state.waiting[from]) == 0 {
-			delete(state.waiting, from)
-		}
-	}
-}
-
-func closeScopedServiceContext(ctx context.Context, closer io.Closer) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("关闭作用域服务 panic: %v", recovered)
-		}
-	}()
-	if contextual, ok := closer.(interface {
-		CloseContext(context.Context) error
-	}); ok {
-		contextErr := contextual.CloseContext(ctx)
-		if ctx.Err() != nil && errors.Is(contextErr, ctx.Err()) {
-			return closer.Close()
-		}
-		return contextErr
-	}
-	return closer.Close()
 }

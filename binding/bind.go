@@ -102,7 +102,7 @@ func Bind(request *fwcontext.Request, target any, options ...validate.Option) er
 		case "form":
 			values, exists = form[item.name]
 		case "header":
-			values, exists = sources.Header[http.CanonicalHeaderKey(item.name)]
+			values, exists = sources.Header[item.name]
 		case "cookie":
 			values, exists = sources.Cookies[item.name]
 		}
@@ -292,7 +292,7 @@ func (state *bindState) assign(plan *node, target reflect.Value, raw any, path s
 		state.assign(plan.elem, target.Elem(), raw, path, depth+1)
 		return
 	}
-	if plan.binary {
+	if plan.binary && !plan.text {
 		text, ok := raw.(string)
 		if !ok {
 			state.fail(path, "type", "字节字段必须是 base64 字符串")
@@ -484,12 +484,17 @@ func (state *bindState) addViolation(plan *node, violation validate.Violation, p
 	}
 }
 
-// unknownFields 直接读取来源快照的键，避免为表单检查复制值；错误顺序仍由排序后的键确定。
+// 正常输入无需分配排序切片，只有未声明字段才按键名排序后报告。
 func unknownFields[T any](state *bindState, object map[string]T, known map[string]bool, path string) {
-	for _, key := range sortedKeys(object) {
+	var unknown []string
+	for key := range object {
 		if !known[key] {
-			state.fail(path+"."+key, "unknown", "未声明的请求字段")
+			unknown = append(unknown, key)
 		}
+	}
+	sort.Strings(unknown)
+	for _, key := range unknown {
+		state.fail(path+"."+key, "unknown", "未声明的请求字段")
 	}
 }
 func sortedKeys[T any](object map[string]T) []string {

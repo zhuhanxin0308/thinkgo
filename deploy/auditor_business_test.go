@@ -10,6 +10,9 @@ import (
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/driver/mongo"
+	"github.com/zhuhanxin0308/thinkgo/v3/db/driver/neo4j"
+	"github.com/zhuhanxin0308/thinkgo/v3/migration"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 	"github.com/zhuhanxin0308/thinkgo/v3/telemetry"
 	"go.opentelemetry.io/otel/propagation"
@@ -17,9 +20,8 @@ import (
 )
 
 type deployAuditConnection struct {
-	id       db.ConnectionID
-	rows     []map[string]interface{}
-	queryErr error
+	id      db.ConnectionID
+	pingErr error
 }
 
 func newDeployAuditConnection() *deployAuditConnection {
@@ -43,14 +45,11 @@ func (connection *deployAuditConnection) Count(context.Context, db.CountRequest)
 	return 0, errors.New("部署探针连接不支持 ORM Count")
 }
 func (connection *deployAuditConnection) Close() error { return nil }
-func (connection *deployAuditConnection) QueryContext(ctx context.Context, _ string, _ ...interface{}) ([]map[string]interface{}, error) {
+func (connection *deployAuditConnection) PingContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	return connection.rows, connection.queryErr
-}
-func (connection *deployAuditConnection) ExecuteContext(context.Context, string, ...interface{}) (int64, error) {
-	return 0, errors.New("部署探针连接不支持原生写入")
+	return connection.pingErr
 }
 
 // TestCheckContractsRejectInvalidDefinitions 验证扩展检查器名称、状态和空审计器都使用稳定失败语义。
@@ -177,23 +176,101 @@ func TestOperationalCIDRAuditRejectsMappedGlobalAndCanonicalDuplicates(t *testin
 	}
 }
 
-// TestDatabaseConnectivityChecksRealQueryShape 验证部署数据库探针要求无错误且恰好返回一行。
-func TestDatabaseConnectivityChecksRealQueryShape(t *testing.T) {
+func TestDatabaseConnectivityUsesDriverProbe(t *testing.T) {
 	app, _ := newDeployTestApp(t)
-	connection := newDeployAuditConnection()
-	app.Instance(string(framework.ServiceDB), db.NewDB(connection))
-	connection.rows = []map[string]interface{}{{"ready": int64(1)}}
-	if result := checkDatabaseConnectivity(context.Background(), app); result.Level != LevelPass {
-		t.Fatalf("单行数据库探针应通过: %#v", result)
+	connection := newDeployAuditConnection() // 有健康探针而没有原生 SQL 查询能力。
+	if err := app.Instance(string(framework.ServiceDB), db.NewDB(connection)); err != nil {
+		t.Fatal(err)
 	}
-	connection.rows = []map[string]interface{}{{"ready": int64(1)}, {"ready": int64(1)}}
-	if result := checkDatabaseConnectivity(context.Background(), app); result.Level != LevelFail {
-		t.Fatalf("多行数据库探针必须失败: %#v", result)
+	if result := checkDatabaseConnectivity(t.Context(), app); result.Level != LevelPass {
+		t.Fatal(result)
 	}
-	connection.rows = nil
-	connection.queryErr = errors.New("database unavailable")
-	if result := checkDatabaseConnectivity(context.Background(), app); result.Level != LevelFail {
-		t.Fatalf("数据库查询错误必须失败: %#v", result)
+	connection.pingErr = errors.New("probe failed")
+	if result := checkDatabaseConnectivity(t.Context(), app); result.Level != LevelFail || !strings.Contains(result.Message, "probe failed") {
+		t.Fatal(result)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if result := checkDatabaseConnectivity(ctx, app); result.Level != LevelFail || !strings.Contains(result.Message, context.Canceled.Error()) {
+		t.Fatal(result)
+	}
+}
+
+// 只嵌入 Connection（不提升 PingContext），模拟仍受支持的旧 SQL 扩展。
+type deployRawProbe struct {
+	db.Connection
+	dialect, query string
+	rows           []map[string]any
+	err            error
+}
+
+func (c *deployRawProbe) DialectName() string { return c.dialect }
+func (c *deployRawProbe) QueryContext(_ context.Context, query string, _ ...any) ([]map[string]any, error) {
+	c.query = query
+	return c.rows, c.err
+}
+func (*deployRawProbe) ExecuteContext(context.Context, string, ...any) (int64, error) {
+	panic("unexpected write")
+}
+
+type deployFailedNativeProbe struct{ *deployRawProbe }
+
+func (*deployFailedNativeProbe) PingContext(context.Context) error { return db.ErrUnsupportedFeature }
+
+func TestDeployConnectivityLegacySQLFallbackOnlyWithoutNativePinger(t *testing.T) {
+	app, _ := newDeployTestApp(t)
+	raw := &deployRawProbe{Connection: newDeployAuditConnection(), rows: []map[string]any{{"ready": 1}}}
+	if err := app.Instance(string(framework.ServiceDB), db.NewDB(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for dialect, want := range map[string]string{"custom": "SELECT 1 AS ready", "oracle": "SELECT 1 AS ready FROM DUAL"} {
+		raw.dialect = dialect
+		if r := checkDatabaseConnectivity(t.Context(), app); r.Level != LevelPass || raw.query != want {
+			t.Fatalf("%s: %v query=%q", dialect, r, raw.query)
+		}
+	}
+	raw.rows = append(raw.rows, raw.rows[0])
+	if r := checkDatabaseConnectivity(t.Context(), app); r.Level != LevelFail {
+		t.Fatal(r)
+	}
+	raw.err = errors.New("query unavailable")
+	if r := checkDatabaseConnectivity(t.Context(), app); r.Level != LevelFail || !strings.Contains(r.Message, raw.err.Error()) {
+		t.Fatal(r)
+	}
+	raw.query = ""
+	if err := app.Instance(string(framework.ServiceDB), db.NewDB(&deployFailedNativeProbe{raw})); err != nil {
+		t.Fatal(err)
+	}
+	if r := checkDatabaseConnectivity(t.Context(), app); r.Level != LevelFail || raw.query != "" {
+		t.Fatalf("native failure fell back to SQL: %v %q", r, raw.query)
+	}
+}
+
+func TestDefaultAuditorNonSQLMigrationPolicy(t *testing.T) {
+	for _, factory := range []func() db.Connection{
+		func() db.Connection { return &mongo.MongoConnection{} },
+		func() db.Connection { return &neo4j.Neo4jConnection{} },
+	} {
+		for _, registered := range []bool{false, true} {
+			app, _ := newDeployTestApp(t)
+			if err := app.Instance(string(framework.ServiceDB), db.NewDB(factory())); err != nil {
+				t.Fatal(err)
+			}
+			if registered {
+				step, err := migration.New("202612030001_add_table", strings.Repeat("a", 64), func(context.Context, migration.Executor) error { return nil }, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := app.RegisterMigration(step); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := checkMigrations(t.Context(), app)
+			report := Report{Results: []Result{result}}
+			if report.Failed(false) != registered || report.Failed(true) != registered {
+				t.Fatalf("%T registered=%t: %#v", factory(), registered, result)
+			}
+		}
 	}
 }
 

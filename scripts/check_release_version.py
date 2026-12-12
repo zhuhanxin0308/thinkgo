@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 
-NUMBER_DECLARATION_RE = re.compile(r'^[ \t]*Number[ \t]*=[ \t]*"([^"]*)"[ \t]*(?://.*)?$', re.MULTILINE)
 SEMVER_V3_NUMBER_RE = re.compile(r"^3\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 RELEASE_TAG_RE = re.compile(r"^v3\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 
@@ -17,13 +17,15 @@ def read_declared_version(version_file: Path) -> str:
     """Extract and validate the single Number constant from version/version.go."""
     if not version_file.is_file() or version_file.is_symlink():
         raise ValueError(f"version source must be a regular non-symlink file: {str(version_file)!r}")
-    content = version_file.read_text(encoding="utf-8")
-    matches = NUMBER_DECLARATION_RE.findall(content)
-    if len(matches) != 1:
-        raise ValueError(
-            f"expected exactly one Number constant in {str(version_file)!r}, found {len(matches)}"
+    # 只编译仓库自带的标准库解析器。待校验文件作为输入，不加载或执行其代码。
+    helper = Path(__file__).resolve().parent / "releaseversion" / "main.go"
+    with version_file.open("rb") as source:
+        result = subprocess.run(
+            ["go", "run", str(helper)], stdin=source, capture_output=True, check=False,
         )
-    declared = matches[0]
+    if result.returncode != 0:
+        raise ValueError(f"{str(version_file)!r}: {result.stderr.decode(errors='replace').strip()}")
+    declared = result.stdout.decode("utf-8")
     if not SEMVER_V3_NUMBER_RE.fullmatch(declared):
         raise ValueError(f"invalid v3 version Number {declared!r} in {str(version_file)!r}")
     return declared

@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -201,9 +203,7 @@ func listModulesAt(directory string) ([]moduleInfo, error) {
 }
 
 func executeGoList(commandContext context.Context, directory string) ([]byte, error) {
-	command := gotool.CommandContext(commandContext, "list", "-m", "-json", "all")
-	command.Dir = directory
-	return command.CombinedOutput()
+	return goMetadataOutput(commandContext, directory, "list", "-m", "-json", "all")
 }
 
 func listModuleGraphAt(directory string) ([]moduleGraphEdge, error) {
@@ -244,9 +244,19 @@ func listModuleGraphAt(directory string) ([]moduleGraphEdge, error) {
 }
 
 func executeGoModGraph(commandContext context.Context, directory string) ([]byte, error) {
-	command := gotool.CommandContext(commandContext, "mod", "graph")
+	return goMetadataOutput(commandContext, directory, "mod", "graph")
+}
+
+// 成功时只交付机器可读的 stdout；失败时保留退出原因和 Go 写到 stderr 的诊断。
+func goMetadataOutput(commandContext context.Context, directory string, args ...string) ([]byte, error) {
+	command := gotool.CommandContext(commandContext, args...)
 	command.Dir = directory
-	return command.CombinedOutput()
+	output, err := command.Output()
+	var failure *exec.ExitError
+	if errors.As(err, &failure) {
+		return failure.Stderr, err
+	}
+	return output, err
 }
 
 func buildBOM(moduleName, version string, modules []moduleInfo, graph []moduleGraphEdge) (bom, error) {
@@ -266,13 +276,14 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 	components := make([]component, 0, len(modules))
 	componentReferences := make(map[string]string, len(modules))
 	selectedVersions := make(map[string]string, len(modules))
-	mainModulePath := ""
+	var mainModule moduleInfo
 	for _, module := range modules {
 		if module.Main {
-			if mainModulePath != "" {
+			if mainModule.Path != "" {
 				return bom{}, errors.New("模块清单包含多个主模块")
 			}
-			mainModulePath = strings.TrimSpace(module.Path)
+			mainModule = module
+			mainModule.Path = strings.TrimSpace(module.Path)
 			continue
 		}
 		current, err := moduleComponent(module)
@@ -283,7 +294,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 		componentReferences[strings.TrimSpace(module.Path)] = current.BomRef
 		selectedVersions[strings.TrimSpace(module.Path)] = strings.TrimSpace(module.Version)
 	}
-	if mainModulePath == "" {
+	if mainModule.Path == "" {
 		return bom{}, errors.New("模块清单缺少主模块")
 	}
 	sort.Slice(components, func(left, right int) bool {
@@ -292,7 +303,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 		}
 		return components[left].PURL < components[right].PURL
 	})
-	rootReference := "pkg:golang/" + moduleName + "@" + version
+	rootReference := goPackageURL(moduleName, version)
 	dependencySets := make(map[string]map[string]struct{}, len(components)+1)
 	dependencySets[rootReference] = make(map[string]struct{})
 	for _, current := range components {
@@ -306,7 +317,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 			continue
 		}
 		parentReference := ""
-		if parentPath == mainModulePath && parentVersion == "" {
+		if parentPath == mainModule.Path && parentVersion == "" {
 			parentReference = rootReference
 		} else if selectedVersions[parentPath] == parentVersion {
 			parentReference = componentReferences[parentPath]
@@ -340,7 +351,7 @@ func buildBOMForType(moduleName, version, componentType string, modules []module
 			Name:     moduleName,
 			Version:  version,
 			PURL:     rootReference,
-			Licenses: []licenseChoice{{License: license{ID: "Apache-2.0"}}},
+			Licenses: rootModuleLicenses(mainModule),
 		}, Timestamp: time.Now().UTC().Format(time.RFC3339)},
 		Components:   components,
 		Dependencies: dependencies,
@@ -376,6 +387,23 @@ func newBOMSerialNumber() (string, error) {
 		identifier[0:4], identifier[4:6], identifier[6:8], identifier[8:10], identifier[10:16]), nil
 }
 
+// 按 ECMA-427 分别编码每段命名空间、名称和版本。冒号可直接保留，空格使用 %20。
+func goPackageURL(path, version string) string {
+	encode := func(value string) string {
+		escaped := url.QueryEscape(value)
+		return strings.ReplaceAll(strings.ReplaceAll(escaped, "+", "%20"), "%3A", ":")
+	}
+	parts := strings.Split(path, "/")
+	for index, part := range parts {
+		parts[index] = encode(part)
+	}
+	purl := "pkg:golang/" + strings.Join(parts, "/")
+	if version != "" {
+		purl += "@" + encode(version)
+	}
+	return purl
+}
+
 func moduleComponent(module moduleInfo) (component, error) {
 	originalPath := strings.TrimSpace(module.Path)
 	if originalPath == "" {
@@ -383,7 +411,7 @@ func moduleComponent(module moduleInfo) (component, error) {
 	}
 	source := module
 	properties := make([]property, 0, 4)
-	localDigest := ""
+	var localDigest localArchiveDigest
 	if module.Replace != nil {
 		if strings.TrimSpace(module.Replace.Path) == "" {
 			return component{}, fmt.Errorf("模块 %q 的替换路径为空", originalPath)
@@ -416,10 +444,7 @@ func moduleComponent(module moduleInfo) (component, error) {
 		group = path[:slash]
 		name = path[slash+1:]
 	}
-	purl := "pkg:golang/" + path
-	if version != "" {
-		purl += "@" + version
-	}
+	purl := goPackageURL(path, version)
 	if sum := strings.TrimSpace(source.Sum); sum != "" {
 		properties = append(properties, property{Name: "go.module.sum", Value: sum})
 	}
@@ -435,11 +460,19 @@ func moduleComponent(module moduleInfo) (component, error) {
 		PURL:       purl,
 		Properties: properties,
 	}
-	if localDigest != "" {
-		// 本地源码没有已发布版本；依赖图使用包含源码摘要的独立引用。
+	if localDigest.sha256 != "" {
+		// 依赖图沿用归档文件集的摘要引用，清单另行标明摘要范围。
 		result.PURL = ""
-		result.BomRef = "urn:thinkgo:go-module:" + path + ":sha256:" + localDigest
-		result.Hashes = []componentHash{{Algorithm: "SHA-256", Content: localDigest}}
+		result.BomRef = "urn:thinkgo:go-module:" + path + ":sha256:" + localDigest.sha256
+		result.Hashes = []componentHash{{Algorithm: "SHA-256", Content: localDigest.sha256}}
+		result.Properties = append(result.Properties, property{Name: "go.module.hash.scope", Value: "go-module-archive-files"})
+		if localDigest.hasOmissions {
+			// 省略项可能是版本库元数据，也可能参与构建；归档枚举不判断编译器使用了哪些输入。
+			result.Properties = append(result.Properties,
+				property{Name: "go.module.local.tree.coverage", Value: "incomplete"},
+				property{Name: "go.module.build.inputs", Value: "unverified"},
+			)
+		}
 	}
 	return result, nil
 }

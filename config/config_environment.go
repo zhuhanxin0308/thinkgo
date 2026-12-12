@@ -1,16 +1,16 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 )
 
 var (
@@ -70,13 +70,11 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 		return nil
 	}
 
+	bindings := make(map[string][]configEnvironmentBinding)
 	c.lock.RLock()
-	working := deepCopyMap(c.config)
+	collectConfigEnvironmentBindings(c.config, nil, bindings)
 	revision := c.revision
 	c.lock.RUnlock()
-	// 来源可能回读或修改本配置，不能在持有内部锁时调用，也不能自动重放有副作用的回调。
-	bindings := make(map[string][]configEnvironmentBinding)
-	collectConfigEnvironmentBindings(working, nil, bindings)
 
 	environmentNames := make([]string, 0, len(bindings))
 	for name := range bindings {
@@ -84,7 +82,12 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 	}
 	sort.Strings(environmentNames)
 
-	changed := false
+	// 解锁后只用声明类型及数字原型解释输入；原容器只在版本一致的提交锁内访问。
+	type environmentUpdate struct {
+		binding configEnvironmentBinding
+		value   any
+	}
+	var updates []environmentUpdate
 	for _, environmentName := range environmentNames {
 		lookupName := environmentName
 		raw, exists := source.Lookup(environmentName)
@@ -111,21 +114,22 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 		}
 
 		binding := candidates[0]
-		value, err := parseConfigEnvironmentValue(binding.path, raw, binding.prototype)
+		value, err := binding.parseValue(raw)
 		if err != nil {
 			return attachConfigEnvironmentName(lookupName, err)
 		}
-		binding.container[binding.key] = value
-		changed = true
+		updates = append(updates, environmentUpdate{binding, value})
 	}
 
-	if changed {
+	if len(updates) != 0 {
 		c.lock.Lock()
 		defer c.lock.Unlock()
 		if c.revision != revision {
 			return ErrConfigEnvironmentConflict
 		}
-		c.config = working
+		for _, update := range updates {
+			update.binding.container[update.binding.key] = update.value
+		}
 		c.invalidateLookupCacheLocked()
 	}
 	return nil
@@ -133,14 +137,8 @@ func (c *Config) ApplyEnvironment(source EnvironmentSource) error {
 
 // collectConfigEnvironmentBindings 绑定声明过的叶子节点；空对象作为显式动态配置节点可整体覆盖。
 func collectConfigEnvironmentBindings(current map[string]interface{}, prefix []string, bindings map[string][]configEnvironmentBinding) {
-	keys := make([]string, 0, len(current))
-	for key := range current {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	for _, key := range keys {
-		value := current[key]
+	// 查询顺序由最终环境键统一排序，持读锁收集声明时无需逐层排序。
+	for key, value := range current {
 		pathParts := appendConfigPath(prefix, key)
 		if nested, ok := value.(map[string]interface{}); ok {
 			if len(nested) == 0 && len(prefix) > 0 {
@@ -182,15 +180,16 @@ func appendConfigPath(prefix []string, key string) []string {
 	return result
 }
 
-// parseConfigEnvironmentValue 根据默认值类型解析环境文本，避免模块各自实现不一致的转换。
-func parseConfigEnvironmentValue(path, raw string, prototype interface{}) (interface{}, error) {
+// parseValue 根据配置叶子的声明类型解析环境文本。
+func (binding configEnvironmentBinding) parseValue(raw string) (interface{}, error) {
+	path, prototype := binding.path, binding.prototype
 	switch typedPrototype := prototype.(type) {
 	case string:
 		return raw, nil
 	case bool:
-		return parseConfigEnvironmentBool(path, raw)
+		return parseConfigEnvironmentBool(path, raw, "boolean")
 	case json.Number:
-		return parseConfigEnvironmentNumber(path, raw, typedPrototype)
+		return binding.parseNumber(raw, typedPrototype)
 	case nil:
 		return parseConfigEnvironmentNil(raw), nil
 	case []interface{}:
@@ -204,6 +203,14 @@ func parseConfigEnvironmentValue(path, raw string, prototype interface{}) (inter
 		return raw, nil
 	}
 	switch typeOf.Kind() {
+	case reflect.String:
+		return reflect.ValueOf(raw).Convert(typeOf).Interface(), nil
+	case reflect.Bool:
+		parsed, err := parseConfigEnvironmentBool(path, raw, typeOf.String())
+		if err != nil {
+			return nil, err
+		}
+		return reflect.ValueOf(parsed).Convert(typeOf).Interface(), nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, typeOf.Bits())
 		if err != nil {
@@ -251,18 +258,19 @@ func parseConfigEnvironmentJSONObject(path, raw string) (map[string]interface{},
 	return normalized.(map[string]interface{}), nil
 }
 
-func parseConfigEnvironmentBool(path, raw string) (bool, error) {
+func parseConfigEnvironmentBool(path, raw, expected string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "true", "1", "on":
 		return true, nil
 	case "false", "0", "off":
 		return false, nil
 	default:
-		return false, configEnvironmentTypeError(path, "boolean")
+		return false, configEnvironmentTypeError(path, expected)
 	}
 }
 
-func parseConfigEnvironmentNumber(path, raw string, prototype json.Number) (json.Number, error) {
+func (binding configEnvironmentBinding) parseNumber(raw string, prototype json.Number) (json.Number, error) {
+	path := binding.path
 	decoded, err := decodeSingleEnvironmentJSON(raw)
 	if err != nil {
 		return "", configEnvironmentTypeError(path, "number")
@@ -279,7 +287,9 @@ func parseConfigEnvironmentNumber(path, raw string, prototype json.Number) (json
 	if !validPrototype {
 		return "", configEnvironmentTypeError(path, "bounded JSON number prototype")
 	}
-	if exactPrototype.IsInt() {
+	// 采样率的整值和小数是同一种比例。核对叶名以排除包含字面点号的业务键。
+	samplingRatio := path == "telemetry.sample_ratio" && binding.key == "sample_ratio"
+	if exactPrototype.IsInt() && !samplingRatio {
 		// 覆盖成功后必须仍能由公开整数读取入口无损读取。
 		maximum := int64(^uint(0) >> 1)
 		if _, validInteger := configRationalToInt(exactValue, -maximum-1, maximum); !validInteger {
@@ -313,57 +323,19 @@ func parseConfigEnvironmentJSONArray(path, raw string) ([]interface{}, error) {
 }
 
 func parseTypedConfigEnvironmentCollection(path, raw string, targetType reflect.Type) (interface{}, error) {
-	if err := validateSingleEnvironmentJSON(raw); err != nil {
+	shape, err := decodeSingleEnvironmentJSON(raw)
+	if err != nil {
 		return nil, configEnvironmentTypeError(path, targetType.String())
 	}
 	target := reflect.New(targetType)
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target.Interface()); err != nil {
-		return nil, configEnvironmentTypeError(path, targetType.String())
-	}
-	if err := ensureJSONDecoderEOF(decoder); err != nil {
+	if err := decodeEnvironmentTarget(raw, shape, target); err != nil {
 		return nil, configEnvironmentTypeError(path, targetType.String())
 	}
 	return normalizeConfigInputValue(target.Elem().Interface(), 0, "$"+path)
 }
 
 func decodeSingleEnvironmentJSON(raw string) (interface{}, error) {
-	if err := validateSingleEnvironmentJSON(raw); err != nil {
-		return nil, err
-	}
-	decoder := json.NewDecoder(bytes.NewBufferString(raw))
-	decoder.UseNumber()
-	var decoded interface{}
-	if err := decoder.Decode(&decoded); err != nil {
-		return nil, err
-	}
-	if err := ensureJSONDecoderEOF(decoder); err != nil {
-		return nil, err
-	}
-	return decoded, nil
-}
-
-// validateSingleEnvironmentJSON 复用文件配置的成员与深度规则，避免解码先覆盖重复键而丢失歧义。
-// 使用 Number 保持大整数和超出浮点范围的合法数字；调用方负责将校验错误转换为脱敏上下文。
-func validateSingleEnvironmentJSON(raw string) error {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.UseNumber()
-	if err := validateJSONValue(decoder, 0, "$"); err != nil {
-		return err
-	}
-	return ensureJSONDecoderEOF(decoder)
-}
-
-func ensureJSONDecoderEOF(decoder *json.Decoder) error {
-	var trailing interface{}
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return errors.New("environment JSON contains trailing data")
-		}
-		return err
-	}
-	return nil
+	return configjson.ReadValue(strings.NewReader(raw))
 }
 
 func configEnvironmentTypeError(path, expected string) error {

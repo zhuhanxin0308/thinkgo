@@ -11,7 +11,7 @@ type thinkPHPStyleService struct {
 	booted     bool
 }
 
-func (service *thinkPHPStyleService) Register() {
+func (service *thinkPHPStyleService) Register(*ServiceRegistration) {
 	service.registered = service.App() != nil
 }
 
@@ -24,7 +24,7 @@ type thinkPHPStyleErrorService struct {
 	err error
 }
 
-func (service *thinkPHPStyleErrorService) Register() error {
+func (service *thinkPHPStyleErrorService) Register(*ServiceRegistration) error {
 	return service.err
 }
 

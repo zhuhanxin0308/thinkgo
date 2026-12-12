@@ -110,13 +110,13 @@ func (c *Cache) repairMissingKeyMetadataLockedContext(ctx context.Context, drive
 
 // mutateWithTagRepairContext 只让已有标签关系的键进入标签锁；
 // 普通无标签键依靠原子代际提交，避免所有 Session 和业务缓存被一个全局锁串行化。
-func (c *Cache) mutateWithTagRepairContext(ctx context.Context, driver Driver, key string, mutation func() error) error {
+func (c *Cache) mutateWithTagRepairContext(ctx context.Context, driver Driver, key string, mutation func(context.Context) error) error {
 	tags, err := c.reverseTagsLockedContext(ctx, driver, key)
 	if err != nil {
 		return err
 	}
 	if len(tags) == 0 {
-		return mutation()
+		return mutation(ctx)
 	}
 	return c.withTagMutationLockContext(ctx, driver, func(ctx context.Context) error {
 		c.state.tagMu.Lock()
@@ -124,20 +124,25 @@ func (c *Cache) mutateWithTagRepairContext(ctx context.Context, driver Driver, k
 		if err := c.repairMissingKeyMetadataLockedContext(ctx, driver, key); err != nil {
 			return err
 		}
-		return mutation()
+		return mutation(ctx)
 	})
 }
 
 // setCacheValueWithFenceContext 让无标签写入直接走单键代际，有标签键再进入元数据锁。
 func (c *Cache) setCacheValueWithFenceContext(ctx context.Context, driver Driver, key string, value interface{}, ttl time.Duration) error {
-	return c.mutateWithTagRepairContext(ctx, driver, key, func() error {
+	return c.mutateWithTagRepairContext(ctx, driver, key, func(ctx context.Context) error {
 		return c.writeFencedCacheValueContext(ctx, driver, key, value, ttl)
 	})
 }
 
 // changeCounterWithFence 在保留现有 TTL 的单键原子边界内更新计数，并拒绝跨越更新后的失效代际。
 func (c *Cache) changeCounterWithFence(driver Driver, key string, step int64, subtract bool) (value int64, resultErr error) {
-	resultErr = c.mutateWithTagRepairContext(context.Background(), driver, key, func() error {
+	ctx, end, err := c.beginEpochOperation(context.Background(), driver, true)
+	if err != nil {
+		return 0, err
+	}
+	defer end()
+	resultErr = c.mutateWithTagRepairContext(ctx, driver, key, func(ctx context.Context) error {
 		if !cacheDriverUsesFencing(driver, fenceCounter) {
 			if subtract {
 				value, resultErr = driver.Dec(key, step)
@@ -147,8 +152,8 @@ func (c *Cache) changeCounterWithFence(driver Driver, key string, step int64, su
 			return resultErr
 		}
 		committedOrigin := uint64(0)
-		generation, _, err := c.withFreshAtomicFence(context.Background(), driver, key, fenceCounter, func(generation, started, invalidation uint64) error {
-			return atomicUpdateCacheValueConditionalTTL(driver, key, func(raw interface{}, found bool) (interface{}, bool, bool, error) {
+		generation, _, err := c.withFreshAtomicFence(ctx, driver, key, fenceCounter, func(guarded context.Context, generation, started, invalidation uint64) error {
+			return atomicUpdateCacheValueConditionalTTLEpoch(guarded, driver, key, func(raw interface{}, found bool) (interface{}, bool, bool, error) {
 				decoded, found, origin, decodeErr := decodeAtomicCacheValue(raw, found, generation, started, invalidation)
 				if decodeErr != nil {
 					return nil, false, false, decodeErr
@@ -176,7 +181,7 @@ func (c *Cache) changeCounterWithFence(driver Driver, key string, step int64, su
 		if err != nil {
 			return err
 		}
-		return c.verifyAtomicFenceCommitContext(context.Background(), driver, key, generation, committedOrigin)
+		return c.verifyAtomicFenceCommitContext(ctx, driver, key, generation, committedOrigin, false)
 	})
 	return value, resultErr
 }

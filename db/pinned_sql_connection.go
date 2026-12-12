@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 // PinnedSQLConnection 表示在 callback 生命周期内固定到同一物理 SQL 会话的原生执行器。
@@ -33,7 +35,7 @@ type pinnedSQLConnection struct {
 
 // WithPinnedSQLConnection 在一个受 DB 生命周期租约保护的物理 SQL 连接上执行 callback。
 // callback 返回、panic 或上下文取消后都会先停止新操作，再安全归还或丢弃物理连接。
-func (database *DB) WithPinnedSQLConnection(ctx context.Context, callback func(PinnedSQLConnection) error) (resultErr error) {
+func (database *DB) WithPinnedSQLConnection(ctx context.Context, callback func(PinnedSQLConnection) error) error {
 	if database == nil {
 		return ErrDatabaseUnavailable
 	}
@@ -47,50 +49,40 @@ func (database *DB) WithPinnedSQLConnection(ctx context.Context, callback func(P
 	if err != nil {
 		return err
 	}
+	defer release()
 	sqlConnection, ok := connection.(*SQLConnection)
 	if !ok || sqlConnection == nil || sqlConnection.DB == nil || isNilDatabaseDependency(sqlConnection.Builder) {
-		release()
 		return fmt.Errorf("%w: 当前连接不是 SQL 连接", ErrDatabaseUnavailable)
 	}
 	handle, err := sqlConnection.DB.Conn(ctx)
 	if err != nil {
-		release()
 		return err
 	}
 	pinned := &pinnedSQLConnection{
 		database:   database,
 		connection: sqlConnection,
 		handle:     handle,
-		dialect:    normalizePinnedDialect(sqlConnection.Builder.DialectName()),
 	}
-	defer release()
 
-	callbackReturned := false
-	defer func() {
-		recovered := recover()
-		// 清理必须属于拥有连接的栈帧；Goexit 不会返回到回调之后的普通语句。
-		if recovered != nil || !callbackReturned {
-			pinned.Invalidate()
+	resultErr := cleanup.Call(func() error {
+		// 方言由可扩展构建器提供，从首次调用起保护已经取得的物理会话。
+		pinned.dialect = normalizePinnedDialect(sqlConnection.Builder.DialectName())
+		err := callback(pinned)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
+		}
+		return err
+	}, func(panicked bool) {
+		pinned.Invalidate()
+		if cleanupErr := pinned.finish(); cleanupErr != nil {
 			operation := "pinned_cleanup_after_callback_exit"
-			if recovered != nil {
+			if panicked {
 				operation = "pinned_cleanup_after_panic"
 			}
-			if cleanupErr := pinned.finish(); cleanupErr != nil {
-				_ = database.reportError(operation, cleanupErr, nil)
-			}
-			if recovered != nil {
-				panic(recovered)
-			}
-			return
+			_ = database.reportError(operation, cleanupErr, nil)
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			resultErr = errors.Join(resultErr, ctxErr)
-		}
-		resultErr = errors.Join(resultErr, pinned.finish())
-	}()
-	resultErr = callback(pinned)
-	callbackReturned = true
-	return resultErr
+	})
+	return errors.Join(resultErr, pinned.finish())
 }
 
 func normalizePinnedDialect(dialect string) string {
@@ -150,7 +142,8 @@ func (connection *pinnedSQLConnection) QueryContext(ctx context.Context, rawSQL 
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: pinned 查询上下文不能为空", ErrInvalidQuery)
 	}
-	if err := validateRawStatement(rawSQL, len(args), connection.DialectName()); err != nil {
+	dialect := connection.DialectName()
+	if err := validateRawStatement(rawSQL, len(args), dialect); err != nil {
 		return nil, err
 	}
 	if err := validateBindParameterBudget(connection.connection.Builder, len(args)); err != nil {
@@ -160,7 +153,7 @@ func (connection *pinnedSQLConnection) QueryContext(ctx context.Context, rawSQL 
 	if err != nil {
 		return nil, err
 	}
-	return scanSQLRows(rows, connection.connection.Builder, connection.connection.Location())
+	return scanSQLRows(rows, dialect, connection.connection.Location())
 }
 
 func (connection *pinnedSQLConnection) ExecuteContext(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
@@ -181,10 +174,10 @@ func (connection *pinnedSQLConnection) ExecuteContext(ctx context.Context, rawSQ
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	return sqlRowsAffected(result)
 }
 
-func (connection *pinnedSQLConnection) TransactionContext(ctx context.Context, callback func(ContextualRawQueryable) error) (resultErr error) {
+func (connection *pinnedSQLConnection) TransactionContext(ctx context.Context, callback func(ContextualRawQueryable) error) error {
 	if ctx == nil || callback == nil {
 		return fmt.Errorf("%w: pinned 事务上下文和回调不能为空", ErrInvalidTransaction)
 	}
@@ -192,40 +185,31 @@ func (connection *pinnedSQLConnection) TransactionContext(ctx context.Context, c
 		return err
 	}
 	defer connection.endOperation()
-	handle, err := connection.handle.BeginTx(ctx, nil)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	transaction := &pinnedSQLTransaction{handle: handle, connection: connection.connection, owner: connection}
-	callbackReturned := false
-	defer func() {
-		recovered := recover()
-		if recovered != nil || !callbackReturned {
-			transaction.close()
+	tx := &Tx{db: connection.database, connection: connection.connection, managedByClosure: true}
+	if err := tx.begin(ctx, nil, connection.handle.BeginTx); err != nil {
+		return err
+	}
+	transaction := &pinnedSQLTransaction{tx: tx, owner: connection}
+	return cleanup.Call(func() error {
+		if callbackErr := callback(transaction); callbackErr != nil {
+			return errors.Join(callbackErr, tx.rollbackAfterCallback(), ctx.Err())
+		}
+		if ownerErr := connection.usable(); ownerErr != nil {
+			return errors.Join(ownerErr, tx.rollbackAfterCallback(), ctx.Err())
+		}
+		return tx.commitAfterCallback()
+	}, func(panicked bool) {
+		if rollbackErr := tx.rollbackAfterCallback(); rollbackErr != nil && !errors.Is(rollbackErr, ErrTransactionDone) {
 			operation := "pinned_rollback_after_callback_exit"
-			if recovered != nil {
+			if panicked {
 				operation = "pinned_rollback_after_panic"
 			}
-			if rollbackErr := handle.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-				_ = connection.database.reportError(operation, rollbackErr, nil)
-			}
+			_ = connection.database.reportError(operation, rollbackErr, nil)
 		}
-		if recovered != nil {
-			panic(recovered)
-		}
-	}()
-	callbackErr := callback(transaction)
-	callbackReturned = true
-	if callbackErr != nil {
-		transaction.close()
-		return errors.Join(callbackErr, handle.Rollback())
-	}
-	if ownerErr := connection.usable(); ownerErr != nil {
-		transaction.close()
-		return errors.Join(ownerErr, handle.Rollback())
-	}
-	transaction.close()
-	return handle.Commit()
+	})
 }
 
 func (connection *pinnedSQLConnection) finish() error {
@@ -257,40 +241,18 @@ func (connection *pinnedSQLConnection) finish() error {
 }
 
 type pinnedSQLTransaction struct {
-	handle     *sql.Tx
-	connection *SQLConnection
-	owner      *pinnedSQLConnection
-	closed     sync.Once
-	done       bool
-	stateMu    sync.RWMutex
-}
-
-func (transaction *pinnedSQLTransaction) close() {
-	if transaction == nil {
-		return
-	}
-	transaction.closed.Do(func() {
-		transaction.stateMu.Lock()
-		transaction.done = true
-		transaction.stateMu.Unlock()
-	})
+	tx    *Tx
+	owner *pinnedSQLConnection
 }
 
 func (transaction *pinnedSQLTransaction) active() error {
-	if transaction == nil || transaction.handle == nil || transaction.connection == nil {
+	if transaction == nil || transaction.tx == nil {
 		return ErrDatabaseUnavailable
 	}
-	transaction.stateMu.RLock()
-	defer transaction.stateMu.RUnlock()
-	if transaction.done {
-		return ErrTransactionDone
+	if err := transaction.tx.active(); err != nil {
+		return err
 	}
-	if transaction.owner != nil {
-		if err := transaction.owner.usable(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return transaction.owner.usable()
 }
 
 func (transaction *pinnedSQLTransaction) QueryContext(ctx context.Context, rawSQL string, args ...interface{}) ([]map[string]interface{}, error) {
@@ -300,17 +262,7 @@ func (transaction *pinnedSQLTransaction) QueryContext(ctx context.Context, rawSQ
 	if err := transaction.active(); err != nil {
 		return nil, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(transaction.connection.Builder)); err != nil {
-		return nil, err
-	}
-	if err := validateBindParameterBudget(transaction.connection.Builder, len(args)); err != nil {
-		return nil, err
-	}
-	rows, err := transaction.handle.QueryContext(ctx, transaction.connection.Builder.Rebind(rawSQL), args...)
-	if err != nil {
-		return nil, err
-	}
-	return scanSQLRows(rows, transaction.connection.Builder, transaction.connection.Location())
+	return transaction.tx.QueryContext(ctx, rawSQL, args...)
 }
 
 func (transaction *pinnedSQLTransaction) ExecuteContext(ctx context.Context, rawSQL string, args ...interface{}) (int64, error) {
@@ -320,15 +272,5 @@ func (transaction *pinnedSQLTransaction) ExecuteContext(ctx context.Context, raw
 	if err := transaction.active(); err != nil {
 		return 0, err
 	}
-	if err := validateRawStatement(rawSQL, len(args), sqlBuilderDialect(transaction.connection.Builder)); err != nil {
-		return 0, err
-	}
-	if err := validateBindParameterBudget(transaction.connection.Builder, len(args)); err != nil {
-		return 0, err
-	}
-	result, err := transaction.handle.ExecContext(ctx, transaction.connection.Builder.Rebind(rawSQL), args...)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	return transaction.tx.ExecuteContext(ctx, rawSQL, args...)
 }

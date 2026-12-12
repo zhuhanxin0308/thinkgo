@@ -43,16 +43,30 @@ func TestAuditFailedCheckReleasesSlotBeforeReturn(t *testing.T) {
 
 func TestAuditCheckGoexitReleasesSlot(t *testing.T) {
 	registry := NewRegistry()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := registry.runCheckWithinBudget(func(context.Context) error {
 		runtime.Goexit()
 		return nil
 	}, ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("check without a result must time out, got %v", err)
+	if !errors.Is(err, ErrCheckAborted) {
+		t.Fatalf("check without a result must report its exit, got %v", err)
 	}
 	if got := len(registry.executionSlots()); got != 0 {
 		t.Fatalf("Goexit retained %d slots", got)
+	}
+}
+
+func TestReadinessContinuesAfterCheckExits(t *testing.T) {
+	r := NewRegistry()
+	if err := r.Register("a.exit", func(context.Context) error { runtime.Goexit(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register("b.next", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	report := r.Readiness(t.Context())
+	if report.Healthy() || !errors.Is(report.Checks["a.exit"].Error, ErrCheckAborted) || report.Checks["b.next"].Status != StatusOK {
+		t.Fatalf("unexpected readiness: %#v", report)
 	}
 }

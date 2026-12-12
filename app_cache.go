@@ -90,7 +90,7 @@ func createAppCache(app *App, rawConfig map[string]interface{}) (*cache.Cache, e
 	manager := cache.NewCache(nil, drivers[defaultStore])
 	optionsByName := make(map[string]cache.StoreOptions, len(specs))
 	for _, spec := range specs {
-		optionsByName[spec.name] = cache.StoreOptions{Expire: spec.expire, TagPrefix: spec.tagPrefix}
+		optionsByName[spec.name] = cache.StoreOptions{Expire: spec.expire}
 	}
 	if err = manager.ConfigureStore("default", optionsByName[defaultStore]); err != nil {
 		return nil, errors.Join(fmt.Errorf("配置默认缓存 store %q 失败: %w", defaultStore, err), manager.Close())
@@ -287,7 +287,7 @@ func parseAppCacheStore(resolvePath func(string) (string, error), name string, s
 		if err := rejectUnknownCacheStoreFields(
 			name,
 			storeConfig,
-			"type", "host", "port", "password", "select", "timeout_ms", "prefix", "expire", "tag_prefix", "serialize", "allow_flush_db",
+			"type", "host", "port", "password", "select", "timeout_ms", "prefix", "expire", "tag_prefix", "serialize", "allow_flush_db", "key_layout",
 			"tls_enable", "tls_server_name", "tls_insecure_skip_verify",
 		); err != nil {
 			return appCacheStoreSpec{}, err

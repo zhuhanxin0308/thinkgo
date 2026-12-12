@@ -16,6 +16,8 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpheader"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpwriter"
 )
 
 const maxIdleCompressionWritersPerPool = 64
@@ -58,6 +60,7 @@ func (p *compressionWriterPool) Get() *pooledCompressionWriter {
 
 	lastIndex := len(p.writers) - 1
 	writer := p.writers[lastIndex]
+	p.writers[lastIndex] = nil
 	p.writers = p.writers[:lastIndex]
 	return writer
 }
@@ -125,6 +128,7 @@ type CompressionResponseWriter struct {
 	io.Writer
 	http.ResponseWriter
 	encoding       string
+	encoded        bool
 	minSize        int
 	levels         map[string]int
 	headerSet      bool
@@ -135,13 +139,16 @@ type CompressionResponseWriter struct {
 	pooledWriter   *pooledCompressionWriter
 	compressionErr error
 	bodyPolicy     *statusTrackingResponseWriter
+	inner          *CompressionResponseWriter
 	rawHead        bool
 	identityDenied bool
 	encodingPrefs  acceptEncodingPreferences
 	rejected       bool
 }
 
-// NewCompressionResponseWriter 创建新的压缩响应写入器。
+// NewCompressionResponseWriter 创建按需压缩写入器。嵌套时由最接近传输的压缩器协商编码。
+// 需要协调框架提交钩子和物理提交状态的包装器，应通过 Unwrap 或 FrameworkResponseWriter 公开下层。
+// 独立 net/http 服务须保留底层写截止时间能力以中止网络传输。调用方应检查 Write、FlushError 和 Close 的错误。
 func NewCompressionResponseWriter(w http.ResponseWriter, r *http.Request, minSize int, levels map[string]int) *CompressionResponseWriter {
 	return newCompressionResponseWriter(w, r, minSize, levels, true)
 }
@@ -193,12 +200,16 @@ func newCompressionResponseWriter(w http.ResponseWriter, r *http.Request, minSiz
 		statusCode:     http.StatusOK,
 		rawHead:        r != nil && r.Method == http.MethodHead,
 	}
+	writer.inner, writer.bodyPolicy = compressionBoundary(w)
 	addVaryHeader(writer.Header(), "Accept-Encoding")
 	return writer
 }
 
 // WriteHeader 先缓存状态码，等待拿到响应体大小后再决定是否压缩。
 func (w *CompressionResponseWriter) WriteHeader(code int) {
+	if w.commitInProgress() {
+		return
+	}
 	if isInterimHTTPStatus(code) {
 		if w.closed || w.headerSet || w.wroteHeader {
 			return
@@ -215,25 +226,25 @@ func (w *CompressionResponseWriter) WriteHeader(code int) {
 
 // Write 在满足阈值前先缓冲，小响应直接透传，避免压缩收益为负。
 func (w *CompressionResponseWriter) Write(b []byte) (int, error) {
-	if w.closed {
-		return 0, io.ErrClosedPipe
+	if err := w.checkWritable(); err != nil {
+		return 0, err
 	}
 	// 首次 Write 即确定逻辑状态码，包括空写入；物理提交仍可延迟到阈值或 Flush。
 	if !w.headerSet {
 		w.WriteHeader(http.StatusOK)
 	}
 	w.ensureContentType(b)
-	if w.bodyPolicy != nil && w.BodySuppressed() {
+	if w.inner == nil && w.bodyPolicy != nil && w.BodySuppressed() {
 		// HEAD 无需等待压缩阈值；提交钩子失败必须在本次 Write 返回。
 		w.buffer.Reset()
-		w.startPlainWriter()
+		w.startWriter(false)
 		if err := w.bodyPolicy.CommitError(); err != nil {
 			return 0, err
 		}
 		return len(b), nil
 	}
 	if w.wroteHeader {
-		return w.Writer.Write(b)
+		return w.writeBody(b)
 	}
 
 	// 阈值前统一暂存，即使内容类型无需压缩，也为尚未 Flush 的流式响应保留异常回滚能力。
@@ -241,21 +252,12 @@ func (w *CompressionResponseWriter) Write(b []byte) (int, error) {
 		return w.buffer.Write(b)
 	}
 
-	if w.shouldBypassCompression() {
-		w.startPlainWriter()
-		if err := w.flushBufferedBody(); err != nil {
-			return 0, err
-		}
-		return w.Writer.Write(b)
-	}
-
-	if err := w.startCompressedWriter(); err != nil {
-		return 0, err
-	}
+	w.startWriter(false)
 	if err := w.flushBufferedBody(); err != nil {
+		w.recordBodyError(err)
 		return 0, err
 	}
-	return w.Writer.Write(b)
+	return w.writeBody(b)
 }
 
 func (w *CompressionResponseWriter) ensureContentType(current []byte) {
@@ -283,34 +285,53 @@ func (w *CompressionResponseWriter) ensureContentType(current []byte) {
 
 // Close 在请求结束时补写尚未刷出的缓冲区，并关闭压缩器。
 func (w *CompressionResponseWriter) Close() error {
+	if w.commitInProgress() {
+		return ErrResponseBoundaryCrossed
+	}
+	if err := w.checkLateDigest(); err != nil {
+		return err
+	}
+	if w.rejected {
+		// 业务可在首个 Write/Flush 后补写尾部，拒绝终态必须再次清除原表示验证信息。
+		httpheader.RemoveRepresentationValidators(w.Header())
+	}
 	if w.closed {
 		return w.compressionErr
 	}
 	w.closed = true
-	var closeErr error
-	if !w.wroteHeader {
-		if w.shouldBypassCompression() || w.allowSmallPlainResponse() {
-			w.startPlainWriter()
-		} else {
-			if err := w.startCompressedWriter(); err != nil {
-				closeErr = errors.Join(closeErr, err)
-			}
+	if w.hasForeignEncoding() {
+		if w.buffer.Len() > 0 {
+			w.buffer.Reset()
+			w.compressionErr = errors.Join(w.compressionErr, httpwriter.RefuseWrite(ErrResponseBoundaryCrossed))
 		}
-		if err := w.flushBufferedBody(); err != nil {
-			closeErr = errors.Join(closeErr, err)
+		return w.compressionErr
+	}
+	if !w.wroteHeader {
+		w.startWriter(true)
+		err := w.flushBufferedBody()
+		if httpwriter.IsOnlyWriteRefusal(err) {
+			// 缓冲写入曾向调用方返回成功，只有 Close 能交付实际提交时才得到的拒写原因。
+			w.compressionErr = errors.Join(w.compressionErr, err)
+		} else {
+			w.recordBodyError(err)
 		}
 	}
-
 	if w.pooledWriter != nil {
-		closeErr = errors.Join(closeErr, w.pooledWriter.Close())
+		w.recordBodyError(w.pooledWriter.Close())
 		w.pooledWriter = nil
 	}
-	return errors.Join(w.compressionErr, closeErr)
+	return w.compressionErr
 }
 
 // Abort 丢弃失败响应的剩余内容并释放压缩器，绝不向客户端补写成功尾部。
 func (w *CompressionResponseWriter) Abort() {
-	if w == nil || w.closed {
+	if w == nil || w.commitInProgress() {
+		return
+	}
+	if w.rejected {
+		httpheader.RemoveRepresentationValidators(w.Header())
+	}
+	if w.closed {
 		return
 	}
 	w.closed = true
@@ -325,7 +346,7 @@ func (w *CompressionResponseWriter) Abort() {
 
 // ResetUncommitted 丢弃尚未提交的业务缓冲和响应头，并同步重置底层未提交写入器的钩子与头状态，供统一异常处理安全重写响应。
 func (w *CompressionResponseWriter) ResetUncommitted() bool {
-	if w == nil || w.closed || w.wroteHeader {
+	if w == nil || w.closed || w.commitInProgress() || w.wroteHeader && w.inner == nil {
 		return false
 	}
 	if !resetUnderlyingUncommitted(w.ResponseWriter) {
@@ -333,41 +354,30 @@ func (w *CompressionResponseWriter) ResetUncommitted() bool {
 	}
 	w.buffer.Reset()
 	w.headerSet = false
+	w.wroteHeader = false
 	w.statusCode = http.StatusOK
 	w.Writer = nil
 	w.compressionErr = nil
 	w.rejected = false
-	for key := range w.Header() {
-		w.Header().Del(key)
-	}
+	clear(w.Header())
 	addVaryHeader(w.Header(), "Accept-Encoding")
 	return true
 }
 
 func resetUnderlyingUncommitted(writer http.ResponseWriter) bool {
-	for current := writer; current != nil; {
-		if resetter, ok := current.(interface{ ResetUncommitted() bool }); ok {
-			return resetter.ResetUncommitted()
+	for range maxWriterObservationLayers {
+		switch current := writer.(type) {
+		case interface{ ResetUncommitted() bool }:
+			return current.ResetUncommitted()
+		case interface{ FrameworkResponseWriter() http.ResponseWriter }:
+			writer = current.FrameworkResponseWriter()
+		case interface{ Unwrap() http.ResponseWriter }:
+			writer = current.Unwrap()
+		default:
+			return true
 		}
-		if bridge, ok := current.(interface{ FrameworkResponseWriter() http.ResponseWriter }); ok {
-			next := bridge.FrameworkResponseWriter()
-			if next == current {
-				break
-			}
-			current = next
-			continue
-		}
-		unwrapper, ok := current.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		next := unwrapper.Unwrap()
-		if next == current {
-			break
-		}
-		current = next
 	}
-	return true
+	return false
 }
 
 func (w *CompressionResponseWriter) hasStarted() bool {
@@ -380,45 +390,83 @@ func (w *CompressionResponseWriter) Flush() {
 	_ = w.flushResponse()
 }
 
+// FlushError 同时返回压缩及底层刷新错误，供标准控制器和直接调用者使用。
+func (w *CompressionResponseWriter) FlushError() error { return w.flushResponse() }
+
 // flushResponse 保留压缩错误，供自适应 facade 的 FlushError 返回给 ResponseController。
 func (w *CompressionResponseWriter) flushResponse() error {
-	if w.closed {
-		return errors.Join(io.ErrClosedPipe, w.compressionErr)
+	if err := w.checkWritable(); err != nil {
+		return err
 	}
+	var bodyErr error
 	if !w.wroteHeader {
-		if w.shouldBypassCompression() || w.allowSmallPlainResponse() {
-			w.startPlainWriter()
-			if err := w.flushBufferedBody(); err != nil {
-				w.compressionErr = errors.Join(w.compressionErr, err)
-			}
-		} else if err := w.startCompressedWriter(); err == nil {
-			if err = w.flushBufferedBody(); err != nil {
-				w.compressionErr = errors.Join(w.compressionErr, err)
-			}
-		} else {
-			w.compressionErr = errors.Join(w.compressionErr, err)
-		}
+		w.startWriter(true)
+		bodyErr = w.flushBufferedBody()
+		w.recordBodyError(bodyErr)
 	}
-
 	if w.pooledWriter != nil {
-		if err := w.pooledWriter.Flush(); err != nil {
-			w.compressionErr = errors.Join(w.compressionErr, err)
-		}
+		err := w.pooledWriter.Flush()
+		w.recordBodyError(err)
+		bodyErr = errors.Join(bodyErr, err)
 	}
-	// 压缩器只负责把数据推到 ResponseWriter，还必须继续刷新网络层缓冲。
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	// 包装器可以自定义刷新。已送达的替代响应同步报告，真实传输失败继续保留到关闭。
+	flushErr := httpwriter.Flush(w.ResponseWriter)
+	if httpwriter.IsOnlyUnsupported(flushErr) {
+		flushErr = nil
 	}
-	if w.bodyPolicy != nil && w.BodySuppressed() {
-		// HEAD 首次刷新也可能才执行提交钩子，应在本次刷新中返回错误。
-		return errors.Join(w.compressionErr, w.bodyPolicy.CommitError())
+	if flushErr != nil && !httpwriter.IsHandledCommit(flushErr, true) {
+		w.recordTransportError(flushErr)
 	}
-	return w.compressionErr
+	var commitErr error
+	if w.bodyPolicy != nil {
+		commitErr = w.bodyPolicy.CommitError()
+	} else if bodyErr == nil && flushErr == nil {
+		commitErr = commitErrorThrough(w.ResponseWriter)
+	}
+	return errors.Join(bodyErr, flushErr, commitErr, w.compressionErr)
 }
 
-// shouldBypassCompression 判断当前响应是否应该跳过压缩。
-func (w *CompressionResponseWriter) shouldBypassCompression() bool {
-	return w.BodySuppressed() || w.shouldBypassRepresentation(w.statusCode, w.Header().Get("Content-Type"))
+// startWriter 在首次物理提交时选择编码；钩子可能刚为原表示添加摘要或声明尾字段。
+func (w *CompressionResponseWriter) startWriter(allowSmallPlain bool) {
+	if w.wroteHeader {
+		return
+	}
+	if w.inner != nil {
+		// 嵌套包装只传递原字节，由掌握物理提交的内层统一协商并运行提交钩子。
+		w.commitHeader(w.ResponseWriter)
+		return
+	}
+	tracker := w.bodyPolicy
+	if tracker != nil && tracker.Written() {
+		// 新安装的公开包装器只能延续已发送响应的编码和状态。
+		w.statusCode = tracker.Status()
+		w.Writer = w.ResponseWriter
+		w.wroteHeader = true
+		if tracker.transportErr != nil {
+			w.compressionErr = errors.Join(w.compressionErr, tracker.transportErr)
+		}
+		return
+	}
+	if tracker != nil && tracker.prepareFinal() != nil {
+		// 底层按钩子错误提交失败响应，后续写入也由它返回同一错误。
+		w.buffer.Reset()
+		w.commitHeader(w.ResponseWriter)
+		if tracker.transportErr != nil {
+			w.compressionErr = errors.Join(w.compressionErr, tracker.transportErr)
+		}
+		return
+	}
+	addVaryHeader(w.Header(), "Accept-Encoding")
+	if w.rawHead || tracker != nil && tracker.BodySuppressed() {
+		w.commitHeader(w.ResponseWriter)
+		return
+	}
+	if w.shouldBypassRepresentation(w.statusCode, w.Header().Get("Content-Type")) ||
+		(allowSmallPlain && w.allowSmallPlainResponse()) {
+		w.startPlainWriter()
+		return
+	}
+	w.startCompressedWriter()
 }
 
 // BodySuppressed 与最终状态写入器使用相同的 HEAD 判定。
@@ -428,6 +476,9 @@ func (w *CompressionResponseWriter) BodySuppressed() bool {
 
 // CanReportHeadLength 判断等价 GET 是否会原样发送已知长度的表示。
 func (w *CompressionResponseWriter) CanReportHeadLength(status int, size int64, sample []byte) bool {
+	if w.inner != nil {
+		return w.inner.CanReportHeadLength(status, size, sample)
+	}
 	if w.responseCodingRejected() {
 		return false
 	}
@@ -448,7 +499,7 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 	if w.encoding == "" {
 		return true
 	}
-	for _, line := range w.Header().Values("Content-Encoding") {
+	for line := range responseFieldValues(w.Header(), "Content-Encoding") {
 		if strings.TrimSpace(line) != "" {
 			return true
 		}
@@ -464,14 +515,9 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 			return true
 		}
 	}
-	// 强 ETag 标识具体表示的字节。透明压缩层不能复用 identity 的强
-	// 标签，也不能只改 200 标签而让处理器仍按原标签生成 304。
-	// 保留带强标签的原表示，弱标签仍允许语义等价的内容编码。
-	for _, value := range w.Header().Values("ETag") {
-		value = strings.TrimSpace(value)
-		if value != "" && !strings.HasPrefix(value, "W/") {
-			return true
-		}
+	// 强标签与摘要都依赖原表示字节，只有保留原实体才能继续使用业务提供的验证信息。
+	if httpheader.RequiresOriginalRepresentation(w.Header()) {
+		return true
 	}
 
 	contentType = strings.ToLower(contentType)
@@ -486,27 +532,33 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 
 // startPlainWriter 切换到普通写出模式。
 func (w *CompressionResponseWriter) startPlainWriter() {
-	if w.wroteHeader {
-		return
-	}
 	if w.statusCode >= http.StatusOK && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusResetContent && w.statusCode != http.StatusNotModified &&
-		!w.BodySuppressed() && w.responseCodingRejected() {
+		w.responseCodingRejected() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
-		for _, name := range []string{"Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "ETag", "Last-Modified", "Trailer"} {
-			w.Header().Del(name)
+		for name := range w.Header() {
+			switch http.CanonicalHeaderKey(name) {
+			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer":
+				delete(w.Header(), name)
+			}
 		}
+		httpheader.RemoveRepresentationValidators(w.Header())
 		w.Header().Set("Content-Length", "0")
 		w.statusCode = http.StatusNotAcceptable
 		w.rejected = true
-		w.Writer = io.Discard
+		if w.bodyPolicy != nil {
+			w.bodyPolicy.representation = w
+		}
 		w.buffer.Reset()
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		w.wroteHeader = true
+		w.commitHeader(io.Discard)
 		return
 	}
 
+	w.commitHeader(w.ResponseWriter)
+}
+
+func (w *CompressionResponseWriter) commitHeader(body io.Writer) {
 	w.ResponseWriter.WriteHeader(w.statusCode)
-	w.Writer = w.ResponseWriter
+	w.Writer = body
 	w.wroteHeader = true
 }
 
@@ -516,7 +568,7 @@ func (w *CompressionResponseWriter) responseCodingRejected() bool {
 		return false
 	}
 	encoded := false
-	for _, line := range w.Header().Values("Content-Encoding") {
+	for line := range responseFieldValues(w.Header(), "Content-Encoding") {
 		for item := range strings.SplitSeq(line, ",") {
 			coding := strings.ToLower(strings.TrimSpace(item))
 			if coding == "" || coding == "identity" {
@@ -533,6 +585,9 @@ func (w *CompressionResponseWriter) responseCodingRejected() bool {
 
 // NegotiationError 返回已完成的 406 拒绝原因；它不属于 Write/Flush/Close 的传输错误。
 func (w *CompressionResponseWriter) NegotiationError() error {
+	if w != nil && w.inner != nil {
+		return w.inner.NegotiationError()
+	}
 	if w != nil && w.rejected {
 		return ErrContentEncodingNotAcceptable
 	}
@@ -545,11 +600,7 @@ func (w *CompressionResponseWriter) allowSmallPlainResponse() bool {
 }
 
 // startCompressedWriter 初始化压缩器并写入压缩响应头。
-func (w *CompressionResponseWriter) startCompressedWriter() error {
-	if w.wroteHeader {
-		return nil
-	}
-
+func (w *CompressionResponseWriter) startCompressedWriter() {
 	var (
 		compressor *pooledCompressionWriter
 		err        error
@@ -594,23 +645,23 @@ func (w *CompressionResponseWriter) startCompressedWriter() error {
 		compressor, err = getPooledCompressionWriter(w.encoding, level, w.ResponseWriter)
 	default:
 		w.startPlainWriter()
-		return nil
+		return
 	}
 
 	if err != nil {
 		w.compressionErr = errors.Join(w.compressionErr, err)
 		w.startPlainWriter()
-		return nil
+		return
 	}
 
 	w.Header().Del("Content-Length")
 	w.Header().Set("Content-Encoding", w.encoding)
-	addVaryHeader(w.Header(), "Accept-Encoding")
-	w.ResponseWriter.WriteHeader(w.statusCode)
-	w.Writer = compressor
+	w.commitHeader(compressor)
 	w.pooledWriter = compressor
-	w.wroteHeader = true
-	return nil
+	w.encoded = true
+	if w.bodyPolicy != nil && !w.bodyPolicy.aborted {
+		w.bodyPolicy.representation = w
+	}
 }
 
 // flushBufferedBody 把阈值判断阶段暂存的响应体刷到最终写入器。
@@ -618,15 +669,14 @@ func (w *CompressionResponseWriter) flushBufferedBody() error {
 	if w.buffer.Len() == 0 {
 		return nil
 	}
-	if _, err := w.Writer.Write(w.buffer.Bytes()); err != nil {
-		return err
-	}
+	_, err := checkedBodyWriter{w.Writer}.Write(w.buffer.Bytes())
 	w.buffer.Reset()
-	return nil
+	return err
 }
 
 // getPooledCompressionWriter 根据编码与级别借出已初始化的压缩器。
 func getPooledCompressionWriter(encoding string, level int, target io.Writer, options ...zstd.EOption) (*pooledCompressionWriter, error) {
+	target = checkedBodyWriter{target}
 	key := compressionPoolKey{
 		encoding: encoding,
 		level:    level,
@@ -726,6 +776,9 @@ func (w *CompressionResponseWriter) Status() int {
 	}
 	if w.headerSet && !w.wroteHeader {
 		return w.statusCode
+	}
+	if w.inner != nil {
+		return w.inner.Status()
 	}
 	if provider, ok := w.ResponseWriter.(interface{ Status() int }); ok {
 		return provider.Status()

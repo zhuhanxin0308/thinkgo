@@ -1,6 +1,36 @@
 package context
 
-import "reflect"
+import (
+	"reflect"
+	"slices"
+)
+
+// cloneParsedObject 只用于严格 JSON 或表单解析器产生的无环树。
+// WithPost 可传入命名容器、循环引用等任意值，仍须走通用快照逻辑。
+func cloneParsedObject(object map[string]any) map[string]any {
+	result := make(map[string]any, len(object))
+	for key, value := range object {
+		result[key] = cloneParsedValue(value)
+	}
+	return result
+}
+
+func cloneParsedValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneParsedObject(v)
+	case []any:
+		result := make([]any, len(v))
+		for i, item := range v {
+			result[i] = cloneParsedValue(item)
+		}
+		return result
+	case []string:
+		return slices.Clone(v)
+	default:
+		return value
+	}
+}
 
 // requestCloneVisit 标识容器视图，长度避免把共享起点的不同切片误认为同一值。
 type requestCloneVisit struct {

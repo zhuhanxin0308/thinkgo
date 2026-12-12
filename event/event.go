@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 const maxEventNameBytes = 256
@@ -359,7 +361,7 @@ func (d *Dispatcher) RegisterTransactionWithCommitGuard(
 func (d *Dispatcher) registerTransaction(
 	register func(*Dispatcher) error,
 	guard func() (release func(), err error),
-) (err error) {
+) error {
 	if d == nil {
 		return fmt.Errorf("%w: 调度器不能为空", ErrInvalidSubscriber)
 	}
@@ -369,28 +371,22 @@ func (d *Dispatcher) registerTransaction(
 	d.subscriptionLock.Lock()
 	defer d.subscriptionLock.Unlock()
 	staged := d.cloneForSubscription()
-	var release func()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: RegisterTransaction: %v", ErrEventCallbackPanic, recovered)
-		}
-	}()
-	defer func() {
-		if release != nil {
-			release()
-		}
-	}()
-	if err = register(staged); err != nil {
-		return err
-	}
-	if guard != nil {
-		release, err = guard()
-		if err != nil {
+	return callEventCallback("RegisterTransaction", func() error {
+		if err := register(staged); err != nil {
 			return err
 		}
-	}
-	d.commitSubscription(staged)
-	return nil
+		if guard != nil {
+			release, err := guard()
+			if release != nil {
+				defer release()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		d.commitSubscription(staged)
+		return nil
+	})
 }
 
 // Subscribe 以独立事务注册订阅者；回调失败或 panic 时只丢弃本次暂存变更。
@@ -403,7 +399,7 @@ func (d *Dispatcher) SubscribeApplication(subscriber Subscriber) error {
 	return d.subscribe(subscriber, true)
 }
 
-func (d *Dispatcher) subscribe(subscriber Subscriber, application bool) (err error) {
+func (d *Dispatcher) subscribe(subscriber Subscriber, application bool) error {
 	if d == nil {
 		return fmt.Errorf("%w: 调度器不能为空", ErrInvalidSubscriber)
 	}
@@ -417,19 +413,16 @@ func (d *Dispatcher) subscribe(subscriber Subscriber, application bool) (err err
 	staged := d.cloneForSubscription()
 	registrationSequence := staged.sequence
 
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: Subscribe: %v", ErrEventCallbackPanic, recovered)
+	return callEventCallback("Subscribe", func() error {
+		if err := subscriber.Subscribe(staged); err != nil {
+			return err
 		}
-	}()
-	if err = subscriber.Subscribe(staged); err != nil {
-		return err
-	}
-	if application {
-		staged.markApplicationListenersAfter(registrationSequence)
-	}
-	d.commitSubscription(staged)
-	return nil
+		if application {
+			staged.markApplicationListenersAfter(registrationSequence)
+		}
+		d.commitSubscription(staged)
+		return nil
+	})
 }
 
 func (d *Dispatcher) markApplicationListenersAfter(sequence int64) {
@@ -560,7 +553,10 @@ func (d *Dispatcher) DispatchTerminalContext(ctx context.Context, currentEvent E
 	}
 	result := make(chan error, 1)
 	go func() {
-		result <- dispatchTerminalListeners(ctx, eventName, currentEvent, listeners)
+		var dispatchErr error
+		// 监听器可通过 Goexit 结束监督协程，所有收尾完成后仍须唤醒等待者。
+		defer func() { result <- dispatchErr }()
+		dispatchTerminalListeners(ctx, eventName, currentEvent, listeners, &dispatchErr)
 	}()
 	select {
 	case dispatchErr := <-result:
@@ -577,12 +573,18 @@ func (d *Dispatcher) DispatchTerminalContext(ctx context.Context, currentEvent E
 
 // DispatchTerminalSerialContext 同步串行分发终止事件。它把 ctx 原样传给上下文监听器，
 // 但不会把取消当作跳过剩余监听器的信号；调用方必须在自己的监督任务中使用该原语。
-func (d *Dispatcher) DispatchTerminalSerialContext(ctx context.Context, currentEvent Event) error {
+func (d *Dispatcher) DispatchTerminalSerialContext(ctx context.Context, currentEvent Event) (err error) {
+	ctx, result := cleanup.UnwrapTerminalResult(ctx)
+	if result != nil {
+		// Goexit 会跳过 return，但所有监听器收尾后仍可把错误交给同栈的监督者。
+		defer func() { *result = err }()
+	}
 	eventName, listeners, err := d.prepareTerminalDispatch(ctx, currentEvent)
 	if err != nil {
 		return err
 	}
-	return dispatchTerminalListeners(ctx, eventName, currentEvent, listeners)
+	dispatchTerminalListeners(ctx, eventName, currentEvent, listeners, &err)
+	return err
 }
 
 func (d *Dispatcher) prepareTerminalDispatch(
@@ -592,14 +594,11 @@ func (d *Dispatcher) prepareTerminalDispatch(
 	if ctx == nil {
 		return "", nil, ErrInvalidEventContext
 	}
-	if d == nil || isNilEventValue(currentEvent) {
+	if d == nil {
 		return "", nil, fmt.Errorf("%w: 事件不能为空", ErrInvalidEvent)
 	}
-	eventName, err := safeEventName(currentEvent)
+	eventName, err := terminalEventName(currentEvent)
 	if err != nil {
-		return "", nil, err
-	}
-	if err := validateEventName(eventName, false); err != nil {
 		return "", nil, err
 	}
 	return eventName, d.resolveListeners(eventName), nil
@@ -610,19 +609,25 @@ func dispatchTerminalListeners(
 	eventName string,
 	currentEvent Event,
 	listeners []listenerEntry,
-) error {
+	result *error,
+) {
 	var failures []error
-	for index, entry := range listeners {
-		if listenerErr := safeHandleContext(ctx, entry.listener, currentEvent); listenerErr != nil {
-			failures = append(failures, fmt.Errorf(
-				"终止分发事件 %q 的第 %d 个监听器失败: %w",
-				eventName,
-				index+1,
-				listenerErr,
-			))
-		}
+	defer func() { *result = errors.Join(failures...) }()
+	handle := func(index int) {
+		var listenerErr error
+		defer func() {
+			if listenerErr != nil {
+				failures = append(failures, fmt.Errorf("终止分发事件 %q 的第 %d 个监听器失败: %w", eventName, index+1, listenerErr))
+			}
+		}()
+		cleanup.Run(&listenerErr, "终止监听器", func() error {
+			return safeHandleContext(ctx, listeners[index].listener, currentEvent)
+		})
 	}
-	return errors.Join(failures...)
+	// 从末项登记，让每个监听器按原优先级执行，即使前项结束协程也仍在同一协程收尾。
+	for index := len(listeners) - 1; index >= 0; index-- {
+		defer handle(index)
+	}
 }
 
 // DispatchProjectContext 只向项目级监听器分发事件，用于 ThinkPHP 多应用
@@ -835,16 +840,14 @@ func (d *Dispatcher) boundEventName(eventName string) string {
 }
 
 func safeCreateEvent(factory Factory, data interface{}) (currentEvent Event, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: Event.Factory: %v", ErrEventCallbackPanic, recovered)
-		}
-	}()
-	currentEvent = factory(data)
-	if isNilEventValue(currentEvent) {
+	err = callEventCallback("Event.Factory", func() error {
+		currentEvent = factory(data)
+		return nil
+	})
+	if err == nil && isNilEventValue(currentEvent) {
 		return nil, fmt.Errorf("%w: 事件工厂返回空事件", ErrInvalidEventBinding)
 	}
-	return currentEvent, nil
+	return currentEvent, err
 }
 
 func validateEventName(eventName string, allowPattern bool) error {
@@ -881,22 +884,24 @@ func isNilEventValue(value interface{}) bool {
 }
 
 func safeEventName(currentEvent Event) (eventName string, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: Event.Name: %v", ErrEventCallbackPanic, recovered)
-		}
-	}()
-	return currentEvent.Name(), nil
+	err = callEventCallback("Event.Name", func() error {
+		eventName = currentEvent.Name()
+		return nil
+	})
+	return eventName, err
 }
 
-func safeHandleContext(ctx context.Context, listener Listener, currentEvent Event) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: Listener.HandleContext: %v", ErrEventCallbackPanic, recovered)
+func safeHandleContext(ctx context.Context, listener Listener, currentEvent Event) error {
+	return callEventCallback("Listener.HandleContext", func() error {
+		if contextual, ok := listener.(ContextualListener); ok {
+			return contextual.HandleContext(ctx, currentEvent)
 		}
-	}()
-	if contextual, ok := listener.(ContextualListener); ok {
-		return contextual.HandleContext(ctx, currentEvent)
-	}
-	return listener.Handle(currentEvent)
+		return listener.Handle(currentEvent)
+	})
+}
+
+func callEventCallback(stage string, callback func() error) error {
+	return cleanup.Catch(callback, func(recovered any) error {
+		return fmt.Errorf("%w: %s: %v", ErrEventCallbackPanic, stage, recovered)
+	})
 }

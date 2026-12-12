@@ -12,7 +12,7 @@ func deleteCacheValueContext(ctx context.Context, driver Driver, key string) err
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if contextual, ok := driver.(ContextualDeleter); ok {
@@ -25,7 +25,7 @@ func getCacheValueContext(ctx context.Context, driver Driver, key string) (inter
 	if ctx == nil {
 		return nil, false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return nil, false, err
 	}
 	if contextual, ok := driver.(ContextualGetter); ok {
@@ -38,7 +38,7 @@ func setCacheValueContext(ctx context.Context, driver Driver, key string, value 
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if contextual, ok := driver.(ContextualSetter); ok {
@@ -51,7 +51,7 @@ func clearCacheDriverContext(ctx context.Context, driver Driver) error {
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if contextual, ok := driver.(ContextualClearer); ok {
@@ -79,15 +79,20 @@ func (c *Cache) withTagMutationLockContext(ctx context.Context, driver Driver, c
 	if ctx == nil {
 		return ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	if c == nil || c.state == nil {
 		return ErrCacheDriverNotConfigured
 	}
+	ctx, endEpoch, err := c.beginEpochOperation(ctx, driver, true)
+	if err != nil {
+		return err
+	}
+	defer endEpoch()
 	locker, supported := tagMutationLocker(driver)
 	if !supported {
-		if err := ctx.Err(); err != nil {
+		if err := cacheOperationContextError(ctx); err != nil {
 			return err
 		}
 		return callback(ctx)
@@ -107,6 +112,7 @@ func (c *Cache) withTagMutationLockContext(ctx context.Context, driver Driver, c
 	leaseContext := context.WithValue(ctx, tagMutationLeaseKey{}, tagMutationLease{key: lockKey, owner: owner})
 	operationContext, cancel := context.WithCancelCause(leaseContext)
 	defer cancel(nil)
+	operationContext = bindEpochTagLock(operationContext, driver, lockKey, owner)
 	defer func() {
 		released, releaseErr := releaseDistributedLock(context.WithoutCancel(ctx), locker, lockKey, owner)
 		if releaseErr == nil && !released {
@@ -127,7 +133,7 @@ func (c *Cache) withTagMutationLockContext(ctx context.Context, driver Driver, c
 			resultErr = errors.Join(resultErr, renewal.stop())
 		}()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return err
 	}
 	return errors.Join(callback(operationContext), context.Cause(operationContext))
@@ -191,7 +197,7 @@ func acquireDistributedLockContext(ctx context.Context, locker DistributedLocker
 	if ctx == nil {
 		return false, ErrInvalidCacheContext
 	}
-	if err := ctx.Err(); err != nil {
+	if err := cacheOperationContextError(ctx); err != nil {
 		return false, err
 	}
 	deadline := time.Now().Add(wait)
@@ -218,7 +224,7 @@ func acquireDistributedLockContext(ctx context.Context, locker DistributedLocker
 				default:
 				}
 			}
-			return false, ctx.Err()
+			return false, cacheOperationContextError(ctx)
 		}
 	}
 }

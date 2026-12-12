@@ -156,6 +156,8 @@ func (app *App) View() *view.View {
 }
 
 // DebugManager 返回底层调试记录服务，避免与 ThinkPHP App.Debug 开关重名。
+// App 的调试模式请在初始化前通过 App.Debug 配置。收集器交给并发请求使用后，
+// 不要直接写入其 Enabled 字段；并发读取不会与外部赋值同步。
 func (app *App) DebugManager() *debug.Debug {
 	if app == nil {
 		return nil

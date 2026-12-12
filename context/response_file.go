@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/regularfile"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
 const (
@@ -35,11 +36,13 @@ func (r *Response) Download(filePath, filename string) *Response {
 	r.clearEntitySource()
 	safeName := sanitizeDownloadFilename(filename)
 	fallbackName := asciiDownloadFilename(safeName)
+	// RFC 8187 使用 UTF-8 百分号编码；原始加号已被编码，空格必须从表单加号改为 %20。
+	extendedName := strings.ReplaceAll(url.QueryEscape(safeName), "+", "%20")
 	r.Header("Content-Type", "application/octet-stream")
 	r.Header("X-Content-Type-Options", "nosniff")
 	r.Header(
 		"Content-Disposition",
-		fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallbackName, url.PathEscape(safeName)),
+		fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallbackName, extendedName),
 	)
 	r.Header("Expires", "0")
 	// 下载默认可能包含私有数据，禁止共享缓存和浏览器持久缓存。
@@ -54,21 +57,16 @@ func (r *Response) DownloadSafe(baseDir, relativePath, filename string) *Respons
 	if r == nil {
 		return nil
 	}
-	target, ok := resolveWithinBase(baseDir, relativePath)
+	baseAbsolute, target, ok := resolveWithinBase(baseDir, relativePath)
 	if !ok {
 		r.addError(fmt.Errorf("%w: %q", ErrUnsafeDownloadPath, relativePath))
-		return r.Abort(http.StatusForbidden, map[string]interface{}{"message": "invalid download path"})
-	}
-	baseAbsolute, err := filepath.Abs(baseDir)
-	if err != nil {
-		r.addError(fmt.Errorf("%w: %v", ErrUnsafeDownloadPath, err))
 		return r.Abort(http.StatusForbidden, map[string]interface{}{"message": "invalid download path"})
 	}
 	if strings.TrimSpace(filename) == "" {
 		filename = filepath.Base(target)
 	}
 	r.Download(target, filename)
-	r.fileRoot = filepath.Clean(baseAbsolute)
+	r.fileRoot = baseAbsolute
 	return r
 }
 
@@ -100,10 +98,13 @@ func (r *Response) sendOpenedDownload(w http.ResponseWriter, file io.ReadCloser,
 		// 文件响应的长度由已核验文件决定，与普通 GET 的覆盖规则一致。
 		w.Header().Del("Content-Length")
 		setHeadContentLength(w, policy, r.status, info.Size(), nil)
-		return r.commitHead(w)
+		return r.commitHeader(w)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.WriteHeader(r.status)
+	if err := responseCommitError(w); err != nil {
+		return errors.Join(r.err, markResponseTransmissionError(err))
+	}
 	_, copyErr := io.Copy(w, file)
 	return errors.Join(r.err, markResponseTransmissionError(copyErr))
 }
@@ -136,7 +137,7 @@ func (r *Response) openDownloadFile() (*os.File, os.FileInfo, error) {
 	if !pathWithinDownloadRoot(rootReal, verifiedReal) {
 		return nil, nil, errors.Join(ErrUnsafeDownloadPath, file.Close())
 	}
-	verifiedInfo, verifiedStatErr := os.Stat(verifiedReal)
+	verifiedInfo, verifiedStatErr := winfile.LstatIdentity(verifiedReal)
 	if verifiedStatErr != nil {
 		return nil, nil, errors.Join(verifiedStatErr, file.Close())
 	}
@@ -155,34 +156,34 @@ func openDownloadCandidate(path string) (*os.File, os.FileInfo, error) {
 }
 
 // resolveWithinBase 完成跨平台词法校验，并对已经存在的目标提前验证真实路径归属。
-func resolveWithinBase(baseDir, relativePath string) (string, bool) {
+func resolveWithinBase(baseDir, relativePath string) (string, string, bool) {
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" || relativePath == "" || len(relativePath) > maxSafeDownloadPathBytes || strings.ContainsAny(relativePath, "\x00\r\n:") {
-		return "", false
+		return "", "", false
 	}
 	normalized := strings.ReplaceAll(relativePath, "\\", "/")
 	if path.IsAbs(normalized) || filepath.IsAbs(relativePath) || filepath.VolumeName(relativePath) != "" {
-		return "", false
+		return "", "", false
 	}
 	cleaned := path.Clean(normalized)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", false
+		return "", "", false
 	}
 
 	baseAbsolute, err := filepath.Abs(baseDir)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	targetAbsolute, err := filepath.Abs(filepath.Join(baseAbsolute, filepath.FromSlash(cleaned)))
 	if err != nil || !pathWithinDownloadRoot(baseAbsolute, targetAbsolute) {
-		return "", false
+		return "", "", false
 	}
 	baseReal, baseErr := filepath.EvalSymlinks(baseAbsolute)
 	targetReal, targetErr := filepath.EvalSymlinks(targetAbsolute)
 	if baseErr == nil && targetErr == nil && !pathWithinDownloadRoot(baseReal, targetReal) {
-		return "", false
+		return "", "", false
 	}
-	return targetAbsolute, true
+	return baseAbsolute, targetAbsolute, true
 }
 
 func pathWithinDownloadRoot(root, target string) bool {

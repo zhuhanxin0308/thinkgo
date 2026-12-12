@@ -2,6 +2,17 @@
 
 框架的 `openapi` 包使用完整的 OpenAPI 3.1 数据模型和校验器。注册表要求每个操作具有唯一 `operationId` 和至少一个响应，首次导出后冻结，调用方在注册后修改原始结构不会改变最终文档。
 
+## 绑定的对外契约
+
+使用类型化路由时，`binding` 的字段来源、名称、缺省值、必填和可空语义，以及实际 JSON 响应形状，都是客户端可依赖的公开契约。请求和响应不一定同形，例如字段可以只实现文本解码或只实现文本编码。调整推导逻辑时，应同时核对真实请求/响应和生成的文档；文档与既有运行行为不一致时，应说明哪一边作了修正。
+
+仓库用代表性的 PATCH 操作保存一份完整导出快照：`openapi/testdata/typed-binding-contract.golden.json`。它覆盖路径、请求头、查询列表、Optional、默认值、校验、字符串编码的大整数和标准错误响应，但不代替其他运行时用例。默认测试只读。只有确认对外差异是预期行为后，才显式更新并审查改动：
+
+```bash
+go test ./openapi -run '^TestTypedBindingContractGolden$' -args -update-binding-contract
+git diff -- openapi/testdata/typed-binding-contract.golden.json
+```
+
 ## 一次注册处理器与契约
 
 ### 从普通 Go 注释生成
@@ -99,17 +110,22 @@ type UserOutput struct {
 }
 
 err := openapi.Handle(router, registry, openapi.Operation{
-	Method:      http.MethodGet,
-	Path:        "/api/users/:id",
-	OperationID: "users.show",
-	Summary:     "查询用户",
-	Tags:        []string{"用户"},
+	Method:        http.MethodGet,
+	Path:          "/api/users/:id",
+	OperationID:   "users.show",
+	Summary:       "查询用户",
+	Tags:          []string{"用户"},
+	ErrorStatuses: []int{http.StatusNotFound},
 }, func(input ShowUserInput, service *UserService, request *framework.Request) (UserOutput, error) {
 	return service.Show(request.Context(), input.ID)
 })
 ```
 
 `router` 可使用 `*route.Router`、`*route.Group` 或现有 `app.Route()` 门面，分组前缀与中间件均保留。处理器支持具体数据返回、`(数据, error)`、`error` 和无返回值。`SuccessStatus` 默认按签名选择：数据返回为 200，空返回为 204；创建接口可设为 `http.StatusCreated`。数据统一编码为 JSON，包括字符串和空指针。错误继续进入框架异常处理，不会被成功状态码覆盖。
+
+用户详情查不到记录时，处理器应返回对应的 HTTP 异常。示例中的 `ErrorStatuses` 让文档也列出 404，沿用框架的 JSON 和纯文本错误格式。该字段只影响当前操作的文档，不改变错误处理方式。可填写 400 到 599 的状态码，重复声明合并，超出范围会导致注册失败。
+
+对可自动推导的非递归输出结构体，值类型若实现 `encoding.TextMarshaler`，生成的响应 Schema 描述 JSON 字符串，而不是结构体字段；这不改变请求绑定。结构体的 `required` 仍描述字段是否存在及非 null，不要求编码后的字符串非空；其他对象验证规则也不会自动转换成字符串约束。仅在指针接收者上声明的文本编码不属于此规则。自定义 `MarshalJSON` 输出保持原有自动推导限制；启用 JSON v2 时，包含 `MarshalJSONTo` 的结构体也不会应用此文本推导；通过 `Register` 显式登记的 Schema 以手写契约为准。
 
 路径变量必须与请求结构体的 `path` 字段一一对应。JSON 接口完整匹配声明路径，不自动追加框架默认 URL 后缀，避免列表路径吞掉详情路径。动态顶层 `any`、原始 `*Response`、独立标量参数、可变参数，以及为 204/205 声明响应体会在注册时返回错误。流式或自定义响应使用普通路由和显式文档注册。域名分组与可选路径需要单独建模，不能直接通过此入口注册。
 

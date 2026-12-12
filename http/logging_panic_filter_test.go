@@ -86,7 +86,7 @@ func TestCommittedPanicFiltersOnlyLogFormatting(t *testing.T) {
 					}
 				}
 				state := &requestServeState{
-					raw: raw, response: fwcontext.NewCommittedResponse(stdhttp.StatusAccepted),
+					raw: raw, traceContext: traceContext, response: fwcontext.NewCommittedResponse(stdhttp.StatusAccepted),
 					statusWriter: writer, writer: writer, startedAt: time.Now(),
 				}
 				failure := &disabledLogCountingError{}
