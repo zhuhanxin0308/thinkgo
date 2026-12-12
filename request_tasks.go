@@ -45,7 +45,7 @@ type RequestTask struct {
 	bodyBytes   int64
 	operational bool
 	timeout     time.Duration
-	once        *sync.Once
+	released    *bool // 仅在 registry.mu 内访问，句柄副本共享同一标记。
 }
 
 // AcquireRequestTask 在进入业务前预约一个有限槽位，收尾超时不会提前归还槽位。
@@ -113,10 +113,10 @@ func (app *App) AcquireRequestTaskWithOptions(options RequestTaskOptions) (*Requ
 	}
 	// 句柄和本次准入的归还标记共用一次分配，所有副本指向同一标记。
 	var lease struct {
-		task RequestTask
-		once sync.Once
+		task     RequestTask
+		released bool
 	}
-	lease.task = RequestTask{registry: registry, bodyBytes: options.BodyBytes, operational: operational, timeout: timeout, once: &lease.once}
+	lease.task = RequestTask{registry: registry, bodyBytes: options.BodyBytes, operational: operational, timeout: timeout, released: &lease.released}
 	return &lease.task, nil
 }
 
@@ -125,28 +125,30 @@ func (task *RequestTask) Release() {
 	if task == nil || task.registry == nil {
 		return
 	}
-	task.once.Do(func() {
-		registry := task.registry
-		registry.mu.Lock()
-		defer registry.mu.Unlock()
-		registry.snapshot.Active--
-		registry.snapshot.ReservedBodyBytes -= task.bodyBytes
-		if task.timeout != registry.primaryBudget {
-			if n := registry.extraBudgets[task.timeout]; n == 1 {
-				delete(registry.extraBudgets, task.timeout)
-			} else {
-				registry.extraBudgets[task.timeout] = n - 1
-			}
+	registry := task.registry
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if *task.released {
+		return
+	}
+	*task.released = true
+	registry.snapshot.Active--
+	registry.snapshot.ReservedBodyBytes -= task.bodyBytes
+	if task.timeout != registry.primaryBudget {
+		if n := registry.extraBudgets[task.timeout]; n == 1 {
+			delete(registry.extraBudgets, task.timeout)
+		} else {
+			registry.extraBudgets[task.timeout] = n - 1
 		}
-		if task.operational {
-			registry.snapshot.Operational--
-		}
-		registry.snapshot.Completed++
-		if registry.snapshot.Active == 0 && registry.idle != nil {
-			close(registry.idle)
-			registry.idle = nil
-		}
-	})
+	}
+	if task.operational {
+		registry.snapshot.Operational--
+	}
+	registry.snapshot.Completed++
+	if registry.snapshot.Active == 0 && registry.idle != nil {
+		close(registry.idle)
+		registry.idle = nil
+	}
 }
 
 // RequestTaskSnapshot 返回当前应用的并发安全观测快照。
