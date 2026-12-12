@@ -137,3 +137,33 @@ func TestBodyBudgetSurvivesCleanupTimeout(t *testing.T) {
 		t.Fatalf("收尾泄漏: %+v", got)
 	}
 }
+
+// Go 的 HTTP/2 服务端即使收到空请求也会提供正文流；未知长度则明确标为 -1。
+func TestHTTP2BodylessStreamDoesNotExhaustBudget(t *testing.T) {
+	app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": false})
+	h := newTestHTTPHandler(t, app)
+	const maxBody int64 = 8
+	h.srvConf.MaxBodyBytes = maxBody
+	h.srvConf.MaxOutstandingBodyBytes = maxBody
+	for _, length := range []int64{0, 0, -1} {
+		r := httptest.NewRequest(http.MethodGet, "https://example.com/", strings.NewReader(""))
+		r.Proto = "HTTP/2.0"
+		r.ProtoMajor, r.ProtoMinor = 2, 0
+		r.ContentLength = length
+		if r.Body == nil || r.Body == http.NoBody {
+			t.Fatal("用例需要非空的流对象")
+		}
+		task, err := h.acquireRequestTask(r)
+		if err != nil {
+			t.Fatalf("HTTP/2 请求长度 %d 被误拒: %v", length, err)
+		}
+		defer task.Release()
+		want := int64(0)
+		if length < 0 {
+			want = maxBody
+		}
+		if got := app.RequestTaskSnapshot().ReservedBodyBytes; got != want {
+			t.Fatalf("HTTP/2 请求长度 %d 预留 %d，期望 %d", length, got, want)
+		}
+	}
+}
