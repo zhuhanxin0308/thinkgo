@@ -64,17 +64,20 @@ func attachSampleReports(err error, reports map[*openapi3.Origin]error) {
 func validateNativeStructure(ctx context.Context, document *openapi3.T) error {
 	restore := stripDocumentSchemaExtensions(document)
 	structure := document.Validate(ctx, openapi3.EnableMultiError())
-	if structure != nil {
+	if restore == nil {
 		return structure
 	}
 	restore()
+	if structure != nil {
+		return structure
+	}
 	unmute := muteDocumentSamples(document)
 	structure = document.Validate(ctx, openapi3.EnableMultiError())
 	unmute()
 	return structure
 }
 
-// stripDocumentSchemaExtensions 移除文档中 Schema 的非 x- 扩展，返回恢复函数。
+// stripDocumentSchemaExtensions 移除 Schema 的非 x- 扩展，未改动时返回 nil。
 // x- 扩展与业务数据不受影响；只作用于实际 Schema，示例/默认值里的数据不被改写。
 func stripDocumentSchemaExtensions(document *openapi3.T) func() {
 	saved := make(map[*openapi3.Schema]map[string]any)
@@ -142,6 +145,9 @@ func stripDocumentSchemaExtensions(document *openapi3.T) func() {
 		}
 	}
 	walk(reflect.ValueOf(document))
+	if len(saved) == 0 {
+		return nil
+	}
 	return func() {
 		for schema, extensions := range saved {
 			schema.Extensions = extensions

@@ -276,7 +276,11 @@ func nilLossySchemaBounds(schema *openapi3.Schema, source map[string]any) {
 	drop("maximum", &schema.Max)
 	drop("exclusiveMinimum", &schema.ExclusiveMin.Value)
 	drop("exclusiveMaximum", &schema.ExclusiveMax.Value)
-	drop("multipleOf", &schema.MultipleOf)
+	// 原生校验器要求倍数因子为正。负数即使投影为零也要保留，让无样本的文档同样被拒绝。
+	// 精确的零可以无损往返，drop 会保留它。
+	if factor, ok := source["multipleOf"].(json.Number); ok && !strings.HasPrefix(factor.String(), "-") {
+		drop("multipleOf", &schema.MultipleOf)
+	}
 }
 
 // numberRoundTrips 以 JSON 的十进制数值判断往返是否损失精度，等价的 1、1.0、1e0
