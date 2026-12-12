@@ -68,7 +68,9 @@ func stripRefSiblings(v reflect.Value) {
 				stripRefSiblings(reflect.ValueOf(item))
 			}
 			return
-		case interface{ Map() map[string]*openapi3.PathItem }:
+		case interface {
+			Map() map[string]*openapi3.PathItem
+		}:
 			for _, item := range object.Map() {
 				stripRefSiblings(reflect.ValueOf(item))
 			}

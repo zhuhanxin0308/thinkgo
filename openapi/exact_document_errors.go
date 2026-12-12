@@ -97,7 +97,9 @@ func stripDocumentSchemaExtensions(document *openapi3.T) func() {
 					walk(reflect.ValueOf(item))
 				}
 				return
-			case interface{ Map() map[string]*openapi3.PathItem }:
+			case interface {
+				Map() map[string]*openapi3.PathItem
+			}:
 				for _, item := range container.Map() {
 					walk(reflect.ValueOf(item))
 				}
@@ -176,7 +178,9 @@ func muteDocumentSamples(document *openapi3.T) func() {
 					walk(reflect.ValueOf(item))
 				}
 				return
-			case interface{ Map() map[string]*openapi3.PathItem }:
+			case interface {
+				Map() map[string]*openapi3.PathItem
+			}:
 				for _, item := range container.Map() {
 					walk(reflect.ValueOf(item))
 				}
