@@ -22,6 +22,56 @@ type handleInput struct {
 
 type handleService struct{}
 
+// TestHandleErrorStatuses 验证业务错误只作用于声明它的接口，并沿用框架的错误响应格式。
+func TestHandleErrorStatuses(t *testing.T) {
+	registry, err := NewRegistry(openapi3.Info{Title: "接口", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := route.NewRouter()
+	update := Operation{Method: http.MethodPatch, Path: "/users/:id", OperationID: "update"}
+	handler := func(handleInput) error { return nil }
+	const firstInvalidStatus, customStatus = 600, 599
+	for _, status := range []int{http.StatusOK, http.StatusFound, firstInvalidStatus} {
+		update.ErrorStatuses = []int{status}
+		if err := Handle(router, registry, update, handler); !errors.Is(err, ErrInvalidOperation) {
+			t.Fatalf("接受非法错误码 %d: %v", status, err)
+		}
+	}
+	update.ErrorStatuses = []int{http.StatusNotFound, http.StatusConflict, http.StatusBadRequest, http.StatusNotFound, customStatus}
+	if err := Handle(router, registry, update, handler); err != nil {
+		t.Fatal(err)
+	}
+	update.ErrorStatuses[0] = http.StatusForbidden
+	if err := Handle(router, registry, Operation{Method: http.MethodGet, Path: "/users", OperationID: "list"}, func() []string { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	data, err := registry.JSON(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := openapi3.NewLoader().LoadFromData(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses := document.Paths.Value("/users/{id}").Patch.Responses
+	if extra := responses.Status(customStatus); extra == nil || extra.Value.Description == nil || *extra.Value.Description != "HTTP 599" {
+		t.Fatal("自定义错误没有可读的状态描述")
+	}
+	for _, status := range []int{http.StatusNotFound, http.StatusConflict, http.StatusBadRequest} {
+		response := responses.Status(status)
+		if response == nil || response.Value == nil || response.Value.Description == nil || *response.Value.Description != http.StatusText(status) {
+			t.Fatalf("错误响应 %d 缺失或描述错误", status)
+		}
+		if response.Value.Content["application/json"] == nil || response.Value.Content["text/plain"] == nil {
+			t.Fatalf("错误响应 %d 丢失内容类型", status)
+		}
+	}
+	if responses.Status(http.StatusForbidden) != nil || document.Paths.Value("/users").Get.Responses.Status(http.StatusNotFound) != nil {
+		t.Fatal("接口之间的错误声明互相污染")
+	}
+}
+
 // TestHandlePreservesDistinctTrailingSlashContracts 验证同一方法的两个严格路径分别进入文档和覆盖检查。
 func TestHandlePreservesDistinctTrailingSlashContracts(t *testing.T) {
 	registry, err := NewRegistry(openapi3.Info{Title: "接口", Version: "1"})
