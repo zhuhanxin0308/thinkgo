@@ -29,10 +29,39 @@ func TestNestedGeneratorsProduceUsableApplication(t *testing.T) {
 			t.Fatalf("生成分层组件失败: %v", err)
 		}
 	}
-	generated := readGeneratedFile(t, base, "app", "admin", applicationDiscoveryFilename)
-	if strings.Count(generated, `"account.User"`) != 3 {
-		t.Fatalf("嵌套组件没有完整注册: %s", generated)
+	// 在生成的宿主里按真实类型检查注册结果，避免把动作清单中的同名键误算成组件。
+	writeDiscoveryFixture(t, base, "nested_components_test.go", `package main
+
+import (
+	"reflect"
+	"slices"
+	"testing"
+
+	"example.com/project/app/admin"
+	controller "example.com/project/app/admin/controller/account"
+	model "example.com/project/app/admin/model/account"
+	validate "example.com/project/app/admin/validate/account"
+	"github.com/zhuhanxin0308/thinkgo/v3/testkit"
+)
+
+func TestNestedComponents(t *testing.T) {
+	app := testkit.New(t, testkit.Options{Register: admin.Definition().Register}).App()
+	const name = "account.User"
+	instance, err := app.Make(name)
+	if err != nil { t.Fatal(err) }
+	if _, ok := instance.(*controller.User); !ok { t.Fatalf("控制器类型错误: %T", instance) }
+	action, ok := app.ControllerAction(reflect.TypeOf(instance), "Read")
+	if !ok || action.Invoke == nil || !slices.Equal(action.ParameterNames, []string{"id"}) {
+		t.Fatalf("缺少 Read(id) 动作: %v", action.ParameterNames)
 	}
+	if !slices.Contains(app.RegisteredModelTypes(), reflect.TypeFor[model.User]()) {
+		t.Fatal("未注册分层模型")
+	}
+	validator, err := app.Make(app.ParseClass("validate", name))
+	if err != nil { t.Fatal(err) }
+	if _, ok := validator.(*validate.User); !ok { t.Fatalf("验证器类型错误: %T", validator) }
+}
+`)
 	for _, layer := range []string{"controller", "model", "validate"} {
 		content := readGeneratedFile(t, base, "app", "admin", layer, "account", "user.go")
 		if !strings.Contains(content, "package account") {
