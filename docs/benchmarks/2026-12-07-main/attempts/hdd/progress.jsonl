@@ -1,0 +1,238 @@
+{"event": "session_start", "mode": "measure", "time": "2026-12-06T15:25:36.861521+00:00"}
+{"event": "verification_start", "time": "2026-12-06T15:25:50.338844+00:00", "variant": "thinkgo"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:00.130127+00:00", "variant": "thinkgo"}
+{"event": "verification_start", "time": "2026-12-06T15:26:00.137261+00:00", "variant": "gin"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:11.001794+00:00", "variant": "gin"}
+{"event": "verification_start", "time": "2026-12-06T15:26:11.006820+00:00", "variant": "echo"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:18.531286+00:00", "variant": "echo"}
+{"event": "verification_start", "time": "2026-12-06T15:26:18.536340+00:00", "variant": "fiber"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:28.644814+00:00", "variant": "fiber"}
+{"event": "verification_start", "time": "2026-12-06T15:26:28.649475+00:00", "variant": "beego"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:39.030927+00:00", "variant": "beego"}
+{"event": "verification_start", "time": "2026-12-06T15:26:39.037796+00:00", "variant": "iris"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:46.235109+00:00", "variant": "iris"}
+{"event": "verification_start", "time": "2026-12-06T15:26:46.239777+00:00", "variant": "thinkphp-fpm"}
+{"event": "verification_pass", "time": "2026-12-06T15:26:59.833580+00:00", "variant": "thinkphp-fpm"}
+{"event": "verification_start", "time": "2026-12-06T15:26:59.838901+00:00", "variant": "laravel-fpm"}
+{"event": "verification_pass", "time": "2026-12-06T15:27:12.162480+00:00", "variant": "laravel-fpm"}
+{"event": "verification_start", "time": "2026-12-06T15:27:12.167186+00:00", "variant": "laravel-octane"}
+{"event": "verification_pass", "time": "2026-12-06T15:27:30.519784+00:00", "variant": "laravel-octane"}
+{"event": "round_start", "id": "closed-mixed-echo-1", "number": 1, "time": "2026-12-06T15:27:30.524571+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-echo-1", "p99_ms": 397.823, "success_rps": 671.9333333333333, "time": "2026-12-06T15:28:25.036624+00:00", "unsuccessful": 64}
+{"event": "round_start", "id": "closed-detail-fiber-1", "number": 2, "time": "2026-12-06T15:28:26.041967+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-fiber-1", "p99_ms": 59.199, "success_rps": 3780.4666666666667, "time": "2026-12-06T15:29:13.351279+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-echo-1", "number": 3, "time": "2026-12-06T15:29:14.361076+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-echo-1", "p99_ms": 83.903, "success_rps": 3045.0666666666666, "time": "2026-12-06T15:30:06.165082+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-thinkphp-fpm-1", "number": 4, "time": "2026-12-06T15:30:07.326510+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-thinkphp-fpm-1", "p99_ms": 343.039, "success_rps": 493.1666666666667, "time": "2026-12-06T15:31:07.614219+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-octane-1", "number": 5, "time": "2026-12-06T15:31:08.621791+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-octane-1", "p99_ms": 1077.247, "success_rps": 347.2, "time": "2026-12-06T15:32:03.171997+00:00", "unsuccessful": 12}
+{"event": "round_start", "id": "closed-detail-thinkgo-1", "number": 6, "time": "2026-12-06T15:32:04.174745+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkgo-1", "p99_ms": 33.183, "success_rps": 6583.833333333333, "time": "2026-12-06T15:32:54.624602+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkphp-fpm-1", "number": 7, "time": "2026-12-06T15:32:55.636668+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-thinkphp-fpm-1", "p99_ms": 299.519, "success_rps": 472.1, "time": "2026-12-06T15:33:41.812823+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-laravel-octane-1", "number": 8, "time": "2026-12-06T15:33:42.821593+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-laravel-octane-1", "p99_ms": 263.423, "success_rps": 751.7666666666667, "time": "2026-12-06T15:34:34.493574+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-iris-1", "number": 9, "time": "2026-12-06T15:34:35.498046+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-iris-1", "p99_ms": 285.439, "success_rps": 1477.4666666666667, "time": "2026-12-06T15:35:20.684806+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-gin-1", "number": 10, "time": "2026-12-06T15:35:21.687705+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-gin-1", "p99_ms": 421.887, "success_rps": 697.9333333333333, "time": "2026-12-06T15:36:09.044838+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-thinkphp-fpm-1", "number": 11, "time": "2026-12-06T15:36:10.046942+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-thinkphp-fpm-1", "p99_ms": 99.455, "success_rps": 1688.9333333333334, "time": "2026-12-06T15:37:01.301519+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-beego-1", "number": 12, "time": "2026-12-06T15:37:02.309966+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-beego-1", "p99_ms": 41.375, "success_rps": 4495.833333333333, "time": "2026-12-06T15:37:48.755540+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-beego-1", "number": 13, "time": "2026-12-06T15:37:49.760792+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-beego-1", "p99_ms": 807.423, "success_rps": 388.1333333333333, "time": "2026-12-06T15:38:35.997424+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-fiber-1", "number": 14, "time": "2026-12-06T15:38:37.001424+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-fiber-1", "p99_ms": 227.455, "success_rps": 841.5, "time": "2026-12-06T15:39:24.579220+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-thinkgo-1", "number": 15, "time": "2026-12-06T15:39:25.586773+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-thinkgo-1", "p99_ms": 457.215, "success_rps": 640.7666666666667, "time": "2026-12-06T15:40:11.485881+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-beego-1", "number": 16, "time": "2026-12-06T15:40:12.494709+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-beego-1", "p99_ms": 26.223, "success_rps": 7245.9, "time": "2026-12-06T15:41:01.049897+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-octane-1", "number": 17, "time": "2026-12-06T15:41:02.058082+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-octane-1", "p99_ms": 146.815, "success_rps": 1066.5666666666666, "time": "2026-12-06T15:41:56.769518+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-thinkgo-1", "number": 18, "time": "2026-12-06T15:41:57.784170+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-thinkgo-1", "p99_ms": 57.471, "success_rps": 3593.3333333333335, "time": "2026-12-06T15:42:46.355734+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-laravel-fpm-1", "number": 19, "time": "2026-12-06T15:42:47.358499+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-laravel-fpm-1", "p99_ms": 164.223, "success_rps": 747.5333333333333, "time": "2026-12-06T15:43:39.353992+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-beego-1", "number": 20, "time": "2026-12-06T15:43:40.362210+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-beego-1", "p99_ms": 928.767, "success_rps": 496.76666666666665, "time": "2026-12-06T15:44:27.126822+00:00", "unsuccessful": 53}
+{"event": "round_start", "id": "closed-order-iris-1", "number": 21, "time": "2026-12-06T15:44:28.134469+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-iris-1", "p99_ms": 1201.151, "success_rps": 271.5, "time": "2026-12-06T15:45:17.589052+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-gin-1", "number": 22, "time": "2026-12-06T15:45:18.593088+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-gin-1", "p99_ms": 492.031, "success_rps": 418.73333333333335, "time": "2026-12-06T15:46:08.006698+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-fiber-1", "number": 23, "time": "2026-12-06T15:46:09.009940+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-fiber-1", "p99_ms": 390.655, "success_rps": 512.9333333333333, "time": "2026-12-06T15:46:56.772830+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-iris-1", "number": 24, "time": "2026-12-06T15:46:55.659351+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-iris-1", "p99_ms": 31.615, "success_rps": 6748.633333333333, "time": "2026-12-06T15:47:44.500218+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-echo-1", "number": 25, "time": "2026-12-06T15:47:45.503993+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-echo-1", "p99_ms": 66.623, "success_rps": 3315.9, "time": "2026-12-06T15:48:33.822542+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-gin-1", "number": 26, "time": "2026-12-06T15:48:34.830367+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-gin-1", "p99_ms": 35.711, "success_rps": 4618.5, "time": "2026-12-06T15:49:24.118807+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-iris-1", "number": 27, "time": "2026-12-06T15:49:25.124205+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-iris-1", "p99_ms": 53.567, "success_rps": 3441.733333333333, "time": "2026-12-06T15:50:10.004145+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkphp-fpm-1", "number": 28, "time": "2026-12-06T15:50:11.007589+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkphp-fpm-1", "p99_ms": 74.559, "success_rps": 1691.2, "time": "2026-12-06T15:50:58.459964+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-laravel-octane-1", "number": 29, "time": "2026-12-06T15:50:59.462410+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-laravel-octane-1", "p99_ms": 129.599, "success_rps": 989.5, "time": "2026-12-06T15:51:52.295159+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-echo-1", "number": 30, "time": "2026-12-06T15:51:53.298885+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-echo-1", "p99_ms": 474.111, "success_rps": 456.6333333333333, "time": "2026-12-06T15:52:42.763501+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-gin-1", "number": 31, "time": "2026-12-06T15:52:43.767020+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-gin-1", "p99_ms": 33.247, "success_rps": 5925.133333333333, "time": "2026-12-06T15:53:30.631334+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-laravel-fpm-1", "number": 32, "time": "2026-12-06T15:53:31.636253+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-laravel-fpm-1", "p99_ms": 248.575, "success_rps": 506.1333333333333, "time": "2026-12-06T15:54:22.044026+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkphp-fpm-1", "number": 33, "time": "2026-12-06T15:54:23.049026+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkphp-fpm-1", "p99_ms": 213.247, "success_rps": 847.1, "time": "2026-12-06T15:55:10.277436+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-laravel-fpm-1", "number": 34, "time": "2026-12-06T15:55:11.285139+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-laravel-fpm-1", "p99_ms": 2016.255, "success_rps": 213.26666666666668, "time": "2026-12-06T15:56:13.338078+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkgo-1", "number": 35, "time": "2026-12-06T15:56:14.340541+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkgo-1", "p99_ms": 510.463, "success_rps": 583.1666666666666, "time": "2026-12-06T15:57:06.212559+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-echo-1", "number": 36, "time": "2026-12-06T15:57:07.217975+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-echo-1", "p99_ms": 2500.607, "success_rps": 214.63333333333333, "time": "2026-12-06T15:57:59.991049+00:00", "unsuccessful": 16}
+{"event": "round_start", "id": "closed-catalog-fiber-1", "number": 37, "time": "2026-12-06T15:58:00.997128+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-fiber-1", "p99_ms": 58.687, "success_rps": 3303.0666666666666, "time": "2026-12-06T15:58:54.313949+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-fiber-1", "number": 38, "time": "2026-12-06T15:58:55.320594+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-fiber-1", "p99_ms": 319.487, "success_rps": 919.7, "time": "2026-12-06T15:59:44.760513+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-fpm-1", "number": 39, "time": "2026-12-06T15:59:45.763797+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-fpm-1", "p99_ms": 344.063, "success_rps": 434.1666666666667, "time": "2026-12-06T16:00:36.109810+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-gin-1", "number": 40, "time": "2026-12-06T16:00:37.112758+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-gin-1", "p99_ms": 163.711, "success_rps": 1556.9666666666667, "time": "2026-12-06T16:01:24.440871+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkgo-1", "number": 41, "time": "2026-12-06T16:01:25.443893+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-thinkgo-1", "p99_ms": 1267.711, "success_rps": 369.53333333333336, "time": "2026-12-06T16:02:15.235612+00:00", "unsuccessful": 63}
+{"event": "round_start", "id": "closed-ticket-iris-1", "number": 42, "time": "2026-12-06T16:02:16.246896+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-iris-1", "p99_ms": 564.735, "success_rps": 644.0333333333333, "time": "2026-12-06T16:03:06.399427+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-beego-1", "number": 43, "time": "2026-12-06T16:03:07.409453+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-beego-1", "p99_ms": 507.903, "success_rps": 734.1333333333333, "time": "2026-12-06T16:03:55.497905+00:00", "unsuccessful": 115}
+{"event": "round_start", "id": "closed-order-laravel-octane-1", "number": 44, "time": "2026-12-06T16:03:56.506483+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-laravel-octane-1", "p99_ms": 372.223, "success_rps": 405.8, "time": "2026-12-06T16:04:49.990616+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-fpm-1", "number": 45, "time": "2026-12-06T16:04:50.995328+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-fpm-1", "p99_ms": 214.399, "success_rps": 578.4333333333333, "time": "2026-12-06T16:05:49.030058+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-fpm-2", "number": 46, "time": "2026-12-06T16:05:47.825323+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-fpm-2", "p99_ms": 225.791, "success_rps": 674.3333333333334, "time": "2026-12-06T16:06:41.221680+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkphp-fpm-2", "number": 47, "time": "2026-12-06T16:06:42.230947+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkphp-fpm-2", "p99_ms": 113.663, "success_rps": 1258.4333333333334, "time": "2026-12-06T16:07:29.552080+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-fiber-2", "number": 48, "time": "2026-12-06T16:07:30.554880+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-fiber-2", "p99_ms": 58.975, "success_rps": 4767.7, "time": "2026-12-06T16:08:16.356292+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-beego-2", "number": 49, "time": "2026-12-06T16:08:17.364529+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-beego-2", "p99_ms": 304.639, "success_rps": 813.8666666666667, "time": "2026-12-06T16:09:04.689433+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkgo-2", "number": 50, "time": "2026-12-06T16:09:05.696697+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkgo-2", "p99_ms": 25.199, "success_rps": 7369.533333333334, "time": "2026-12-06T16:09:50.668238+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-fpm-2", "number": 51, "time": "2026-12-06T16:09:51.676890+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-fpm-2", "p99_ms": 287.743, "success_rps": 508.93333333333334, "time": "2026-12-06T16:10:43.560599+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-gin-2", "number": 52, "time": "2026-12-06T16:10:44.567634+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-gin-2", "p99_ms": 62.207, "success_rps": 3437.8, "time": "2026-12-06T16:11:33.131585+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkphp-fpm-2", "number": 53, "time": "2026-12-06T16:11:34.138043+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkphp-fpm-2", "p99_ms": 58.463, "success_rps": 1841.5666666666666, "time": "2026-12-06T16:12:20.815869+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-fiber-2", "number": 54, "time": "2026-12-06T16:12:21.824465+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-fiber-2", "p99_ms": 62.847, "success_rps": 2785.6666666666665, "time": "2026-12-06T16:13:10.457622+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkgo-2", "number": 55, "time": "2026-12-06T16:13:11.465187+00:00", "total": 135}
+{"event": "session_start", "mode": "measure", "time": "2026-12-06T16:14:47.083350+00:00"}
+{"event": "round_start", "id": "closed-mixed-echo-1", "number": 1, "time": "2026-12-06T16:15:01.850451+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-echo-1", "p99_ms": 397.823, "success_rps": 671.9333333333333, "time": "2026-12-06T16:15:01.984588+00:00", "unsuccessful": 64}
+{"event": "round_start", "id": "closed-detail-fiber-1", "number": 2, "time": "2026-12-06T16:15:02.992956+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-fiber-1", "p99_ms": 59.199, "success_rps": 3780.4666666666667, "time": "2026-12-06T16:15:03.523936+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-echo-1", "number": 3, "time": "2026-12-06T16:15:04.526609+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-echo-1", "p99_ms": 83.903, "success_rps": 3045.0666666666666, "time": "2026-12-06T16:15:04.684056+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-thinkphp-fpm-1", "number": 4, "time": "2026-12-06T16:15:05.688989+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-thinkphp-fpm-1", "p99_ms": 343.039, "success_rps": 493.1666666666667, "time": "2026-12-06T16:15:06.016292+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-octane-1", "number": 5, "time": "2026-12-06T16:15:07.019359+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-octane-1", "p99_ms": 1077.247, "success_rps": 347.2, "time": "2026-12-06T16:15:07.329935+00:00", "unsuccessful": 12}
+{"event": "round_start", "id": "closed-detail-thinkgo-1", "number": 6, "time": "2026-12-06T16:15:08.337011+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkgo-1", "p99_ms": 33.183, "success_rps": 6583.833333333333, "time": "2026-12-06T16:15:08.468382+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkphp-fpm-1", "number": 7, "time": "2026-12-06T16:15:09.475867+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-thinkphp-fpm-1", "p99_ms": 299.519, "success_rps": 472.1, "time": "2026-12-06T16:15:10.031514+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-laravel-octane-1", "number": 8, "time": "2026-12-06T16:15:11.168736+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-laravel-octane-1", "p99_ms": 263.423, "success_rps": 751.7666666666667, "time": "2026-12-06T16:15:11.696121+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-iris-1", "number": 9, "time": "2026-12-06T16:15:12.701709+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-iris-1", "p99_ms": 285.439, "success_rps": 1477.4666666666667, "time": "2026-12-06T16:15:13.322449+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-gin-1", "number": 10, "time": "2026-12-06T16:15:14.335832+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-gin-1", "p99_ms": 421.887, "success_rps": 697.9333333333333, "time": "2026-12-06T16:15:14.475663+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-thinkphp-fpm-1", "number": 11, "time": "2026-12-06T16:15:15.485457+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-thinkphp-fpm-1", "p99_ms": 99.455, "success_rps": 1688.9333333333334, "time": "2026-12-06T16:15:15.802224+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-beego-1", "number": 12, "time": "2026-12-06T16:15:16.806247+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-beego-1", "p99_ms": 41.375, "success_rps": 4495.833333333333, "time": "2026-12-06T16:15:16.914851+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-beego-1", "number": 13, "time": "2026-12-06T16:15:17.917298+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-beego-1", "p99_ms": 807.423, "success_rps": 388.1333333333333, "time": "2026-12-06T16:15:18.459087+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-fiber-1", "number": 14, "time": "2026-12-06T16:15:19.468299+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-fiber-1", "p99_ms": 227.455, "success_rps": 841.5, "time": "2026-12-06T16:15:19.633024+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-thinkgo-1", "number": 15, "time": "2026-12-06T16:15:20.638611+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-thinkgo-1", "p99_ms": 457.215, "success_rps": 640.7666666666667, "time": "2026-12-06T16:15:21.221157+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-beego-1", "number": 16, "time": "2026-12-06T16:15:22.223532+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-beego-1", "p99_ms": 26.223, "success_rps": 7245.9, "time": "2026-12-06T16:15:24.192417+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-octane-1", "number": 17, "time": "2026-12-06T16:15:25.562122+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-octane-1", "p99_ms": 146.815, "success_rps": 1066.5666666666666, "time": "2026-12-06T16:15:26.413623+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-thinkgo-1", "number": 18, "time": "2026-12-06T16:15:27.415979+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-thinkgo-1", "p99_ms": 57.471, "success_rps": 3593.3333333333335, "time": "2026-12-06T16:15:27.480406+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-laravel-fpm-1", "number": 19, "time": "2026-12-06T16:15:28.482353+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-laravel-fpm-1", "p99_ms": 164.223, "success_rps": 747.5333333333333, "time": "2026-12-06T16:15:28.890945+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-beego-1", "number": 20, "time": "2026-12-06T16:15:29.893311+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-beego-1", "p99_ms": 928.767, "success_rps": 496.76666666666665, "time": "2026-12-06T16:15:30.316337+00:00", "unsuccessful": 53}
+{"event": "round_start", "id": "closed-order-iris-1", "number": 21, "time": "2026-12-06T16:15:31.320227+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-iris-1", "p99_ms": 1201.151, "success_rps": 271.5, "time": "2026-12-06T16:15:31.605714+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-gin-1", "number": 22, "time": "2026-12-06T16:15:32.607637+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-gin-1", "p99_ms": 492.031, "success_rps": 418.73333333333335, "time": "2026-12-06T16:15:32.766142+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-fiber-1", "number": 23, "time": "2026-12-06T16:15:33.768330+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-fiber-1", "p99_ms": 390.655, "success_rps": 512.9333333333333, "time": "2026-12-06T16:15:33.855135+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-iris-1", "number": 24, "time": "2026-12-06T16:15:34.857215+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-iris-1", "p99_ms": 31.615, "success_rps": 6748.633333333333, "time": "2026-12-06T16:15:35.049865+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-echo-1", "number": 25, "time": "2026-12-06T16:15:36.051718+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-echo-1", "p99_ms": 66.623, "success_rps": 3315.9, "time": "2026-12-06T16:15:36.690933+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-gin-1", "number": 26, "time": "2026-12-06T16:15:37.693376+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-gin-1", "p99_ms": 35.711, "success_rps": 4618.5, "time": "2026-12-06T16:15:37.852292+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-iris-1", "number": 27, "time": "2026-12-06T16:15:38.854209+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-iris-1", "p99_ms": 53.567, "success_rps": 3441.733333333333, "time": "2026-12-06T16:15:39.116059+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkphp-fpm-1", "number": 28, "time": "2026-12-06T16:15:37.844694+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkphp-fpm-1", "p99_ms": 74.559, "success_rps": 1691.2, "time": "2026-12-06T16:15:38.152799+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-laravel-octane-1", "number": 29, "time": "2026-12-06T16:15:39.154613+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-laravel-octane-1", "p99_ms": 129.599, "success_rps": 989.5, "time": "2026-12-06T16:15:39.562619+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-echo-1", "number": 30, "time": "2026-12-06T16:15:40.564469+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-echo-1", "p99_ms": 474.111, "success_rps": 456.6333333333333, "time": "2026-12-06T16:15:40.893069+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-gin-1", "number": 31, "time": "2026-12-06T16:15:41.895355+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-gin-1", "p99_ms": 33.247, "success_rps": 5925.133333333333, "time": "2026-12-06T16:15:42.035580+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-laravel-fpm-1", "number": 32, "time": "2026-12-06T16:15:43.037714+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-laravel-fpm-1", "p99_ms": 248.575, "success_rps": 506.1333333333333, "time": "2026-12-06T16:15:43.519594+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkphp-fpm-1", "number": 33, "time": "2026-12-06T16:15:44.521957+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkphp-fpm-1", "p99_ms": 213.247, "success_rps": 847.1, "time": "2026-12-06T16:15:46.368719+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-laravel-fpm-1", "number": 34, "time": "2026-12-06T16:15:47.371042+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-laravel-fpm-1", "p99_ms": 2016.255, "success_rps": 213.26666666666668, "time": "2026-12-06T16:15:47.974286+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkgo-1", "number": 35, "time": "2026-12-06T16:15:48.980113+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkgo-1", "p99_ms": 510.463, "success_rps": 583.1666666666666, "time": "2026-12-06T16:15:49.032128+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-echo-1", "number": 36, "time": "2026-12-06T16:15:50.036811+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-echo-1", "p99_ms": 2500.607, "success_rps": 214.63333333333333, "time": "2026-12-06T16:15:50.084828+00:00", "unsuccessful": 16}
+{"event": "round_start", "id": "closed-catalog-fiber-1", "number": 37, "time": "2026-12-06T16:15:51.089143+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-fiber-1", "p99_ms": 58.687, "success_rps": 3303.0666666666666, "time": "2026-12-06T16:15:51.148213+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-fiber-1", "number": 38, "time": "2026-12-06T16:15:52.153614+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-fiber-1", "p99_ms": 319.487, "success_rps": 919.7, "time": "2026-12-06T16:15:52.214671+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-fpm-1", "number": 39, "time": "2026-12-06T16:15:53.231609+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-fpm-1", "p99_ms": 344.063, "success_rps": 434.1666666666667, "time": "2026-12-06T16:15:53.297239+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-gin-1", "number": 40, "time": "2026-12-06T16:15:54.303026+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-gin-1", "p99_ms": 163.711, "success_rps": 1556.9666666666667, "time": "2026-12-06T16:15:55.228391+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkgo-1", "number": 41, "time": "2026-12-06T16:15:56.235144+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-thinkgo-1", "p99_ms": 1267.711, "success_rps": 369.53333333333336, "time": "2026-12-06T16:15:56.838516+00:00", "unsuccessful": 63}
+{"event": "round_start", "id": "closed-ticket-iris-1", "number": 42, "time": "2026-12-06T16:15:57.842846+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-iris-1", "p99_ms": 564.735, "success_rps": 644.0333333333333, "time": "2026-12-06T16:15:58.122832+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-beego-1", "number": 43, "time": "2026-12-06T16:15:59.125718+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-beego-1", "p99_ms": 507.903, "success_rps": 734.1333333333333, "time": "2026-12-06T16:15:59.444377+00:00", "unsuccessful": 115}
+{"event": "round_start", "id": "closed-order-laravel-octane-1", "number": 44, "time": "2026-12-06T16:16:00.469261+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-order-laravel-octane-1", "p99_ms": 372.223, "success_rps": 405.8, "time": "2026-12-06T16:16:00.821270+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-fpm-1", "number": 45, "time": "2026-12-06T16:16:01.827022+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-fpm-1", "p99_ms": 214.399, "success_rps": 578.4333333333333, "time": "2026-12-06T16:16:02.127544+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-laravel-fpm-2", "number": 46, "time": "2026-12-06T16:16:03.132530+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-laravel-fpm-2", "p99_ms": 225.791, "success_rps": 674.3333333333334, "time": "2026-12-06T16:16:03.974128+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-mixed-thinkphp-fpm-2", "number": 47, "time": "2026-12-06T16:16:04.976746+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-mixed-thinkphp-fpm-2", "p99_ms": 113.663, "success_rps": 1258.4333333333334, "time": "2026-12-06T16:16:05.406329+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-fiber-2", "number": 48, "time": "2026-12-06T16:16:06.413992+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-fiber-2", "p99_ms": 58.975, "success_rps": 4767.7, "time": "2026-12-06T16:16:06.833238+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-beego-2", "number": 49, "time": "2026-12-06T16:16:07.839581+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-beego-2", "p99_ms": 304.639, "success_rps": 813.8666666666667, "time": "2026-12-06T16:16:08.114759+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkgo-2", "number": 50, "time": "2026-12-06T16:16:09.122390+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkgo-2", "p99_ms": 25.199, "success_rps": 7369.533333333334, "time": "2026-12-06T16:16:09.437920+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-ticket-laravel-fpm-2", "number": 51, "time": "2026-12-06T16:16:08.991182+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-ticket-laravel-fpm-2", "p99_ms": 287.743, "success_rps": 508.93333333333334, "time": "2026-12-06T16:16:09.403409+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-gin-2", "number": 52, "time": "2026-12-06T16:16:10.405785+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-gin-2", "p99_ms": 62.207, "success_rps": 3437.8, "time": "2026-12-06T16:16:10.997370+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-detail-thinkphp-fpm-2", "number": 53, "time": "2026-12-06T16:16:12.002699+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-detail-thinkphp-fpm-2", "p99_ms": 58.463, "success_rps": 1841.5666666666666, "time": "2026-12-06T16:16:12.438141+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-catalog-fiber-2", "number": 54, "time": "2026-12-06T16:16:13.446069+00:00", "total": 135}
+{"event": "round_complete", "id": "closed-catalog-fiber-2", "p99_ms": 62.847, "success_rps": 2785.6666666666665, "time": "2026-12-06T16:16:13.643869+00:00", "unsuccessful": 0}
+{"event": "round_start", "id": "closed-order-thinkgo-2", "number": 55, "time": "2026-12-06T16:16:14.651801+00:00", "total": 135}

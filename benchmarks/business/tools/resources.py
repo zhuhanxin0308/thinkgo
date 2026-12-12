@@ -2,6 +2,8 @@
 
 import datetime
 import math
+import os
+import pathlib
 import threading
 import time
 
@@ -9,6 +11,20 @@ import psutil
 
 
 READ_ERRORS = (psutil.Error, OSError, AttributeError, NotImplementedError)
+# stat 去掉 PID 和括号中的进程名后，启动计数是从 state 开始的第 20 项。
+PROC_START_TICKS_OFFSET = 19
+CLOCK_TICKS_PER_SECOND = os.sysconf("SC_CLK_TCK")
+
+
+def _process_start_ticks(process):
+    # 直接使用内核启动计数，避免 psutil 的墙钟创建时间随 WSL 校时变化。
+    raw = pathlib.Path(f"/proc/{process.pid}/stat").read_bytes()
+    head, separator, tail = raw.rpartition(b")")
+    fields = tail.split()
+    if (not separator or head.partition(b" (")[0] != str(process.pid).encode("ascii") or
+            len(fields) <= PROC_START_TICKS_OFFSET or not fields[PROC_START_TICKS_OFFSET].isdigit()):
+        raise OSError("进程启动计数无效")
+    return int(fields[PROC_START_TICKS_OFFSET])
 
 
 def _utc(timestamp):
@@ -46,6 +62,7 @@ def _cpu_seconds(process):
 def _process_snapshot(process):
     errors = []
     row = {"pid": process.pid, "errors": errors}
+    row["start_ticks"] = _read(process, "start_ticks", lambda: _process_start_ticks(process), errors)
     for field, operation, callback in (
         ("create_time", "create_time", process.create_time),
         ("ppid", "ppid", process.ppid), ("name", "name", process.name),
@@ -62,6 +79,11 @@ def _process_snapshot(process):
             row[field] = None
     if row["affinity"] is not None:
         row["affinity"] = sorted(set(row["affinity"]))
+    finished_ticks = _read(process, "start_ticks", lambda: _process_start_ticks(process), errors)
+    if finished_ticks != row["start_ticks"]:
+        # 读取资源期间发生退出或 PID 复用时，不能拼接两个进程的计数。
+        errors.append(_error(process.pid, "identity", "ProcessIdentityChanged"))
+        row["start_ticks"] = None
     return row
 
 
@@ -95,6 +117,7 @@ class Sampler:
         self._missed_intervals = 0
         self._started_wall = None
         self._started_monotonic = None
+        self._started_boot_ticks = None
 
     def start(self):
         if self._started:
@@ -102,6 +125,7 @@ class Sampler:
         self._started = True
         self._started_wall = time.time()
         self._started_monotonic = time.monotonic()
+        self._started_boot_ticks = time.clock_gettime(time.CLOCK_BOOTTIME) * CLOCK_TICKS_PER_SECOND
         self._safe_capture()
         self._thread = threading.Thread(target=self._loop, name="business-resource-sampler", daemon=True)
         self._thread.start()
@@ -121,10 +145,12 @@ class Sampler:
             "schema_version": 1, "started_at": _utc(self._started_wall), "finished_at": _utc(finished_wall),
             "elapsed_seconds": elapsed, "interval_seconds": self.interval,
             "missed_intervals": self._missed_intervals, "roots": self.groups,
+            "started_boot_ticks": self._started_boot_ticks, "clock_ticks_per_second": CLOCK_TICKS_PER_SECOND,
             "samples": self._samples, "groups": {name: self._summarize(name) for name in self.groups},
             "sampling_limits": (
-                "CPU只累加每个(pid,create_time)的user+system，不重复累加children时间；既有进程使用首末差，"
+                "CPU只累加每个(pid,start_ticks)的user+system，不重复累加children时间；既有进程使用首末差，"
                 "窗口内出生的已观察进程从零计。相邻采样间完整出生退出的进程无法观察；已观察进程消失时标记CPU不完整。"
+                "进程身份和出生边界使用内核启动计数及CLOCK_BOOTTIME，不依赖可校准的墙钟时间。"
                 "内存为采样峰值而非连续峰值；RSS逐进程求和包含共享页重复，仅PSS完整时使用PSS。"
             ),
         }
@@ -164,7 +190,7 @@ class Sampler:
             for pid in pids:
                 try:
                     process = psutil.Process(pid)
-                    created = process.create_time()
+                    created = _process_start_ticks(process)
                     if not _finite(created):
                         errors.append(_error(pid, "root_identity", "InvalidCounter"))
                         continue
@@ -187,6 +213,10 @@ class Sampler:
         for pid in sorted(processes):
             row = _process_snapshot(processes[pid])
             owners = memberships[pid]
+            known = self._root_identities.get(pid)
+            if known is not None and row["start_ticks"] is not None and known != row["start_ticks"]:
+                for name in owners:
+                    sample["groups"][name]["errors"].append(_error(pid, "root_identity", "RootPIDReused"))
             if len(owners) > 1:
                 sample["overlapping_processes"].append({"process": row, "groups": sorted(owners)})
                 for name in owners:
@@ -214,7 +244,7 @@ class Sampler:
             if not rows or group["errors"]:
                 cpu_complete = False
             memory_valid = bool(rows) and not group["errors"] and all(
-                row["create_time"] is not None and row["rss_bytes"] is not None for row in rows)
+                row["start_ticks"] is not None and row["rss_bytes"] is not None for row in rows)
             pss_valid = memory_valid and all(row["pss_bytes"] is not None for row in rows)
             missing += int(not memory_valid)
             rss_complete = rss_complete and memory_valid
@@ -226,7 +256,7 @@ class Sampler:
             for row in rows:
                 errors.extend({"sample": index, "timestamp": sample["timestamp"], **error}
                               for error in row["errors"])
-                created, value = row["create_time"], row["cpu_seconds"]
+                created, value = row["start_ticks"], row["cpu_seconds"]
                 if created is None:
                     cpu_complete = False
                     continue
@@ -237,7 +267,7 @@ class Sampler:
                     continue
                 if identity not in states:
                     # 后出生进程的全部累计CPU均属于窗口；旧进程只计算首样本以后的增量。
-                    baseline = 0 if created >= self._started_wall else value
+                    baseline = 0 if created >= self._started_boot_ticks else value
                     states[identity] = {"baseline": baseline, "last": value}
                 elif value < states[identity]["last"]:
                     cpu_complete = False
