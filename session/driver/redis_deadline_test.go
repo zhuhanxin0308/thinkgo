@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,8 @@ func TestSessionRedisReadHonorsInFlightDeadline(t *testing.T) {
 	}
 	select {
 	case err := <-result:
-		if err == nil || ctx.Err() == nil {
+		// 驱动返回期限错误时，上下文计时器可能仍在等待调度。
+		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Session 阻塞读取未按请求期限失败: %v", err)
 		}
 	case <-time.After(verificationBudget):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,14 +39,7 @@ func testIsolatedRedisKeyLayout(t *testing.T, config map[string]any, prefix stri
 			if backend.isolatedRoot != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				iter := backend.client.Scan(ctx, 0, redisScanPattern(backend.isolatedRoot), 128).Iterator()
-				for iter.Next(ctx) {
-					if err := backend.client.Del(ctx, iter.Val()).Err(); err != nil {
-						t.Error(err)
-						break
-					}
-				}
-				if err := iter.Err(); err != nil {
+				if err := deleteTestPrefix(ctx, backend, backend.isolatedRoot); err != nil {
 					t.Error(err)
 				}
 			} else if err := backend.Clear(); err != nil {
@@ -262,5 +256,50 @@ func TestIsolatedRedisLayoutMalformedNamesRemainAmbiguous(t *testing.T) {
 		if allow, err := redisClearKeyEligible(key, "__", "__"); allow || !errors.Is(err, ErrAmbiguousRedisClearScope) {
 			t.Fatalf("malformed layout %q: %v %v", suffix, allow, err)
 		}
+	}
+}
+
+const cleanupScanBatch = 256
+
+// 只清理用例专属的物理前缀。先完成扫描并核对错误，再按批次删除。
+func deleteTestPrefix(ctx context.Context, backend *Redis, prefix string) error {
+	if prefix == "" {
+		return ErrUnsafeRedisFlush
+	}
+	iter := backend.client.Scan(ctx, 0, redisScanPattern(prefix), cleanupScanBatch).Iterator()
+	keys := slices.Collect(iter.Vals(ctx))
+	if err := iter.Err(); err != nil {
+		return err
+	}
+	for batch := range slices.Chunk(keys, cleanupScanBatch) {
+		if err := backend.client.Del(ctx, batch...).Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// 清理跨页键时不能因边扫描边删除而遗漏，也不能让通配符扩大测试前缀。
+func TestCleanupRedisPrefixSpansPages(t *testing.T) {
+	backend := newConditionalRedis(t)
+	ctx := t.Context()
+	const prefix = "fixture:*:"
+	const neighbor = "fixture:other:1"
+	if err := backend.client.Set(ctx, neighbor, "keep", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range cleanupScanBatch + 1 {
+		if err := backend.client.Set(ctx, prefix+strconv.Itoa(i), "fixture", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := deleteTestPrefix(ctx, backend, ""); !errors.Is(err, ErrUnsafeRedisFlush) {
+		t.Fatalf("空前缀应被拒绝: %v", err)
+	}
+	if err := deleteTestPrefix(ctx, backend, prefix); err != nil {
+		t.Fatal(err)
+	}
+	if remaining, err := backend.client.Keys(ctx, "fixture:*").Result(); err != nil || len(remaining) != 1 || remaining[0] != neighbor {
+		t.Fatalf("前缀清理范围错误: %v %v", remaining, err)
 	}
 }
