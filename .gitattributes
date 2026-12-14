@@ -7,6 +7,7 @@ go.sum text eol=lf
 
 # 项目文本统一使用 LF；Windows 批处理保留原生 CRLF。
 *.md text eol=lf
+*.svg text eol=lf
 *.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
@@ -18,6 +19,3 @@ go.sum text eol=lf
 *.dll binary
 *.so binary
 *.dylib binary
-
-# 本批性能证据保留原始字节与导出空白，避免格式化破坏归档校验值。
-docs/benchmarks/2026-12-07-main/** -text -whitespace

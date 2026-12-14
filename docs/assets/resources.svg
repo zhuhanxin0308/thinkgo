@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="396" viewBox="0 0 1000 396" role="img" aria-labelledby="title description">
+  <title id="title">混合业务资源开销 · 2026-12-07</title>
+  <desc id="description">CPU 为每次成功请求耗时，PSS 为进程树内存峰值。三轮中位数。每列横条按本列最大值缩放。</desc>
+  <style>text{font-family:Arial,"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:18px;fill:#213850;font-variant-numeric:tabular-nums} .label{fill:#465c72;font-size:16px} .title{font-size:23px;font-weight:700;fill:#122d46} .primary text{fill:#075e56;font-weight:700} .primary path{stroke:#098475} path{stroke:#7896b7;stroke-width:4} .track{stroke:#e1e9f1;stroke-width:4}</style>
+  <rect width="1000" height="396" rx="12" fill="#f8fafc"/>
+  <text x="22" y="34" class="title">混合业务资源开销</text>
+  <text x="976" y="33" text-anchor="end" class="label">CPU 为每次成功请求耗时，PSS 为进程树内存峰值</text>
+  <text x="22" y="70" class="label">运行配置</text>
+  <text class="label" x="297.5" y="70" text-anchor="middle">闭环 CPU (ms)</text>
+  <text class="label" x="492.5" y="70" text-anchor="middle">开放 CPU (ms)</text>
+  <text class="label" x="687.5" y="70" text-anchor="middle">闭环 PSS (MiB)</text>
+  <text class="label" x="882.5" y="70" text-anchor="middle">开放 PSS (MiB)</text>
+  <rect x="10" y="80" width="980" height="34" rx="5" fill="#dff3ef"/>
+  <g class="primary">
+    <text x="22" y="101">ThinkGo</text>
+    <text x="297.5" y="101" text-anchor="middle">0.732</text>
+    <line class="track" x1="216" x2="379" y1="108" y2="108"/><path d="M216 108h30.35"/>
+    <text x="492.5" y="101" text-anchor="middle">1.129</text>
+    <line class="track" x1="411" x2="574" y1="108" y2="108"/><path d="M411 108h56.02"/>
+    <text x="687.5" y="101" text-anchor="middle">38.2</text>
+    <line class="track" x1="606" x2="769" y1="108" y2="108"/><path d="M606 108h5.32"/>
+    <text x="882.5" y="101" text-anchor="middle">46.8</text>
+    <line class="track" x1="801" x2="964" y1="108" y2="108"/><path d="M801 108h6.49"/>
+  </g>
+  <g>
+    <text x="22" y="135">Gin</text>
+    <text x="297.5" y="135" text-anchor="middle">0.647</text>
+    <line class="track" x1="216" x2="379" y1="142" y2="142"/><path d="M216 142h26.83"/>
+    <text x="492.5" y="135" text-anchor="middle">1.056</text>
+    <line class="track" x1="411" x2="574" y1="142" y2="142"/><path d="M411 142h52.40"/>
+    <text x="687.5" y="135" text-anchor="middle">35.4</text>
+    <line class="track" x1="606" x2="769" y1="142" y2="142"/><path d="M606 142h4.93"/>
+    <text x="882.5" y="135" text-anchor="middle">44.0</text>
+    <line class="track" x1="801" x2="964" y1="142" y2="142"/><path d="M801 142h6.10"/>
+  </g>
+  <g>
+    <text x="22" y="169">Echo</text>
+    <text x="297.5" y="169" text-anchor="middle">0.636</text>
+    <line class="track" x1="216" x2="379" y1="176" y2="176"/><path d="M216 176h26.37"/>
+    <text x="492.5" y="169" text-anchor="middle">1.022</text>
+    <line class="track" x1="411" x2="574" y1="176" y2="176"/><path d="M411 176h50.71"/>
+    <text x="687.5" y="169" text-anchor="middle">25.2</text>
+    <line class="track" x1="606" x2="769" y1="176" y2="176"/><path d="M606 176h3.51"/>
+    <text x="882.5" y="169" text-anchor="middle">33.6</text>
+    <line class="track" x1="801" x2="964" y1="176" y2="176"/><path d="M801 176h4.66"/>
+  </g>
+  <g>
+    <text x="22" y="203">Fiber</text>
+    <text x="297.5" y="203" text-anchor="middle">0.841</text>
+    <line class="track" x1="216" x2="379" y1="210" y2="210"/><path d="M216 210h34.87"/>
+    <text x="492.5" y="203" text-anchor="middle">0.986</text>
+    <line class="track" x1="411" x2="574" y1="210" y2="210"/><path d="M411 210h48.92"/>
+    <text x="687.5" y="203" text-anchor="middle">28.7</text>
+    <line class="track" x1="606" x2="769" y1="210" y2="210"/><path d="M606 210h4.00"/>
+    <text x="882.5" y="203" text-anchor="middle">36.7</text>
+    <line class="track" x1="801" x2="964" y1="210" y2="210"/><path d="M801 210h5.09"/>
+  </g>
+  <g>
+    <text x="22" y="237">Beego</text>
+    <text x="297.5" y="237" text-anchor="middle">0.837</text>
+    <line class="track" x1="216" x2="379" y1="244" y2="244"/><path d="M216 244h34.71"/>
+    <text x="492.5" y="237" text-anchor="middle">1.056</text>
+    <line class="track" x1="411" x2="574" y1="244" y2="244"/><path d="M411 244h52.40"/>
+    <text x="687.5" y="237" text-anchor="middle">32.6</text>
+    <line class="track" x1="606" x2="769" y1="244" y2="244"/><path d="M606 244h4.54"/>
+    <text x="882.5" y="237" text-anchor="middle">43.4</text>
+    <line class="track" x1="801" x2="964" y1="244" y2="244"/><path d="M801 244h6.02"/>
+  </g>
+  <g>
+    <text x="22" y="271">Iris</text>
+    <text x="297.5" y="271" text-anchor="middle">0.822</text>
+    <line class="track" x1="216" x2="379" y1="278" y2="278"/><path d="M216 278h34.08"/>
+    <text x="492.5" y="271" text-anchor="middle">1.018</text>
+    <line class="track" x1="411" x2="574" y1="278" y2="278"/><path d="M411 278h50.51"/>
+    <text x="687.5" y="271" text-anchor="middle">40.3</text>
+    <line class="track" x1="606" x2="769" y1="278" y2="278"/><path d="M606 278h5.61"/>
+    <text x="882.5" y="271" text-anchor="middle">48.6</text>
+    <line class="track" x1="801" x2="964" y1="278" y2="278"/><path d="M801 278h6.74"/>
+  </g>
+  <g>
+    <text x="22" y="305">ThinkPHP / FPM</text>
+    <text x="297.5" y="305" text-anchor="middle">1.946</text>
+    <line class="track" x1="216" x2="379" y1="312" y2="312"/><path d="M216 312h80.69"/>
+    <text x="492.5" y="305" text-anchor="middle">1.174</text>
+    <line class="track" x1="411" x2="574" y1="312" y2="312"/><path d="M411 312h58.25"/>
+    <text x="687.5" y="305" text-anchor="middle">56.2</text>
+    <line class="track" x1="606" x2="769" y1="312" y2="312"/><path d="M606 312h7.83"/>
+    <text x="882.5" y="305" text-anchor="middle">58.1</text>
+    <line class="track" x1="801" x2="964" y1="312" y2="312"/><path d="M801 312h8.06"/>
+  </g>
+  <g>
+    <text x="22" y="339">Laravel / FPM</text>
+    <text x="297.5" y="339" text-anchor="middle">3.931</text>
+    <line class="track" x1="216" x2="379" y1="346" y2="346"/><path d="M216 346h163.00"/>
+    <text x="492.5" y="339" text-anchor="middle">3.285</text>
+    <line class="track" x1="411" x2="574" y1="346" y2="346"/><path d="M411 346h163.00"/>
+    <text x="687.5" y="339" text-anchor="middle">85.4</text>
+    <line class="track" x1="606" x2="769" y1="346" y2="346"/><path d="M606 346h11.89"/>
+    <text x="882.5" y="339" text-anchor="middle">87.3</text>
+    <line class="track" x1="801" x2="964" y1="346" y2="346"/><path d="M801 346h12.11"/>
+  </g>
+  <g>
+    <text x="22" y="373">Laravel / Octane</text>
+    <text x="297.5" y="373" text-anchor="middle">3.436</text>
+    <line class="track" x1="216" x2="379" y1="380" y2="380"/><path d="M216 380h142.47"/>
+    <text x="492.5" y="373" text-anchor="middle">2.387</text>
+    <line class="track" x1="411" x2="574" y1="380" y2="380"/><path d="M411 380h118.44"/>
+    <text x="687.5" y="373" text-anchor="middle">1,170.3</text>
+    <line class="track" x1="606" x2="769" y1="380" y2="380"/><path d="M606 380h163.00"/>
+    <text x="882.5" y="373" text-anchor="middle">1,175.3</text>
+    <line class="track" x1="801" x2="964" y1="380" y2="380"/><path d="M801 380h163.00"/>
+  </g>
+</svg>
