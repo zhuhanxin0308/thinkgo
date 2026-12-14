@@ -10,6 +10,7 @@ runtime/
 # 本地审计与性能验证产物，源码和可复用测试仍保留在各自目录。
 /audit/
 /benchmark-results/
+/docs/benchmarks/
 
 # IDE 配置
 .idea/

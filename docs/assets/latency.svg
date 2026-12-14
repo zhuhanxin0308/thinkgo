@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="396" viewBox="0 0 1000 396" role="img" aria-labelledby="title description">
+  <title id="title">尾延迟 P99 · 2026-12-07</title>
+  <desc id="description">固定到达率 · 毫秒 · 越低越好。三轮中位数。每列横条按本列最大值缩放。</desc>
+  <style>text{font-family:Arial,"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:18px;fill:#213850;font-variant-numeric:tabular-nums} .label{fill:#465c72;font-size:16px} .title{font-size:23px;font-weight:700;fill:#122d46} .primary text{fill:#075e56;font-weight:700} .primary path{stroke:#098475} path{stroke:#7896b7;stroke-width:4} .track{stroke:#e1e9f1;stroke-width:4}</style>
+  <rect width="1000" height="396" rx="12" fill="#f8fafc"/>
+  <text x="22" y="34" class="title">尾延迟 P99</text>
+  <text x="976" y="33" text-anchor="end" class="label">固定到达率 · 毫秒 · 越低越好</text>
+  <text x="22" y="70" class="label">运行配置</text>
+  <text class="label" x="278" y="70" text-anchor="middle">商品目录</text>
+  <text class="label" x="434" y="70" text-anchor="middle">商品详情</text>
+  <text class="label" x="590" y="70" text-anchor="middle">事务下单</text>
+  <text class="label" x="746" y="70" text-anchor="middle">工单评论</text>
+  <text class="label" x="902" y="70" text-anchor="middle">混合业务</text>
+  <rect x="10" y="80" width="980" height="34" rx="5" fill="#dff3ef"/>
+  <g class="primary">
+    <text x="22" y="101">ThinkGo</text>
+    <text x="278" y="101" text-anchor="middle">3.337</text>
+    <line class="track" x1="216" x2="340" y1="108" y2="108"/><path d="M216 108h18.20"/>
+    <text x="434" y="101" text-anchor="middle">4.803</text>
+    <line class="track" x1="372" x2="496" y1="108" y2="108"/><path d="M372 108h39.54"/>
+    <text x="590" y="101" text-anchor="middle">3,426.303</text>
+    <line class="track" x1="528" x2="652" y1="108" y2="108"/><path d="M528 108h115.96"/>
+    <text x="746" y="101" text-anchor="middle">2,953.215</text>
+    <line class="track" x1="684" x2="808" y1="108" y2="108"/><path d="M684 108h122.72"/>
+    <text x="902" y="101" text-anchor="middle">2,615.295</text>
+    <line class="track" x1="840" x2="964" y1="108" y2="108"/><path d="M840 108h103.77"/>
+  </g>
+  <g>
+    <text x="22" y="135">Gin</text>
+    <text x="278" y="135" text-anchor="middle">4.987</text>
+    <line class="track" x1="216" x2="340" y1="142" y2="142"/><path d="M216 142h27.20"/>
+    <text x="434" y="135" text-anchor="middle">4.615</text>
+    <line class="track" x1="372" x2="496" y1="142" y2="142"/><path d="M372 142h37.99"/>
+    <text x="590" y="135" text-anchor="middle">3,158.015</text>
+    <line class="track" x1="528" x2="652" y1="142" y2="142"/><path d="M528 142h106.88"/>
+    <text x="746" y="135" text-anchor="middle">2,842.623</text>
+    <line class="track" x1="684" x2="808" y1="142" y2="142"/><path d="M684 142h118.13"/>
+    <text x="902" y="135" text-anchor="middle">2,521.087</text>
+    <line class="track" x1="840" x2="964" y1="142" y2="142"/><path d="M840 142h100.03"/>
+  </g>
+  <g>
+    <text x="22" y="169">Echo</text>
+    <text x="278" y="169" text-anchor="middle">3.873</text>
+    <line class="track" x1="216" x2="340" y1="176" y2="176"/><path d="M216 176h21.12"/>
+    <text x="434" y="169" text-anchor="middle">4.623</text>
+    <line class="track" x1="372" x2="496" y1="176" y2="176"/><path d="M372 176h38.06"/>
+    <text x="590" y="169" text-anchor="middle">3,158.015</text>
+    <line class="track" x1="528" x2="652" y1="176" y2="176"/><path d="M528 176h106.88"/>
+    <text x="746" y="169" text-anchor="middle">2,918.399</text>
+    <line class="track" x1="684" x2="808" y1="176" y2="176"/><path d="M684 176h121.28"/>
+    <text x="902" y="169" text-anchor="middle">2,656.255</text>
+    <line class="track" x1="840" x2="964" y1="176" y2="176"/><path d="M840 176h105.39"/>
+  </g>
+  <g>
+    <text x="22" y="203">Fiber</text>
+    <text x="278" y="203" text-anchor="middle">3.803</text>
+    <line class="track" x1="216" x2="340" y1="210" y2="210"/><path d="M216 210h20.74"/>
+    <text x="434" y="203" text-anchor="middle">4.583</text>
+    <line class="track" x1="372" x2="496" y1="210" y2="210"/><path d="M372 210h37.73"/>
+    <text x="590" y="203" text-anchor="middle">3,663.871</text>
+    <line class="track" x1="528" x2="652" y1="210" y2="210"/><path d="M528 210h124.00"/>
+    <text x="746" y="203" text-anchor="middle">2,818.047</text>
+    <line class="track" x1="684" x2="808" y1="210" y2="210"/><path d="M684 210h117.11"/>
+    <text x="902" y="203" text-anchor="middle">2,623.487</text>
+    <line class="track" x1="840" x2="964" y1="210" y2="210"/><path d="M840 210h104.09"/>
+  </g>
+  <g>
+    <text x="22" y="237">Beego</text>
+    <text x="278" y="237" text-anchor="middle">3.771</text>
+    <line class="track" x1="216" x2="340" y1="244" y2="244"/><path d="M216 244h20.57"/>
+    <text x="434" y="237" text-anchor="middle">5.315</text>
+    <line class="track" x1="372" x2="496" y1="244" y2="244"/><path d="M372 244h43.75"/>
+    <text x="590" y="237" text-anchor="middle">2,879.487</text>
+    <line class="track" x1="528" x2="652" y1="244" y2="244"/><path d="M528 244h97.45"/>
+    <text x="746" y="237" text-anchor="middle">2,983.935</text>
+    <line class="track" x1="684" x2="808" y1="244" y2="244"/><path d="M684 244h124.00"/>
+    <text x="902" y="237" text-anchor="middle">2,668.543</text>
+    <line class="track" x1="840" x2="964" y1="244" y2="244"/><path d="M840 244h105.88"/>
+  </g>
+  <g>
+    <text x="22" y="271">Iris</text>
+    <text x="278" y="271" text-anchor="middle">5.635</text>
+    <line class="track" x1="216" x2="340" y1="278" y2="278"/><path d="M216 278h30.73"/>
+    <text x="434" y="271" text-anchor="middle">4.963</text>
+    <line class="track" x1="372" x2="496" y1="278" y2="278"/><path d="M372 278h40.86"/>
+    <text x="590" y="271" text-anchor="middle">3,074.047</text>
+    <line class="track" x1="528" x2="652" y1="278" y2="278"/><path d="M528 278h104.04"/>
+    <text x="746" y="271" text-anchor="middle">2,775.039</text>
+    <line class="track" x1="684" x2="808" y1="278" y2="278"/><path d="M684 278h115.32"/>
+    <text x="902" y="271" text-anchor="middle">3,125.247</text>
+    <line class="track" x1="840" x2="964" y1="278" y2="278"/><path d="M840 278h124.00"/>
+  </g>
+  <g>
+    <text x="22" y="305">ThinkPHP / FPM</text>
+    <text x="278" y="305" text-anchor="middle">4.391</text>
+    <line class="track" x1="216" x2="340" y1="312" y2="312"/><path d="M216 312h23.95"/>
+    <text x="434" y="305" text-anchor="middle">11.647</text>
+    <line class="track" x1="372" x2="496" y1="312" y2="312"/><path d="M372 312h95.88"/>
+    <text x="590" y="305" text-anchor="middle">2,818.047</text>
+    <line class="track" x1="528" x2="652" y1="312" y2="312"/><path d="M528 312h95.37"/>
+    <text x="746" y="305" text-anchor="middle">2,887.679</text>
+    <line class="track" x1="684" x2="808" y1="312" y2="312"/><path d="M684 312h120.00"/>
+    <text x="902" y="305" text-anchor="middle">2,715.647</text>
+    <line class="track" x1="840" x2="964" y1="312" y2="312"/><path d="M840 312h107.75"/>
+  </g>
+  <g>
+    <text x="22" y="339">Laravel / FPM</text>
+    <text x="278" y="339" text-anchor="middle">22.735</text>
+    <line class="track" x1="216" x2="340" y1="346" y2="346"/><path d="M216 346h124.00"/>
+    <text x="434" y="339" text-anchor="middle">15.063</text>
+    <line class="track" x1="372" x2="496" y1="346" y2="346"/><path d="M372 346h124.00"/>
+    <text x="590" y="339" text-anchor="middle">2,807.807</text>
+    <line class="track" x1="528" x2="652" y1="346" y2="346"/><path d="M528 346h95.03"/>
+    <text x="746" y="339" text-anchor="middle">2,906.111</text>
+    <line class="track" x1="684" x2="808" y1="346" y2="346"/><path d="M684 346h120.77"/>
+    <text x="902" y="339" text-anchor="middle">2,834.431</text>
+    <line class="track" x1="840" x2="964" y1="346" y2="346"/><path d="M840 346h112.46"/>
+  </g>
+  <g>
+    <text x="22" y="373">Laravel / Octane</text>
+    <text x="278" y="373" text-anchor="middle">6.583</text>
+    <line class="track" x1="216" x2="340" y1="380" y2="380"/><path d="M216 380h35.90"/>
+    <text x="434" y="373" text-anchor="middle">7.399</text>
+    <line class="track" x1="372" x2="496" y1="380" y2="380"/><path d="M372 380h60.91"/>
+    <text x="590" y="373" text-anchor="middle">2,779.135</text>
+    <line class="track" x1="528" x2="652" y1="380" y2="380"/><path d="M528 380h94.06"/>
+    <text x="746" y="373" text-anchor="middle">2,820.095</text>
+    <line class="track" x1="684" x2="808" y1="380" y2="380"/><path d="M684 380h117.19"/>
+    <text x="902" y="373" text-anchor="middle">2,736.127</text>
+    <line class="track" x1="840" x2="964" y1="380" y2="380"/><path d="M840 380h108.56"/>
+  </g>
+</svg>
