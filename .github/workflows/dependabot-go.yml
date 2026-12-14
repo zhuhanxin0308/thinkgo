@@ -1,0 +1,99 @@
+name: Sync Dependabot Go modules
+
+on:
+  workflow_run:
+    workflows: ["Business benchmark response-contract tests"]
+    types: [requested]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-go-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+env:
+  BRANCH: ${{ github.event.workflow_run.head_branch }}
+  EXPECTED: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  prepare:
+    # 只信任默认分支上的脚本和源码。手动重跑、外部仓库和普通 PR 均不进入同步流程。
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/go_modules/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mod: ${{ steps.tidy.outputs.mod }}
+      sum: ${{ steps.tidy.outputs.sum }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: 仅在只读作业中整理业务基准模块
+        id: tidy
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOENV: "off"
+          GOVCS: "*:off"
+          GOPROXY: https://proxy.golang.org
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$EXPECTED"
+          python3 -I scripts/dependabot_go.py "$EXPECTED"
+
+  sync:
+    needs: prepare
+    if: needs.prepare.outputs.mod != '' && needs.prepare.outputs.sum != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+    steps:
+      # 写入作业不检出代码、不下载制品。分支、文件路径、触发的工作流均不由生成的清单指定。
+      - name: 核对原始 PR 并按提交号原子更新两个清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          MOD: ${{ needs.prepare.outputs.mod }}
+          SUM: ${{ needs.prepare.outputs.sum }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" == dependabot/go_modules/* ]]
+          gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base="$BASE" \
+            -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" |
+            jq -e 'length == 1 and (.[0] |
+              .user.login == "dependabot[bot]" and
+              .base.repo.full_name == env.GITHUB_REPOSITORY and .base.ref == env.BASE and
+              .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
+              .head.sha == env.EXPECTED)' >/dev/null
+          commit=$(gh api graphql -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" \
+            -f expected="$EXPECTED" -f mod="$MOD" -f sum="$SUM" \
+            -f query='mutation($repo:String!, $branch:String!, $expected:GitObjectID!, $mod:Base64String!, $sum:Base64String!) {
+              createCommitOnBranch(input:{
+                branch:{repositoryNameWithOwner:$repo, branchName:$branch}
+                expectedHeadOid:$expected
+                message:{headline:"fix(deps): 同步业务基准模块依赖", body:"【修改原因】\n- 根模块依赖升级。\n\n【修改内容】\n1. 按本地替换关系整理依赖。\n\n【影响范围】\n- 仅业务基准模块。\n\n【自测情况】\n- [x] 只读加载通过。"}
+                fileChanges:{additions:[
+                  {path:"benchmarks/business/go/go.mod", contents:$mod}
+                  {path:"benchmarks/business/go/go.sum", contents:$sum}
+                ]}
+              }) { commit { oid } }
+            }' --jq '.data.createCommitOnBranch.commit.oid')
+          # 令牌写入后显式触发两套完整检查，不依赖 push 事件，不启用自动合并。
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha)" == "$commit" ]]
+          gh workflow run framework-release.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          gh workflow run business-benchmark-contracts.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"

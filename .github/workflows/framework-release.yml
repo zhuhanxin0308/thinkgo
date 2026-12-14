@@ -7,6 +7,8 @@ on:
     tags:
       - 'v3.[0-9]+.[0-9]+'
   pull_request:
+  # 依赖同步提交通过显式分发重新跑完整检查。发布作业仍仅接受版本标签推送。
+  workflow_dispatch:
   release:
     types:
       - published
@@ -125,6 +127,7 @@ jobs:
           test ! -f go.work
           python3 -B -m unittest discover -s scripts -p 'test_check_release_files.py'
           python3 -B scripts/check_release_files.py
+          python3 -B -m unittest discover -s scripts -p 'test_dependabot_go.py'
           test -z "$(git status --porcelain)"
 
       - name: Verify framework module
@@ -311,6 +314,10 @@ jobs:
           CGO_ENABLED: '0'
           GOWORK: 'off'
         run: |
+          # 在异常处理器无法打印原调用栈时，仍能对照宿主 CPU、系统版本及 Go 运行时版本。
+          Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name
+          [System.Environment]::OSVersion.VersionString
+          go version
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -p 1 -mod=readonly -shuffle=on -count=1 ./...
@@ -454,8 +461,12 @@ jobs:
           GOARM: '7'
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y qemu-user
+          # QEMU 来自 Ubuntu。第三方软件源不可用时不应阻断 ARMv7 回归。
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$sources"
+          apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_sources[@]}" update -qq
+          sudo apt-get "${apt_sources[@]}" install --no-install-recommends -y qemu-user
           go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=45s -run '^TestLog(DriverFailureFallsBackToStderr|FlushDrainsPendingEntriesAndReturnsDriverErrors)$' ./log
           # 在真实 32 位执行中检查超宽计数，编译成功不能证明整数转换后仍保留原约束。
           go test -mod=readonly -exec qemu-arm -count=1 -v -timeout=120s -run '^(TestExactSchemaCountRange|TestExactCountNativeWordWidth|TestExactCountContainsKeepsDraftAndEvaluation|TestExactCountDynamicScopeSelectsOuterUnsignedLimit|TestRegistryUnsignedMinimumReportsDeclaredLimit|TestReviewRegistryKeepsUnsignedMaximumLength|TestRegistryCountDispatch|TestRegistryCountWithIndependentExactSample|TestRegistryInlineSchemaCountSnapshot|TestRegisterOperationFreezesInlineCountAndReference|TestRegisterTypedInlineArrayCount|TestRegisterDirectCountInResponseAndQuery|TestRegisterCallbackRequestBodyCount|TestInlineCountKeepsBooleanSchemasAndBusinessData|TestInlineCountKeepsReferenceAndInvalidCountErrors|TestInlineCountRejectsFractionsBeforeRounding|TestInlineCountKeepsIntegralDecimalForms|TestValidationLoaderKeepsNativeSamplesAndReferencedCounts)$' ./openapi
