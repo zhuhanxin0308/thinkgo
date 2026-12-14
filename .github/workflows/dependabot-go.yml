@@ -69,6 +69,18 @@ jobs:
           BASE: ${{ github.event.repository.default_branch }}
           MOD: ${{ needs.prepare.outputs.mod }}
           SUM: ${{ needs.prepare.outputs.sum }}
+          COMMIT_QUERY: |
+            mutation($repo:String!, $branch:String!, $expected:GitObjectID!, $mod:Base64String!, $sum:Base64String!) {
+              createCommitOnBranch(input:{
+                branch:{repositoryNameWithOwner:$repo, branchName:$branch}
+                expectedHeadOid:$expected
+                message:{headline:"fix(deps): 同步业务基准模块依赖", body:"【修改原因】\n- 根模块依赖升级。\n\n【修改内容】\n1. 按本地替换关系整理依赖。\n\n【影响范围】\n- 仅业务基准模块。\n\n【自测情况】\n- [x] 只读加载通过。"}
+                fileChanges:{additions:[
+                  {path:"benchmarks/business/go/go.mod", contents:$mod}
+                  {path:"benchmarks/business/go/go.sum", contents:$sum}
+                ]}
+              }) { commit { oid } }
+            }
         run: |
           set -euo pipefail
           [[ "$BRANCH" == dependabot/go_modules/* ]]
@@ -81,17 +93,7 @@ jobs:
               .head.sha == env.EXPECTED)' >/dev/null
           commit=$(gh api graphql -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" \
             -f expected="$EXPECTED" -f mod="$MOD" -f sum="$SUM" \
-            -f query='mutation($repo:String!, $branch:String!, $expected:GitObjectID!, $mod:Base64String!, $sum:Base64String!) {
-              createCommitOnBranch(input:{
-                branch:{repositoryNameWithOwner:$repo, branchName:$branch}
-                expectedHeadOid:$expected
-                message:{headline:"fix(deps): 同步业务基准模块依赖", body:"【修改原因】\n- 根模块依赖升级。\n\n【修改内容】\n1. 按本地替换关系整理依赖。\n\n【影响范围】\n- 仅业务基准模块。\n\n【自测情况】\n- [x] 只读加载通过。"}
-                fileChanges:{additions:[
-                  {path:"benchmarks/business/go/go.mod", contents:$mod}
-                  {path:"benchmarks/business/go/go.sum", contents:$sum}
-                ]}
-              }) { commit { oid } }
-            }' --jq '.data.createCommitOnBranch.commit.oid')
+            -f query="$COMMIT_QUERY" --jq '.data.createCommitOnBranch.commit.oid')
           # 令牌写入后显式触发两套完整检查，不依赖 push 事件，不启用自动合并。
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha)" == "$commit" ]]
