@@ -23,9 +23,8 @@ func testEpochScopedWatermarkCapacityAndRetirement(t *testing.T, c *Redis, tick 
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), c.opTimeout)
 		defer cancel()
-		keys := c.client.Scan(cleanup, 0, redisScanPattern(view.anchor), 128).Iterator()
-		for keys.Next(cleanup) {
-			_ = c.client.Del(cleanup, keys.Val()).Err()
+		if err := deleteTestPrefix(cleanup, c, view.anchor); err != nil {
+			t.Error(err)
 		}
 	})
 	old, err := c.issueEpochWritePermission(ctx, view, time.Second)

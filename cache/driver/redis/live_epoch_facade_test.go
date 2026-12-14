@@ -26,18 +26,8 @@ func cleanupEpochLivePrefix(tb testing.TB, client *Redis) {
 	tb.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		iter := client.client.Scan(ctx, 0, redisScanPattern(redisIsolatedRoot(client.prefix)+"e:"), 256).Iterator()
-		var keys []string
-		for iter.Next(ctx) {
-			keys = append(keys, iter.Val())
-		}
-		if err := iter.Err(); err != nil {
+		if err := deleteTestPrefix(ctx, client, redisIsolatedRoot(client.prefix)+"e:"); err != nil {
 			tb.Error(err)
-		}
-		for window := range slices.Chunk(keys, 256) {
-			if err := client.client.Del(ctx, window...).Err(); err != nil {
-				tb.Error(err)
-			}
 		}
 	})
 }

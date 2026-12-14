@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +51,8 @@ func TestRedisReadHonorsInFlightDeadline(t *testing.T) {
 	}
 	select {
 	case err := <-result:
-		if err == nil || ctx.Err() == nil {
+		// 套接字可能先于上下文计时器报告超时，直接核验调用方收到的期限错误。
+		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("阻塞读取未按请求期限失败: %v", err)
 		}
 	case <-time.After(verificationBudget):

@@ -152,15 +152,7 @@ func testEpochFacadeScopedClearAndColdStart(t *testing.T, client *Redis) {
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), client.opTimeout)
 		defer cancel()
-		// The test owns a unique Redis prefix; retire its raw control and data.
-		keys := client.client.Scan(cleanup, 0, redisScanPattern(redisIsolatedRoot(client.prefix)+"e:"), 128).Iterator()
-		for keys.Next(cleanup) {
-			if err := client.client.Del(cleanup, keys.Val()).Err(); err != nil {
-				t.Error(err)
-				break
-			}
-		}
-		if err := keys.Err(); err != nil {
+		if err := deleteTestPrefix(cleanup, client, redisIsolatedRoot(client.prefix)+"e:"); err != nil {
 			t.Error(err)
 		}
 	})
