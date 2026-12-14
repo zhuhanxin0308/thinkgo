@@ -1,7 +1,7 @@
 version: 2
 
 updates:
-  # Go 模块仅创建升级请求，不在 CI 中自动改写依赖清单。
+  # 只追踪框架直接升级。dependabot-go.yml 在同一 PR 内按本地 replace 同步基准模块的传递依赖。
   - package-ecosystem: gomod
     directory: /
     schedule:

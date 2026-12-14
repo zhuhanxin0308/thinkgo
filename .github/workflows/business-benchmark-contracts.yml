@@ -70,6 +70,8 @@ jobs:
           go-version-file: benchmarks/business/go/go.mod
           cache-dependency-path: benchmarks/business/go/go.sum
           check-latest: false
+      - name: 校验框架升级后的业务基准依赖
+        run: go -C benchmarks/business/go mod tidy -diff
       - name: Record tested source and toolchain
         shell: bash
         run: |
