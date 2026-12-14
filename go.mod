@@ -15,7 +15,7 @@ require (
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.6
 	github.com/oasdiff/yaml v0.1.1
-	github.com/quic-go/quic-go v0.63.0
+	github.com/quic-go/quic-go v0.66.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	go.mongodb.org/mongo-driver/v2 v2.11.0
