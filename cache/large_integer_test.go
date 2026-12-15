@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -160,6 +161,46 @@ func TestCacheExactNumericCounters(t *testing.T) {
 						t.Fatalf("删除后命中=%t，错误=%v", found, err)
 					}
 				})
+			}
+		})
+	}
+}
+
+// 只更新名称时，对象和数组中的整数必须按原值写回，包括可用浮点精确表示的大整数。
+func TestCacheUpdatePreservesNestedIntegers(t *testing.T) {
+	file, err := cacheDriver.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, backend := range map[string]Driver{"file": file, "redis": atomicOrderRedis(t)} {
+		t.Run(name, func(t *testing.T) {
+			manager := NewCache(nil, backend)
+			record := map[string]any{
+				"name": "原名", "id": int64(1 << 60),
+				"values": []any{int64(-1 << 60), 1e16, 42, 1.5},
+			}
+			if err := manager.Set("record", record); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{
+				"name": "原名", "id": json.Number("1152921504606846976"),
+				"values": []any{json.Number("-1152921504606846976"), 1e16, float64(42), 1.5},
+			}
+			if err := manager.Update("record", 0, func(value any, found bool) (any, bool, error) {
+				if !found || !reflect.DeepEqual(value, want) {
+					t.Fatalf("更新前读到 %#v，预期 %#v", value, want)
+				}
+				value.(map[string]any)["name"] = "新名"
+				return value, false, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want["name"] = "新名"
+			if got, found, err := manager.Get("record"); err != nil || !found || !reflect.DeepEqual(got, want) {
+				t.Errorf("更新后读到 %#v，预期 %#v，错误=%v", got, want, err)
+			}
+			if got, err := manager.GetMany([]string{"record"}); err != nil || !reflect.DeepEqual(got["record"], want) {
+				t.Errorf("批量读取结果 %#v，预期 %#v，错误=%v", got, want, err)
 			}
 		})
 	}
