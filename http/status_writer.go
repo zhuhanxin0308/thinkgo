@@ -125,12 +125,8 @@ func (w *statusTrackingResponseWriter) Write(body []byte) (int, error) {
 	if w.suppressBody {
 		return len(body), nil
 	}
-	if !responseAllowsBody(w.status) {
-		if len(body) == 0 {
-			return 0, nil
-		}
-		// 在掌握最终状态的边界标记拒写，业务包装器添加上下文后仍可区分独立网络错误。
-		return 0, httpwriter.RefuseWrite(http.ErrBodyNotAllowed)
+	if !httpwriter.AllowsBody(w.status) {
+		return httpwriter.BodylessWriter{}.Write(body)
 	}
 	if w.remainingLength == unknownResponseLength {
 		return w.ResponseWriter.Write(body)
@@ -155,7 +151,7 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 	w.status = statusCode
 	w.state = responseStateFinalCommitted
 	// 长度必须是提交钩子和编码协商之后的值。HEAD 及无实体状态只携带表示元数据。
-	if !w.suppressBody && responseAllowsBody(statusCode) && w.Header().Get("Transfer-Encoding") == "" {
+	if !w.suppressBody && httpwriter.AllowsBody(statusCode) && w.Header().Get("Transfer-Encoding") == "" {
 		if length := w.Header().Get("Content-Length"); length != "" {
 			if n, err := strconv.ParseUint(length, 10, 63); err == nil {
 				w.remainingLength = int64(n)
@@ -163,10 +159,6 @@ func (w *statusTrackingResponseWriter) commitFinal(statusCode int) {
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
-}
-
-func responseAllowsBody(status int) bool {
-	return status >= http.StatusOK && status != http.StatusNoContent && status != http.StatusNotModified
 }
 
 // 已提交的有效实体可在局部拒写或替代页送达后正常结束，漏发的定长字节和独立 I/O 错误仍须中止。

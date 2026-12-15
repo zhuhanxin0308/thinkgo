@@ -7,6 +7,26 @@ import (
 	"testing"
 )
 
+func TestBodylessWriterPreservesProtocolRefusal(t *testing.T) {
+	for _, status := range []int{http.StatusSwitchingProtocols, http.StatusNoContent, http.StatusResetContent, http.StatusNotModified} {
+		if AllowsBody(status) {
+			t.Errorf("状态 %d 不能写入正文", status)
+		}
+	}
+	for _, status := range []int{http.StatusOK, http.StatusPartialContent, http.StatusNotAcceptable, http.StatusInternalServerError} {
+		if !AllowsBody(status) {
+			t.Errorf("状态 %d 允许携带正文", status)
+		}
+	}
+	writer := BodylessWriter{}
+	if n, err := writer.Write(nil); n != 0 || err != nil {
+		t.Fatalf("空写入失败，字节=%d，错误=%v", n, err)
+	}
+	if n, err := writer.Write([]byte("正文")); n != 0 || !errors.Is(err, http.ErrBodyNotAllowed) || !IsOnlyWriteRefusal(err) {
+		t.Fatalf("未保留拒写原因，字节=%d，错误=%v", n, err)
+	}
+}
+
 type plainWriter struct{ http.ResponseWriter }
 type transparentWriter struct{ http.ResponseWriter }
 

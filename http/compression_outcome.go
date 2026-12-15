@@ -57,7 +57,7 @@ func (w *CompressionResponseWriter) recordBodyError(err error) {
 		if tracker := w.bodyPolicy; tracker != nil && tracker.Written() {
 			status = tracker.Status()
 		}
-		if !responseAllowsBody(status) {
+		if !httpwriter.AllowsBody(status) {
 			return
 		}
 	}
