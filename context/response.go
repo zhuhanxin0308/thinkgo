@@ -840,6 +840,9 @@ func (r *Response) clearEntitySource() {
 	if r == nil {
 		return
 	}
+	if r.header != nil {
+		r.header.clearDownloadDefaults()
+	}
 	r.body = nil
 	r.filePath = ""
 	r.fileRoot = ""

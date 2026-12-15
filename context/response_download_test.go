@@ -2,6 +2,7 @@ package context
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,55 @@ import (
 	"strings"
 	"testing"
 )
+
+// 替换下载内容后，构建中的头部快照和最终响应都不应再暴露原文件名。
+func TestDownloadReplacementClearsGeneratedHeaders(t *testing.T) {
+	const custom = "attachment; filename=public.txt"
+	root := t.TempDir()
+	for _, tc := range []struct {
+		name               string
+		replace            func(*Response) *Response
+		status             int
+		wantBody, wantType string
+		wantDisposition    string
+	}{
+		{"中止并返回 JSON", func(r *Response) *Response {
+			return r.Abort(http.StatusConflict, map[string]string{"error": "conflict"})
+		}, http.StatusConflict, "{\"error\":\"conflict\"}", "application/json", ""},
+		{"中止并返回文本", func(r *Response) *Response {
+			return r.Abort(http.StatusForbidden, "forbidden")
+		}, http.StatusForbidden, "forbidden", "text/plain", ""},
+		{"流式替换", func(r *Response) *Response {
+			return r.Stream(func(w io.Writer) error {
+				_, err := io.WriteString(w, "stream")
+				return err
+			})
+		}, http.StatusOK, "stream", "", ""},
+		{"空响应", func(r *Response) *Response { return r.NoContent() }, http.StatusNoContent, "", "", ""},
+		{"业务覆写", func(r *Response) *Response {
+			return r.Header("content-disposition", custom).ContentType("text/csv").Content("a,b")
+		}, http.StatusOK, "a,b", "text/csv", custom},
+		{"业务追加", func(r *Response) *Response {
+			return r.AddHeader("Content-Disposition", custom).Content("ok")
+		}, http.StatusOK, "ok", "text/plain", custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := tc.replace(NewResponse().DownloadSafe(root, "private.txt", "private.txt"))
+			if got := response.GetHeader("Content-Disposition"); got != tc.wantDisposition {
+				t.Errorf("响应仍保留错误的附件头 %q", got)
+			}
+			recorder := httptest.NewRecorder()
+			if err := response.Send(recorder); err != nil {
+				t.Fatal(err)
+			}
+			header := recorder.Result().Header
+			if recorder.Code != tc.status || recorder.Body.String() != tc.wantBody ||
+				header.Get("Content-Disposition") != tc.wantDisposition || !strings.HasPrefix(header.Get("Content-Type"), tc.wantType) {
+				t.Fatalf("替换响应错误，状态=%d，正文=%q，头=%v", recorder.Code, recorder.Body.String(), header)
+			}
+		})
+	}
+}
 
 // TestDownloadSafeRejectsTraversal 验证 DownloadSafe 拒绝越出根目录的路径。
 func TestDownloadSafeRejectsTraversal(t *testing.T) {

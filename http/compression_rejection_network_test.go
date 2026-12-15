@@ -5,11 +5,60 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
+
+func TestDownloadNegotiationClearsRejectedDisposition(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private.txt")
+	const body = "private content"
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, threshold := range []int{1, 1024} {
+		app := newTestHTTPApp(t, t.TempDir(), map[string]any{"enable": true, "min_size": threshold})
+		router := mustHTTPRoute(t, app)
+		if _, err := router.Get("/file", func(*fwcontext.Request) *fwcontext.Response {
+			return fwcontext.NewResponse().Download(file, "private.txt")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const custom = "attachment; filename=message.txt"
+		if _, err := router.Get("/message", func(*fwcontext.Request) *fwcontext.Response {
+			return fwcontext.NewResponse().Header("Content-Disposition", custom).Code(http.StatusNotAcceptable).Content("message")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		handler := newTestHTTPHandler(t, app)
+		for _, tc := range []struct {
+			path, encoding string
+			status         int
+			wantBody       string
+			disposition    string
+		}{
+			{"/file", "identity", http.StatusOK, body, "attachment; filename=\"private.txt\""},
+			{"/file", "gzip, identity;q=0", http.StatusNotAcceptable, "", ""},
+			{"/message", "identity", http.StatusNotAcceptable, "message", custom},
+		} {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Accept-Encoding", tc.encoding)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			header := recorder.Result().Header
+			if recorder.Code != tc.status || recorder.Body.String() != tc.wantBody ||
+				!strings.HasPrefix(header.Get("Content-Disposition"), tc.disposition) {
+				t.Fatalf("协商结果错误，状态=%d，正文=%q，头=%v", recorder.Code, recorder.Body.String(), header)
+			}
+			if tc.wantBody == "" && (header.Get("Content-Disposition") != "" || header.Get("Content-Type") != "" || header.Get("Content-Length") != "0") {
+				t.Errorf("阈值 %d，自动 406 仍然暴露原下载信息 %v", threshold, header)
+			}
+		}
+	}
+}
 
 // TestCompressionRejectionsCompleteOnTheWire 验证协商拒绝不是传输故障，HTTP/1 与 HTTP/2 均完整结束。
 func TestCompressionRejectionsCompleteOnTheWire(t *testing.T) {

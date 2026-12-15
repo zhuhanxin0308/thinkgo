@@ -545,7 +545,7 @@ func (w *CompressionResponseWriter) startPlainWriter() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
 		for name := range w.Header() {
 			switch http.CanonicalHeaderKey(name) {
-			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer":
+			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Disposition", "Content-Range", "Last-Modified", "Trailer":
 				delete(w.Header(), name)
 			}
 		}

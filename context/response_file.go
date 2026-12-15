@@ -44,6 +44,8 @@ func (r *Response) Download(filePath, filename string) *Response {
 		"Content-Disposition",
 		fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallbackName, extendedName),
 	)
+	r.header.downloadType = true
+	r.header.downloadDisposition = true
 	r.Header("Expires", "0")
 	// 下载默认可能包含私有数据，禁止共享缓存和浏览器持久缓存。
 	r.Header("Cache-Control", "private, no-store")
