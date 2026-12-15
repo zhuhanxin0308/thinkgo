@@ -37,6 +37,12 @@ type Registration struct {
 	Handler      HandlerFunc
 }
 
+// SupportsBatchFor 只为自身确认批量语义，防止嵌入路由器的包装器跳过自定义的单条注册逻辑。
+func (r *Router) SupportsBatchFor(target any) bool { return r != nil && target == r }
+
+// SupportsBatchFor 分组包装器必须显式声明如何处理整批路由。
+func (g *Group) SupportsBatchFor(target any) bool { return g != nil && target == g }
+
 // AddBatchWithCommit 在全部路由检查通过后按声明顺序提交关联契约，失败时整批不注册。
 func (r *Router) AddBatchWithCommit(batch []Registration, commit func([]RouteInfo) error, handlers ...middleware.Handler) ([]*Route, error) {
 	if r == nil {

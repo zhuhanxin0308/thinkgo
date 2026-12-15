@@ -50,6 +50,8 @@ type Endpoint struct {
 // 缺少此能力的第三方路由器仍可使用 Handle 注册单个接口。
 type BatchRouteRegistrar interface {
 	RouteRegistrar
+	// SupportsBatchFor 必须确认实际注册对象支持批量行为，不能靠内嵌对象的方法提升隐式加入。
+	SupportsBatchFor(target any) bool
 	AddBatchWithCommit([]route.Registration, func([]route.RouteInfo) error, ...middleware.Handler) ([]*route.Route, error)
 }
 
@@ -62,7 +64,7 @@ func HandleBatch(target RouteRegistrar, registry *Registry, endpoints []Endpoint
 		return ErrInvalidDocument
 	}
 	batch, ok := target.(BatchRouteRegistrar)
-	if len(endpoints) > 1 && !ok {
+	if len(endpoints) > 1 && (!ok || !batch.SupportsBatchFor(target)) {
 		return fmt.Errorf("%w: 多个接口必须使用支持批量提交的路由器", ErrUnsupportedRoute)
 	}
 	routes := make([]route.Registration, len(endpoints))

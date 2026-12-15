@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 	"github.com/zhuhanxin0308/thinkgo/v3/openapi"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 )
@@ -74,5 +75,33 @@ func TestCRUDRegistrationAtomic(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// 旧门面只重写单条注册，不能自动通过方法提升绕过分组前缀。
+type prefixedRegistrar struct{ *route.Router }
+
+func (r *prefixedRegistrar) AddWithCommit(method, path string, handler route.HandlerFunc, commit func(route.RouteInfo) error, handlers ...middleware.Handler) (*route.Route, error) {
+	return r.Router.AddWithCommit(method, "/v1"+path, handler, commit, handlers...)
+}
+
+func TestCRUDRejectsImplicitBatch(t *testing.T) {
+	r := &prefixedRegistrar{route.NewRouter()}
+	reg, err := openapi.NewRegistry(openapi3.Info{Title: "商品", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := openapi.Handle(r, reg, openapi.Operation{Method: http.MethodGet, Path: "/first", OperationID: "first"}, func() string { return "ok" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := items.Register(r, reg, itemHandlers); !errors.Is(err, openapi.ErrUnsupportedRoute) {
+		t.Fatalf("意外接受未声明批量语义的包装器 %v", err)
+	}
+	routes, err := r.Routes()
+	if err != nil || len(routes) != 1 || routes[0].Path != "/v1/first" {
+		t.Fatalf("原注册结果已变化 %v %v", routes, err)
+	}
+	if err := reg.ValidateRouter(r.Router, "/"); err != nil {
+		t.Fatal(err)
 	}
 }
