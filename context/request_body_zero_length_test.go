@@ -77,3 +77,66 @@ func TestZeroLengthBodyEmptyAndValidReplacement(t *testing.T) {
 		})
 	}
 }
+
+// TestEmptyReadJSON 验证空正文不代表空 JSON 文档，读取阶段的真实错误不能被掩盖。
+func TestEmptyReadJSON(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, override := range []bool{false, true} {
+			raw := httptest.NewRequest(method, "/?page=2", nil)
+			raw.Header.Set("Content-Type", "application/problem+json; charset=utf-8")
+			r := newRequestForTest(t, raw)
+			if override {
+				r.WithInput("")
+			}
+			if err := r.ValidateBody(); err != nil {
+				t.Fatal(method, override, err)
+			}
+			if err := r.Parse(); err != nil {
+				t.Fatal(method, override, err)
+			}
+			r.PostArray("tags")
+			src, err := r.Sources()
+			if err != nil || src.HasBody || len(src.Body) != 0 || r.All()["page"] != "2" || r.ParseError() != nil {
+				t.Fatalf("%s 空正文来源错误，覆盖=%t，结果=%+v，错误=%v", method, override, src, err)
+			}
+			var dst map[string]any
+			if !errors.Is(r.Json(&dst), ErrInvalidJSONBody) {
+				t.Fatal("显式解码仍要求完整文档")
+			}
+			r.WithInput(" ")
+			if !errors.Is(r.ValidateBody(), ErrInvalidJSONBody) {
+				t.Fatal("空白正文必须报错")
+			}
+			r.WithInput("")
+			if err := r.Parse(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readErr := errors.New("读取中断")
+	for _, tc := range []struct {
+		body io.Reader
+		want error
+	}{
+		{failingBodyReader{err: readErr}, readErr},
+		{strings.NewReader(" "), ErrInvalidJSONBody},
+		{strings.NewReader("{} "), ErrRequestBodyTooLarge},
+	} {
+		raw := httptest.NewRequest(http.MethodGet, "/", nil)
+		raw.Header.Set("Content-Type", "application/json")
+		r := newRequestForTest(t, raw, WithMaxBodyBytes(2))
+		raw.Body = io.NopCloser(tc.body)
+		if err := r.Parse(); !errors.Is(err, tc.want) {
+			t.Fatalf("实际流错误 %v，期望 %v", err, tc.want)
+		}
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		raw := httptest.NewRequest(method, "/", nil)
+		raw.Header.Set("Content-Type", "application/json")
+		r := newRequestForTest(t, raw)
+		r.SetMethod(http.MethodGet)
+		if !errors.Is(r.Parse(), ErrInvalidJSONBody) {
+			t.Fatalf("%s 空 JSON 未被拒绝", method)
+		}
+	}
+}

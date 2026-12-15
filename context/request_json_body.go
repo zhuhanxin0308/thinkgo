@@ -1,6 +1,15 @@
 package context
 
-import "fmt"
+import (
+	"fmt"
+	"net/http"
+)
+
+// GET 和 HEAD 可以只声明媒体类型。仅在实际字节数为零时调用，不能忽略空白或损坏的文档。
+func (r *Request) allowsAbsentJSON() bool {
+	method := r.Method(true)
+	return method == http.MethodGet || method == http.MethodHead
+}
 
 func (r *Request) parseJSONBody() {
 	r.prepareJSONBody(true)
@@ -15,6 +24,9 @@ func (r *Request) prepareJSONBody(materialize bool) {
 		body, err := r.readOriginalBody()
 		if err != nil {
 			r.setJSONError(err)
+			return
+		}
+		if len(body) == 0 && r.allowsAbsentJSON() && (r.raw == nil || r.raw.ContentLength <= 0) {
 			return
 		}
 		if materialize {

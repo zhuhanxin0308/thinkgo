@@ -469,7 +469,7 @@ func (r *Request) parseBody(materialize bool) error {
 	if err != nil {
 		return err
 	}
-	// JSON 无论是否为空都需要严格校验；先同步正文缓存，避免并发读取 Body 恢复状态。
+	// 先读取受限的真实正文，再决定是否需要校验 JSON，不能依赖长度头判空。
 	if isJSONMediaType(mediaType) {
 		r.prepareJSONBody(materialize)
 		return r.JSONError()
