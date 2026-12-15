@@ -2,6 +2,9 @@ package command
 
 import (
 	"fmt"
+	"go/build"
+	"io"
+	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
 	modeldb "github.com/zhuhanxin0308/thinkgo/v3/db"
@@ -25,9 +28,6 @@ func (c *MakeModel) Execute(input *console.Input, output *console.Output) error 
 		return fmt.Errorf("invalid model name: %w", err)
 	}
 	structName := target.name
-
-	// 统一把命令参数转换成结构体名和默认文件名，避免新模型继续沿用旧复数化命名习惯。
-	fileBaseName := modeldb.ToSnakeCase(structName)
 
 	// 模型只声明结构体即可参与自动装配，构造函数仅作为显式传入数据库时的便捷入口。
 	content := fmt.Sprintf(`package model
@@ -55,10 +55,31 @@ func New%s(database *db.DB) (*%s, error) {
 }
 `, structName, structName, structName, structName, structName, structName)
 
-	if err := writeAndRefreshGeneratedApplicationSource(c.App, target, "model", fileBaseName+".go", []byte(content)); err != nil {
+	filename, err := modelSourceFilename(structName, content)
+	if err != nil {
+		return fmt.Errorf("解析模型 %s 文件名失败: %w", structName, err)
+	}
+	if err := writeAndRefreshGeneratedApplicationSource(c.App, target, "model", filename, []byte(content)); err != nil {
 		return fmt.Errorf("create model %s: %w", structName, err)
 	}
 
 	output.Success(fmt.Sprintf("Model %s created successfully.", structName))
 	return nil
+}
+
+func modelSourceFilename(name, source string) (string, error) {
+	base := modeldb.ToSnakeCase(name)
+	// 留空 GOOS、GOARCH，让 go/build 排除所有平台专用文件，包括恰好匹配宿主的平台。
+	ctx := build.Context{OpenFile: func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(source)), nil
+	}}
+	match, err := ctx.MatchFile("", base+".go")
+	if err != nil {
+		return "", err
+	}
+	// MatchFile 也接受测试文件，生产模型必须单独避开这一后缀。
+	if !match || strings.HasSuffix(base, "_test") {
+		base += "_model"
+	}
+	return base + ".go", nil
 }

@@ -1,8 +1,10 @@
 package command
 
 import (
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +12,55 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
 )
+
+// Go 会将 _test 结尾的文件当作测试，并按目标系统和架构过滤带平台后缀的文件。
+func TestMakeModelKeepsSpecialNamesInProductionBuilds(t *testing.T) {
+	base := t.TempDir()
+	writeGeneratorTestModule(t, base)
+	cmd := &MakeModel{}
+	cmd.SetApp(&framework.App{BasePath: base})
+	// 先生成普通模型以建立应用，确保即使发现阶段成功也能检出被漏掉的类型。
+	names := []string{"Linux", "LabTest", "TargetLinux", "TargetAmd64", "TargetLinuxArm64"}
+	for _, name := range names {
+		if err := cmd.Execute(&console.Input{Args: []string{name}}, generatorTestOutput()); err != nil {
+			t.Fatalf("生成模型 %s 失败: %v", name, err)
+		}
+	}
+	discovery := readGeneratedFile(t, base, "app", "index", applicationDiscoveryFilename)
+	for _, name := range names {
+		if !strings.Contains(discovery, "&applicationModel."+name+"{}") {
+			t.Errorf("模型 %s 未以原类型名进入自动装配清单", name)
+		}
+	}
+	const want = "[lab_test_model.go linux.go target_amd64_model.go target_linux_arm64_model.go target_linux_model.go]"
+	for _, target := range []buildTarget{{os: "windows", arch: "amd64"}, {os: "linux", arch: "arm64"}} {
+		list := exec.CommandContext(t.Context(), "go", "list", "-mod=readonly", "-find", "-f", "{{.GoFiles}}", "./app/index/model")
+		list.Dir = base
+		list.Env = target.environment()
+		files, err := list.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(files)) != want {
+			t.Errorf("%s/%s 的模型编译文件错误: got=%s want=%s err=%v", target.os, target.arch, files, want, err)
+		}
+	}
+}
+
+func TestMakeModelPreservesConflictingSource(t *testing.T) {
+	base := t.TempDir()
+	writeGeneratorTestModule(t, base)
+	cmd := &MakeModel{}
+	cmd.SetApp(&framework.App{BasePath: base})
+	const original = "package model\n\ntype LabTestModel struct{}\n"
+	writeDiscoveryFixture(t, base, "app/index/model/lab_test_model.go", original)
+	if err := cmd.Execute(&console.Input{Args: []string{"LabTest"}}, generatorTestOutput()); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("模型文件冲突时应返回已存在错误: %v", err)
+	}
+	if got := readGeneratedFile(t, base, "app", "index", "model", "lab_test_model.go"); got != original {
+		t.Fatalf("冲突时改写了用户文件: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(base, "app/index/model/lab_test.go")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("冲突时不应生成测试文件: %v", err)
+	}
+}
 
 func TestMakeModelUsesCurrentORMConvention(t *testing.T) {
 	basePath := t.TempDir()
