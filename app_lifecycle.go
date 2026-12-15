@@ -246,13 +246,7 @@ func (app *App) ensureReadyLocked() error {
 			return err
 		}
 	}
-	if startupErr := app.StartupError(); startupErr != nil {
-		app.lifecycle.lock.Lock()
-		app.lifecycle.state = ApplicationStateFailed
-		app.lifecycle.lock.Unlock()
-		return startupErr
-	}
-	return app.bootProviders()
+	return app.bootProviders(true)
 }
 
 func (app *App) failedLifecycleError() error {
