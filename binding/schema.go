@@ -61,8 +61,7 @@ func operationWithDocumentation(input, output reflect.Type, operationID string, 
 			if item.description != "" {
 				parameter["description"] = item.description
 			}
-			kind := underlyingNode(item.node).typ.Kind()
-			if !underlyingNode(item.node).binary && (kind == reflect.Slice || kind == reflect.Array) {
+			if underlyingNode(item.node).multiValueParameter() {
 				parameter["style"], parameter["explode"] = "form", true
 				if location == "header" || location == "path" {
 					parameter["style"], parameter["explode"] = "simple", false

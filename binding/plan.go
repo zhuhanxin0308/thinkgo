@@ -471,6 +471,12 @@ func (plan *node) withElement(elem *node, err error) (*node, error) {
 	return plan, nil
 }
 
+// 文本解码器和二进制字段都接收单个字符串，即使底层类型是数组或切片。
+func (plan *node) multiValueParameter() bool {
+	kind := plan.typ.Kind()
+	return !plan.text && !plan.binary && (kind == reflect.Array || kind == reflect.Slice)
+}
+
 func validParameterNode(plan *node) bool {
 	plan = underlyingNode(plan)
 	if plan.rawJSON {
@@ -479,7 +485,7 @@ func validParameterNode(plan *node) bool {
 	if plan.binary {
 		return true
 	}
-	if plan.typ.Kind() == reflect.Array || plan.typ.Kind() == reflect.Slice {
+	if plan.multiValueParameter() {
 		plan = underlyingNode(plan.elem)
 	}
 	return plan.text || plan.typ.Kind() >= reflect.Bool && plan.typ.Kind() <= reflect.Float64 || plan.typ.Kind() == reflect.String

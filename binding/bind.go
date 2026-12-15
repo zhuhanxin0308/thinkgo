@@ -115,8 +115,7 @@ func Bind(request *fwcontext.Request, target any, options ...validate.Option) er
 			}
 		}
 		if exists && item.source != "body" {
-			kind := underlyingNode(item.node).typ.Kind()
-			if !underlyingNode(item.node).binary && (item.source == "header" || item.source == "cookie" || item.source == "path") && (kind == reflect.Slice || kind == reflect.Array) {
+			if (item.source == "header" || item.source == "cookie" || item.source == "path") && underlyingNode(item.node).multiValueParameter() {
 				var expanded []string
 				for _, value := range values {
 					for _, part := range strings.Split(value, ",") {
@@ -189,14 +188,7 @@ func (state *bindState) parameter(plan *node, values []string, path string) (any
 		state.fail(path, "type", "参数必须是 JSON 数值")
 		return nil, false
 	}
-	if plan.binary {
-		if len(values) != 1 {
-			state.fail(path, "duplicate", "标量参数只能提交一次")
-			return nil, false
-		}
-		return values[0], true
-	}
-	if plan.typ.Kind() == reflect.Slice || plan.typ.Kind() == reflect.Array {
+	if plan.multiValueParameter() {
 		if plan.typ.Kind() == reflect.Slice && len(values) > maxSliceBindingElements {
 			state.fail(path, "length", fmt.Sprintf("数组元素数量超过上限 %d", maxSliceBindingElements))
 			return nil, false
@@ -216,7 +208,7 @@ func (state *bindState) parameter(plan *node, values []string, path string) (any
 		return nil, false
 	}
 	text := values[0]
-	if plan.text || plan.typ.Kind() == reflect.String {
+	if plan.text || plan.binary || plan.typ.Kind() == reflect.String {
 		return text, true
 	}
 	switch plan.typ.Kind() {
