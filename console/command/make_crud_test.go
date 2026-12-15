@@ -24,6 +24,7 @@ type User struct {
 	ID int64 ` + "`thinkgo:\"id\" json:\"id\"`" + `
 	Name string ` + "`thinkgo:\"name\" json:\"name\" validate:\"required|length:2,32\"`" + `
 	Active bool ` + "`thinkgo:\"active\" json:\"active\" default:\"true\"`" + `
+	Rank int64 ` + "`thinkgo:\"rank\" json:\"rank\"`" + `
 	Note *string ` + "`thinkgo:\"note\" json:\"note\"`" + `
 	Secret string ` + "`thinkgo:\"secret\" json:\"-\"`" + `
 	Count int64 ` + "`thinkgo:\"count,readonly\" json:\"count\"`" + `
@@ -44,7 +45,7 @@ func newCRUDCommandFixture(t *testing.T) (*MakeCRUD, *console.Input, string) {
 	command.Configure()
 	command.SetApp(&framework.App{BasePath: basePath})
 	input := &console.Input{Args: []string{"User"}, Options: map[string]string{
-		"write": "Name,Active,Note", "read": "ID,Name,Active,Note", "path": "/users",
+		"write": "Name,Active,Rank,Note", "read": "ID,Name,Active,Rank,Note", "path": "/users",
 	}}
 	return command, input, basePath
 }
@@ -68,6 +69,7 @@ func TestMakeCRUDProducesRunnableBusinessAPI(t *testing.T) {
 		t.Fatal("生成的处理器模型没有进入应用发现清单")
 	}
 	writeDiscoveryFixture(t, basePath, "app/index/api/business_test.go", crudBusinessTestSource)
+	writeDiscoveryFixture(t, basePath, "app/index/api/patch_test.go", crudPatchTestSource)
 	process := exec.Command("go", "test", "-mod=mod", "./...", "-count=1")
 	process.Dir = basePath
 	process.Env = append(os.Environ(), "GOWORK=off")

@@ -87,7 +87,13 @@ func operationWithDocumentation(input, output reflect.Type, operationID string, 
 		for _, item := range fields {
 			required = required || item.requiredFromClient()
 		}
-		media := map[string]any{"schema": builder.componentSchema(bodyPlan, "request_"+mediaType, builder.objectDefinition)}
+		definition := builder.objectDefinition
+		marker, ok := plan.typ.FieldByName("Input")
+		if len(bodyFields) > 0 && ok && marker.Anonymous && marker.Type == reflect.TypeFor[Input]() && marker.Tag.Get("schema") == "patch" {
+			required = true
+			definition = builder.patchDefinition
+		}
+		media := map[string]any{"schema": builder.componentSchema(bodyPlan, "request_"+mediaType, definition)}
 		content := map[string]any{mediaType: media}
 		if len(formFields) > 0 {
 			content["multipart/form-data"] = media
@@ -232,6 +238,24 @@ func (builder *schemaBuilder) objectDefinition(plan *node) map[string]any {
 		properties[item.name] = builder.fieldSchema(item)
 	}
 	builder.objectPresence(plan, object)
+	return object
+}
+
+// CRUD 更新处理器允许省略任一字段，但只允许指针、切片和映射清空。
+// 仅调整本次请求体的字段副本，保留绑定计划中的 Optional 三态语义。
+func (builder *schemaBuilder) patchDefinition(body *node) map[string]any {
+	for index, item := range body.fields {
+		if !item.node.optional {
+			continue
+		}
+		switch item.node.elem.typ.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Map:
+			continue
+		}
+		body.fields[index].node = item.node.elem
+	}
+	object := builder.objectDefinition(body)
+	object["minProperties"] = 1
 	return object
 }
 

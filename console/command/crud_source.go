@@ -89,7 +89,7 @@ type {{.Name}}KeyInput struct {
 
 // {{.Name}}UpdateInput 更新{{.Name}}的请求参数，仅修改本次提交的字段。
 type {{.Name}}UpdateInput struct {
-	binding.Input
+	binding.Input {{tag (printf "schema:%q" "patch")}}
 	{{.KeyInput}} {{.Key.Type}} {{tag (printf "path:%q json:%q validate:%q" "id" "-" "required")}}
 	{{range .Update}}{{.InputName}} binding.Optional[{{.Type}}] {{tag .UpdateTag}}
 	{{end}}
@@ -179,13 +179,21 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
 )
 
-// Test{{.Name}}Routes 验证模型字段演进后，请求绑定、路由与响应文档仍可以完整注册。
+// Test{{.Name}}Routes 验证路由注册与更新请求的正文约束。
 func Test{{.Name}}Routes(t *testing.T) {
 	registry, err := openapi.NewRegistry(openapi3.Info{Title: {{q .Name}}, Version: "1"})
 	if err != nil { t.Fatal(err) }
 	router := route.NewRouter()
 	if err := Register{{.Name}}Routes(router, registry); err != nil { t.Fatal(err) }
 	if err := registry.ValidateRouter(router, {{.Name}}ResourcePath); err != nil { t.Fatal(err) }
-	if _, err := registry.JSON(context.Background()); err != nil { t.Fatal(err) }
+	document, err := registry.JSON(context.Background())
+	if err != nil { t.Fatal(err) }
+	spec, err := openapi3.NewLoader().LoadFromData(document)
+	if err != nil { t.Fatal(err) }
+	body := spec.Paths.Value({{.Name}}ResourcePath + "/{id}").Patch.RequestBody.Value
+	schema := body.Content["application/json"].Schema.Value
+	if !body.Required || schema.VisitJSON(map[string]any{}, openapi3.EnableJSONSchema2020()) == nil {
+		t.Fatal("更新请求必须至少提交一个可写字段")
+	}
 }
 `

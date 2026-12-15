@@ -1,5 +1,63 @@
 package command
 
+// crudPatchTestSource 无需数据库即可对照已注册的 PATCH 契约和 HTTP 校验。
+const crudPatchTestSource = `package api
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/zhuhanxin0308/thinkgo/v3"
+	"github.com/zhuhanxin0308/thinkgo/v3/openapi"
+	"github.com/zhuhanxin0308/thinkgo/v3/testkit"
+	model "example.com/project/app/index/model"
+)
+
+func TestGeneratedPatchContract(t *testing.T) {
+	registry, err := openapi.NewRegistry(openapi3.Info{Title: "更新用户", Version: "1"})
+	if err != nil { t.Fatal(err) }
+	host := testkit.New(t, testkit.Options{Register: func(app *framework.App) error {
+		if err := app.RegisterModel("User", &model.User{}); err != nil { return err }
+		return app.RegisterRouteLoader(func(app *framework.App) error {
+			return RegisterUserRoutes(app.Route(), registry)
+		})
+	}})
+	document, err := registry.JSON(t.Context())
+	if err != nil { t.Fatal(err) }
+	spec, err := openapi3.NewLoader().LoadFromData(document)
+	if err != nil { t.Fatal(err) }
+	body := spec.Paths.Value("/users/{id}").Patch.RequestBody.Value
+	if !body.Required { t.Error("PATCH 必须声明请求体必传") }
+	schema := body.Content["application/json"].Schema.Value
+	for _, test := range []struct {
+		input map[string]any
+		status int
+	}{
+		{map[string]any{}, http.StatusUnprocessableEntity},
+		{map[string]any{"active":nil}, http.StatusUnprocessableEntity},
+		{map[string]any{"rank":nil, "active":false}, http.StatusUnprocessableEntity},
+		{map[string]any{"name":"x"}, http.StatusUnprocessableEntity},
+		{map[string]any{"id":2}, http.StatusBadRequest},
+		{map[string]any{"active":false}, http.StatusOK},
+		{map[string]any{"rank":0}, http.StatusOK},
+		{map[string]any{"note":nil}, http.StatusOK},
+		{map[string]any{"name":"Ada"}, http.StatusOK},
+	} {
+		err := schema.VisitJSON(test.input, openapi3.EnableJSONSchema2020())
+		if (err == nil) != (test.status == http.StatusOK) {
+			t.Errorf("PATCH 契约与预期不符，输入 %#v，错误 %v", test.input, err)
+		}
+		if test.status != http.StatusOK {
+			response, err := host.JSON(http.MethodPatch, "/users/1", test.input)
+			if err != nil || response.Code != test.status { t.Errorf("PATCH 拒绝结果不符，输入 %#v，响应 %#v，错误 %v", test.input, response, err) }
+		}
+	}
+	response, err := host.JSON(http.MethodPatch, "/users/1", nil)
+	if err != nil || response.Code != http.StatusUnprocessableEntity { t.Fatalf("缺失正文未拒绝 %#v，%v", response, err) }
+}
+`
+
 // crudBusinessTestSource 在生成的独立应用内执行真实请求，覆盖数据白名单及事务边界。
 const crudBusinessTestSource = `//go:build cgo
 
@@ -25,7 +83,7 @@ func TestGeneratedBusinessAPI(t *testing.T) {
 	database, err := db.Connect(db.Config{Type: "sqlite", Database: filepath.Join(t.TempDir(), "api.sqlite"), MaxOpenConns: 1, MaxIdleConns: 1})
 	if err != nil { t.Fatal(err) }
 	t.Cleanup(func() { _ = database.Close() })
-	if _, err := database.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, active BOOLEAN NOT NULL, note TEXT NULL, secret TEXT NOT NULL DEFAULT 'private', count INTEGER DEFAULT 0)"); err != nil { t.Fatal(err) }
+	if _, err := database.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, active BOOLEAN NOT NULL, rank INTEGER NOT NULL, note TEXT NULL, secret TEXT NOT NULL DEFAULT 'private', count INTEGER DEFAULT 0)"); err != nil { t.Fatal(err) }
 	registry, err := openapi.NewRegistry(openapi3.Info{Title: "业务验收", Version: "1"})
 	if err != nil { t.Fatal(err) }
 	host := testkit.New(t, testkit.Options{Database: database, Register: func(app *framework.App) error {
@@ -34,16 +92,16 @@ func TestGeneratedBusinessAPI(t *testing.T) {
 			return RegisterUserRoutes(app.Route(), registry)
 		})
 	}})
-	create, err := host.JSON(http.MethodPost, "/users", map[string]any{"name":"Ada", "note":"memo"})
+	create, err := host.JSON(http.MethodPost, "/users", map[string]any{"name":"Ada", "note":"memo", "rank":7})
 	if err != nil || create.Code != http.StatusCreated { t.Fatalf("创建失败: %#v %v", create, err) }
 	created, err := testkit.DecodeJSON[UserOutput](create)
-	if err != nil || created.ID != 1 || !created.Active || created.Note == nil { t.Fatalf("创建数据错误: %#v %v", created, err) }
+	if err != nil || created.ID != 1 || !created.Active || created.Rank != 7 || created.Note == nil { t.Fatalf("创建数据错误: %#v %v", created, err) }
 	secret, err := database.Table("users").Where("id", 1).Value("secret")
 	if err != nil || secret != "private" { t.Fatalf("未选择字段的数据库默认值被覆盖: %#v %v", secret, err) }
-	update, err := host.JSON(http.MethodPatch, "/users/1", map[string]any{"active":false,"note":nil})
+	update, err := host.JSON(http.MethodPatch, "/users/1", map[string]any{"active":false,"rank":0,"note":nil})
 	if err != nil || update.Code != http.StatusOK { t.Fatalf("更新失败: %#v %v", update, err) }
 	updated, err := testkit.DecodeJSON[UserOutput](update)
-	if err != nil || updated.Active || updated.Note != nil || updated.Name != "Ada" { t.Fatalf("PATCH 语义错误: %#v %v", updated, err) }
+	if err != nil || updated.Active || updated.Rank != 0 || updated.Note != nil || updated.Name != "Ada" { t.Fatalf("PATCH 语义错误: %#v %v", updated, err) }
 	for _, test := range []struct { method, path string; body any; status int }{
 		{http.MethodPost, "/users", map[string]any{"name":"x"}, http.StatusUnprocessableEntity},
 		{http.MethodPost, "/users", map[string]any{"name":"Ada","secret":"leak"}, http.StatusBadRequest},
