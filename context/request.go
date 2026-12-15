@@ -860,8 +860,12 @@ func (r *Request) ensureFormParsed() error {
 				r.setFormError(bodyErr)
 				return
 			}
-			if r.Method(true) == http.MethodDelete {
-				// net/http 的 ParseForm 只为 POST、PUT 和 PATCH 解析表单正文。
+			// 正文已经按应用上限读取。预填 PostForm 后，ParseForm 只合并查询参数，
+			// 不会再次读流并套用标准库的默认上限。未声明类型的原始 POST 仍按原文处理。
+			method := r.Method(true)
+			declared := r.headerValue("Content-Type") != ""
+			if method == http.MethodDelete || (declared && r.raw.PostForm == nil &&
+				(method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch)) {
 				values, err := url.ParseQuery(string(body))
 				if err != nil {
 					r.setFormError(fmt.Errorf("%w: %v", ErrInvalidFormBody, err))
