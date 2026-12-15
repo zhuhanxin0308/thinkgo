@@ -90,9 +90,10 @@ func (s *Session) consumeStringLocked(name, submitted string) (bool, error) {
 }
 
 func sessionStringMatches(raw json.RawMessage, submitted string) bool {
-	var stored string
-	if err := json.Unmarshal(raw, &stored); err != nil {
+	// JSON null 解码到字符串会留下空值，必须与真正的空字符串区分。
+	var stored *string
+	if err := json.Unmarshal(raw, &stored); err != nil || stored == nil {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(stored), []byte(submitted)) == 1
+	return subtle.ConstantTimeCompare([]byte(*stored), []byte(submitted)) == 1
 }
