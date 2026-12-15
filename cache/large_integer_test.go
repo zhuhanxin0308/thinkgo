@@ -111,3 +111,92 @@ func TestCacheWideIntegerEnvelopeRejectsCorruption(t *testing.T) {
 		}
 	}
 }
+
+// 计数须以输入浮点数的精确整数值为准，不能使用仅可还原到原位宽的最短十进制串。
+func TestCacheExactNumericCounters(t *testing.T) {
+	file, err := cacheDriver.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, backend := range map[string]Driver{"memory": cacheDriver.NewMemory(), "file": file, "redis": atomicOrderRedis(t)} {
+		t.Run(name, func(t *testing.T) {
+			manager := NewCache(nil, backend)
+			for _, tc := range []struct {
+				value interface{}
+				want  int64
+			}{
+				{float32(1 << 30), 1 << 30},
+				{float32(-1 << 30), -1 << 30},
+				{float64(1 << 60), 1 << 60},
+			} {
+				if err := manager.Set("counter", tc.value); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := manager.Inc("counter", 1); err != nil || got != tc.want+1 {
+					t.Errorf("%T(%d) 递增后为 %d，错误=%v", tc.value, tc.want, got, err)
+				}
+				if got, err := manager.Dec("counter", 2); err != nil || got != tc.want-1 {
+					t.Errorf("%T(%d) 递减后为 %d，错误=%v", tc.value, tc.want, got, err)
+				}
+			}
+			for _, n := range []json.Number{"1.0000000000000001", "1.0", "1e3", "1e-400", "1e400"} {
+				t.Run(n.String(), func(t *testing.T) {
+					if err := manager.Set("number", n); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := manager.Inc("number", 1); !errors.Is(err, cacheDriver.ErrInvalidCounterValue) {
+						t.Errorf("递增未拒绝 %s，错误=%v", n, err)
+					}
+					if _, err := manager.Dec("number", 1); !errors.Is(err, cacheDriver.ErrInvalidCounterValue) {
+						t.Errorf("递减未拒绝 %s，错误=%v", n, err)
+					}
+					if got, found, err := manager.Get("number"); err != nil || !found || got != n {
+						t.Errorf("计数失败后原值 %s 变为 %#v，命中=%t，错误=%v", n, got, found, err)
+					}
+					if err := manager.Forget("number"); err != nil {
+						t.Fatal(err)
+					}
+					if _, found, err := manager.Get("number"); err != nil || found {
+						t.Fatalf("删除后命中=%t，错误=%v", found, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// 旧版已成功落盘的超大指数仍是合法 JSON，覆盖和删除须继续执行代际校验。
+func TestFileCacheLegacyWideNumber(t *testing.T) {
+	file, err := cacheDriver.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewCache(nil, file)
+	generation, err := manager.nextFenceGeneration(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wide = json.Number("1e400")
+	legacy := newCacheValueEnvelope(generation, nil)
+	legacy.Value = wide
+	for _, key := range []string{"replace", "delete"} {
+		if err := file.Set(key, legacy, 0); err != nil {
+			t.Fatal(err)
+		}
+		if value, found, err := manager.Get(key); err != nil || !found || value != wide {
+			t.Errorf("原值无法读取，值=%#v，命中=%t，错误=%v", value, found, err)
+		}
+	}
+	if err := manager.Set("replace", "new"); err != nil {
+		t.Errorf("旧值无法覆盖，错误=%v", err)
+	}
+	if got, found, err := manager.Get("replace"); err != nil || !found || got != "new" {
+		t.Errorf("覆盖后得到 %#v，命中=%t，错误=%v", got, found, err)
+	}
+	if err := manager.Forget("delete"); err != nil {
+		t.Errorf("旧值无法删除，错误=%v", err)
+	}
+	if _, found, err := file.Get("delete"); err != nil || found {
+		t.Errorf("删除后文件驱动命中=%t，错误=%v", found, err)
+	}
+}

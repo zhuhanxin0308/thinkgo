@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachevalue"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/winfile"
 )
 
@@ -38,6 +39,14 @@ type storedItem struct {
 	Key    string          `json:"key,omitempty"`
 	Value  json.RawMessage `json:"value"`
 	Expiry time.Time       `json:"expiry"`
+}
+
+func (item *storedItem) decodeValue() (interface{}, error) {
+	value, err := cachevalue.DecodeJSON(item.Value)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
+	}
+	return value, nil
 }
 
 type fileLockPayload struct {
@@ -90,11 +99,9 @@ func (c *File) Get(key string) (value interface{}, found bool, result error) {
 		if err != nil || !found {
 			return err
 		}
-		if err = json.Unmarshal(item.Value, &value); err != nil {
-			found = false
-			return fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
-		}
-		return nil
+		value, err = item.decodeValue()
+		found = err == nil
+		return err
 	})
 	return value, found, result
 }
@@ -463,7 +470,7 @@ func (c *File) readItemLocked(key string, now time.Time) (*storedItem, bool, err
 }
 
 func (c *File) writeItemLocked(key string, value interface{}, expiry time.Time) error {
-	encodedValue, err := json.Marshal(value)
+	encodedValue, err := json.Marshal(cachevalue.ExactFloat(value))
 	if err != nil {
 		return err
 	}
