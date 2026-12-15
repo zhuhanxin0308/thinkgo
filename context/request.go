@@ -386,14 +386,18 @@ func (r *Request) PostArray(key string) []string {
 	if !isJSONMediaType(mediaType) {
 		return nil
 	}
-	value, ok := r.getJSONBodyValue(key)
+	value, ok := r.postValue(key)
 	if !ok {
 		return nil
 	}
 	items, ok := value.([]interface{})
 	if !ok {
-		if stringsValue, valid := value.([]string); valid {
-			return append([]string(nil), stringsValue...)
+		if stringsValue, valid := value.([]string); valid && stringsValue != nil {
+			result := make([]string, len(stringsValue))
+			for i, text := range stringsValue {
+				result[i] = r.applyRequestFilters(text)
+			}
+			return result
 		}
 		return nil
 	}

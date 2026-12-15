@@ -249,3 +249,42 @@ func TestRequestZeroValueAndNilRaw(t *testing.T) {
 		t.Fatalf("零值 Request 清理应幂等: %v", err)
 	}
 }
+
+// TestPostArrayFollowsOverrides 数组读取与标量读取共享同一覆盖顺序，不能复活已删除的字段。
+func TestPostArrayFollowsOverrides(t *testing.T) {
+	req := newJSONValidationRequest(`{"tags":["old"]}`)
+	defer req.Cleanup()
+	req.Filter(strings.TrimSpace)
+	check := func(want []string) {
+		t.Helper()
+		got := req.PostArray("tags")
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("PostArray 得到 %#v，期望 %#v", got, want)
+		}
+		if len(got) > 0 {
+			got[0] = "changed"
+			if !reflect.DeepEqual(req.PostArray("tags"), want) {
+				t.Fatal("返回的切片污染请求")
+			}
+		}
+	}
+	check([]string{"old"})
+	req.WithInput(`{"tags":[" new ",2,true]}`)
+	check([]string{"new", "2", "true"})
+	req.WithInput(`{"tags":[]}`)
+	check([]string{})
+	req.WithInput(`{}`)
+	check(nil)
+	req.WithPost(map[string]any{"tags": []string{" latest "}})
+	check([]string{"latest"})
+	req.WithPost(map[string]any{"tags": []any{map[string]string{"name": "nested"}}})
+	check(nil)
+	req.WithPost(map[string]any{})
+	check(nil)
+	form := MustNewRequest(httptest.NewRequest(http.MethodPost, "/", nil))
+	defer form.Cleanup()
+	form.WithPost(map[string]any{"tags": []string{"form"}})
+	if form.PostArray("tags") != nil {
+		t.Fatal("非 JSON 不能使用 PostArray")
+	}
+}
