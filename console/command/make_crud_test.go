@@ -18,6 +18,9 @@ const crudTestModel = `package model
 
 import "github.com/zhuhanxin0308/thinkgo/v3/db"
 
+// NoteText 是定义的指针类型，更新时与普通指针一样可以用 null 清空。
+type NoteText *string
+
 // User 是生成器验收使用的真实模型，包含敏感字段与可空字段。
 type User struct {
 	*db.Model
@@ -25,7 +28,7 @@ type User struct {
 	Name string ` + "`thinkgo:\"name\" json:\"name\" validate:\"required|length:2,32\"`" + `
 	Active bool ` + "`thinkgo:\"active\" json:\"active\" default:\"true\"`" + `
 	Rank int64 ` + "`thinkgo:\"rank\" json:\"rank\"`" + `
-	Note *string ` + "`thinkgo:\"note\" json:\"note\"`" + `
+	Note NoteText ` + "`thinkgo:\"note\" json:\"note\"`" + `
 	Secret string ` + "`thinkgo:\"secret\" json:\"-\"`" + `
 	Count int64 ` + "`thinkgo:\"count,readonly\" json:\"count\"`" + `
 }

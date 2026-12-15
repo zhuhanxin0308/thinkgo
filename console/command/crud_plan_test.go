@@ -92,6 +92,27 @@ type Recursive struct { *db.Model; *Recursive }
 	}
 }
 
+// 命名指针和普通指针均可清空，同一个底层字符串定义成的值类型不可清空。
+func TestCRUDPointerNullability(t *testing.T) {
+	pkg := types.NewPackage("example.com/model", "model")
+	base := types.NewNamed(types.NewTypeName(0, pkg, "Model", nil), types.NewStruct(nil, nil), nil)
+	text := types.NewNamed(types.NewTypeName(0, pkg, "Text", nil), types.Typ[types.String], nil)
+	note := types.NewNamed(types.NewTypeName(0, pkg, "NoteText", nil), types.NewPointer(text), nil)
+	model := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "Model", types.NewPointer(base), true),
+		types.NewField(0, pkg, "Note", note, false),
+		types.NewField(0, pkg, "Memo", types.NewPointer(text), false),
+		types.NewField(0, pkg, "Name", text, false),
+	}, nil)
+	fields, err := collectCRUDFields(model, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fields["Note"].Nullable || !fields["Memo"].Nullable || fields["Name"].Nullable {
+		t.Fatalf("可空性错误，命名指针 %t，普通指针 %t，值类型 %t", fields["Note"].Nullable, fields["Memo"].Nullable, fields["Name"].Nullable)
+	}
+}
+
 // TestCRUDRejectsNonJSONAndPrivateFieldTypes 验证不可表达的类型返回错误，而非生成无法引用的源码或发生 panic。
 func TestCRUDRejectsNonJSONAndPrivateFieldTypes(t *testing.T) {
 	pkg := types.NewPackage("example.com/model", "model")
