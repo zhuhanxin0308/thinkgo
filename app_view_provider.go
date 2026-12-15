@@ -165,14 +165,16 @@ func (app *App) resolveConfiguredViewPath(configuration map[string]interface{}, 
 		}
 	}
 
+	fallback := filepath.Join(app.GetRootPath(), directoryName)
 	candidates := []string{
 		filepath.Join(app.GetBasePath(), directoryName),
-		filepath.Join(app.GetRootPath(), directoryName),
+		fallback,
 	}
 	if app.hasNativeApplication() {
 		applicationName := app.CurrentApplicationName()
+		fallback = filepath.Join(app.nativeApplicationDirectory(), directoryName)
 		candidates = []string{
-			app.ApplicationViewPath(),
+			fallback,
 			filepath.Join(app.GetBasePath(), directoryName, applicationName),
 			filepath.Join(app.GetRootPath(), directoryName, applicationName),
 		}
@@ -187,10 +189,7 @@ func (app *App) resolveConfiguredViewPath(configuration map[string]interface{}, 
 		}
 	}
 	// ThinkPHP 会在首次渲染时报告模板路径不存在；驱动仍需要稳定的根目录。
-	if app.hasNativeApplication() {
-		return app.ApplicationViewPath(), nil
-	}
-	return filepath.Join(app.GetRootPath(), directoryName), nil
+	return fallback, nil
 }
 
 func readViewCacheOption(configuration map[string]interface{}) (bool, error) {
