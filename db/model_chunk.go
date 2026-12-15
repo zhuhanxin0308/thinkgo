@@ -5,6 +5,17 @@ import (
 	"strings"
 )
 
+// orderedPrimaryKey 为默认排序和游标边界选择同一主键，JOIN 时使用含表前缀的主表名。
+func (mq *ModelQuery) orderedPrimaryKey() string {
+	pk := mq.model.primaryKeyField()
+	if len(mq.query.joins) > 0 && !strings.Contains(pk, ".") {
+		if table := mq.query.resolveTable(); table != "" {
+			return table + "." + pk
+		}
+	}
+	return pk
+}
+
 // Chunk 按 OFFSET 分批交付独立的类型化列表，显式 With 关联按当前批次加载。
 // 回调返回 false 正常停止，返回错误则终止并保留错误链；已消费批次不会自动回滚。
 // 未指定排序时使用模型主键；遍历期间会修改筛选结果集的任务应使用 ChunkById。
@@ -14,13 +25,7 @@ func Chunk[T any](query *ModelQuery, count int, callback func([]T) (bool, error)
 		return err
 	}
 	if query.query.order == "" {
-		pk := query.model.primaryKeyField()
-		if len(query.query.joins) > 0 && !strings.Contains(pk, ".") {
-			if tableName := query.query.resolveTable(); tableName != "" {
-				pk = tableName + "." + pk
-			}
-		}
-		query = query.Order(pk)
+		query = query.Order(query.orderedPrimaryKey())
 	}
 	for page := 1; ; page++ {
 		data := query.clone()
