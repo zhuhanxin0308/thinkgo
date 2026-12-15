@@ -330,21 +330,18 @@ func (app *App) BootProviders() error {
 			return err
 		}
 	}
-	if requiresInitialization {
-		if startupErr := app.StartupError(); startupErr != nil {
-			app.lifecycle.lock.Lock()
-			app.lifecycle.state = ApplicationStateFailed
-			app.lifecycle.lock.Unlock()
-			return startupErr
-		}
-	}
-	return app.bootProviders()
+	return app.bootProviders(requiresInitialization)
 }
 
 // bootProviders 只执行 Provider 启动阶段；调用方必须持有应用转换锁并完成初始化判定。
-func (app *App) bootProviders() error {
-	if app == nil {
-		return ErrNilApplication
+func (app *App) bootProviders(checkStartup bool) error {
+	if checkStartup {
+		if err := app.StartupError(); err != nil {
+			app.lifecycle.lock.Lock()
+			app.lifecycle.state = ApplicationStateFailed
+			app.lifecycle.lock.Unlock()
+			return err
+		}
 	}
 	lifecycle := &app.providers
 	lifecycle.lock.Lock()
@@ -352,8 +349,6 @@ func (app *App) bootProviders() error {
 		lifecycle.lock.Unlock()
 		return ErrProviderLifecycleClosed
 	}
-	lifecycle.lock.Unlock()
-	lifecycle.lock.Lock()
 	initializeStarted := lifecycle.initializing || lifecycle.initialized
 	lifecycle.lock.Unlock()
 	if initializeStarted {
@@ -382,7 +377,15 @@ func (app *App) bootProviders() error {
 
 	lifecycle.phaseMu.Lock()
 	defer lifecycle.phaseMu.Unlock()
+	// 等待中的注册可能刚刚失败。先复查，再派发启动事件，避免把同一错误重复计入启动记录。
+	var registrationErr error
+	if checkStartup {
+		registrationErr = app.StartupError()
+	}
 	return settleProviderPhase(func() error {
+		if registrationErr != nil {
+			return registrationErr
+		}
 		return app.runProviderBoot(initializeStarted)
 	}, func(bootErr error) error {
 		lifecycle.lock.Lock()
@@ -398,7 +401,7 @@ func (app *App) bootProviders() error {
 			app.lifecycle.state = ApplicationStateInitialized
 		}
 		app.lifecycle.lock.Unlock()
-		if bootErr != nil {
+		if bootErr != nil && registrationErr == nil {
 			app.recordStartupError(bootErr)
 		}
 		return bootErr

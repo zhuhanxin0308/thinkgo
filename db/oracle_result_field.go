@@ -19,28 +19,48 @@ func (mq *ModelQuery) isOracleDialect() bool {
 	if mq == nil {
 		return false
 	}
-	if mq.query != nil && mq.query.isOracleDialect() {
-		return true
+	if mq.query != nil {
+		// SetDB 不会改变已创建查询绑定的连接。
+		return mq.query.isOracleDialect()
 	}
-	if mq.model != nil && mq.model.db != nil {
-		return strings.EqualFold(mq.model.db.DialectName(), "oracle")
-	}
-	return false
+	return mq.model.isOracleDialect()
 }
 
-// lookupModelScanColumn 优先按精确列名读取模型字段，仅在 Oracle 方言顶层数据库行缺失时回退匹配大写列名。
-func lookupModelScanColumn(row map[string]any, column string, projection bool, oracleDialect bool) (any, bool) {
-	if value, exists := row[column]; exists {
-		return value, true
+func (m *Model) isOracleDialect() bool {
+	if m == nil {
+		return false
 	}
-	if !projection && oracleDialect {
-		if upper := strings.ToUpper(column); upper != column {
-			if value, exists := row[upper]; exists {
-				return value, true
+	m.mu.RLock()
+	database := m.db
+	m.mu.RUnlock()
+	return strings.EqualFold(database.DialectName(), "oracle")
+}
+
+// oracleRelationFields 只为 With 预加载的 Oracle 子表启用大写回退，其他只读对象仍按原键读取。
+func (mq *ModelQuery) oracleRelationFields() map[string]bool {
+	var fields map[string]bool
+	for _, name := range mq.relations {
+		mq.model.mu.RLock()
+		related := mq.model.relations[name].Related
+		mq.model.mu.RUnlock()
+		if related.isOracleDialect() {
+			if fields == nil {
+				fields = make(map[string]bool)
 			}
+			fields[name] = true
 		}
 	}
-	return nil, false
+	return fields
+}
+
+// lookupModelColumn 返回实际结果键，获取器可据此原位写回。仅 Oracle 在精确键缺失时尝试大写键。
+func lookupModelColumn(row map[string]any, column string, oracleDialect bool) (string, any, bool) {
+	value, exists := row[column]
+	if !exists && oracleDialect {
+		column = strings.ToUpper(column)
+		value, exists = row[column]
+	}
+	return column, value, exists
 }
 
 // normalizeOracleModelRecordRow 为 Oracle 连接上嵌入 *Model 的活动记录补齐由大写列返回的逻辑列键，

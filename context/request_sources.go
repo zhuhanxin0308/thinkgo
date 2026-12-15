@@ -86,6 +86,10 @@ func (r *Request) inputOverrideState(materialize bool) (map[string]any, error, b
 
 // parseInputOverrideLocked 的调用方必须持有状态锁，保证校验与物化针对同一版本输入。
 func (r *Request) parseInputOverrideLocked(state *requestThinkPHPState, media string, materialize bool) {
+	if state.inputValue == "" && isJSONMediaType(media) && r.allowsAbsentJSON() {
+		state.inputValues, state.inputErr = nil, nil
+		return
+	}
 	if !state.inputParsed || state.inputMedia != media || state.inputLimit != r.maxBodyBytes {
 		state.inputValues, state.inputErr = nil, nil
 		switch {

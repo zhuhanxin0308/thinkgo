@@ -149,7 +149,7 @@ func BenchmarkGetterPipeline(b *testing.B) {
 			"id": int64(7), "name": "Ada", "score": int64(99), "status": 1,
 			"created_at": "2026-07-14 00:00:00",
 		}
-		if result := model.applyGetters(row); len(result) != 5 {
+		if result := model.applyGetters(row, false); len(result) != 5 {
 			b.Fatalf("unexpected getter result: %#v", result)
 		}
 	}

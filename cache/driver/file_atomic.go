@@ -95,8 +95,8 @@ func (c *File) updateItemWithExpiryLocked(key string, ttl time.Duration, update 
 	var originalExpiry time.Time
 	if found {
 		originalExpiry = item.Expiry
-		if err = json.Unmarshal(item.Value, &current); err != nil {
-			return fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
+		if current, err = item.decodeValue(); err != nil {
+			return err
 		}
 	}
 	next, remove, expiryOverride, err := update(current, found, originalExpiry)

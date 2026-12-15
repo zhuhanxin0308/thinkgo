@@ -666,8 +666,15 @@ func (d *Dispatcher) dispatchContext(ctx context.Context, currentEvent Event, in
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if stoppable, ok := currentEvent.(interface{ IsPropagationStopped() bool }); ok && stoppable.IsPropagationStopped() {
-			return nil
+		if stoppable, ok := currentEvent.(interface{ IsPropagationStopped() bool }); ok {
+			var stopped bool
+			err := callEventCallback("Event.IsPropagationStopped", func() error {
+				stopped = stoppable.IsPropagationStopped()
+				return nil
+			})
+			if err != nil || stopped {
+				return err
+			}
 		}
 	}
 	return nil

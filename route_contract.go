@@ -25,3 +25,22 @@ func (r *Route) AddWithCommit(method, path string, handler route.HandlerFunc, co
 	}
 	return registered, err
 }
+
+// SupportsBatchFor 确认当前门面负责处理整批路由的分组和记录。
+func (r *Route) SupportsBatchFor(target any) bool { return r != nil && target == r }
+
+// AddBatchWithCommit 在当前分组中整批注册路由，仅在关联契约提交成功后记录路由。
+func (r *Route) AddBatchWithCommit(batch []route.Registration, commit func([]route.RouteInfo) error, handlers ...middleware.Handler) ([]*route.Route, error) {
+	if r == nil || r.router == nil {
+		return nil, route.ErrInvalidRoute
+	}
+	add := r.router.AddBatchWithCommit
+	if group := r.currentScope(); group != nil {
+		add = group.AddBatchWithCommit
+	}
+	routes, err := add(batch, commit, handlers...)
+	if err == nil {
+		r.recordRoutes(routes...)
+	}
+	return routes, err
+}

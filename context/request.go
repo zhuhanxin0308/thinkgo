@@ -386,14 +386,18 @@ func (r *Request) PostArray(key string) []string {
 	if !isJSONMediaType(mediaType) {
 		return nil
 	}
-	value, ok := r.getJSONBodyValue(key)
+	value, ok := r.postValue(key)
 	if !ok {
 		return nil
 	}
 	items, ok := value.([]interface{})
 	if !ok {
-		if stringsValue, valid := value.([]string); valid {
-			return append([]string(nil), stringsValue...)
+		if stringsValue, valid := value.([]string); valid && stringsValue != nil {
+			result := make([]string, len(stringsValue))
+			for i, text := range stringsValue {
+				result[i] = r.applyRequestFilters(text)
+			}
+			return result
 		}
 		return nil
 	}
@@ -465,7 +469,7 @@ func (r *Request) parseBody(materialize bool) error {
 	if err != nil {
 		return err
 	}
-	// JSON 无论是否为空都需要严格校验；先同步正文缓存，避免并发读取 Body 恢复状态。
+	// 先读取受限的真实正文，再决定是否需要校验 JSON，不能依赖长度头判空。
 	if isJSONMediaType(mediaType) {
 		r.prepareJSONBody(materialize)
 		return r.JSONError()
@@ -856,8 +860,12 @@ func (r *Request) ensureFormParsed() error {
 				r.setFormError(bodyErr)
 				return
 			}
-			if r.Method(true) == http.MethodDelete {
-				// net/http 的 ParseForm 只为 POST、PUT 和 PATCH 解析表单正文。
+			// 正文已经按应用上限读取。预填 PostForm 后，ParseForm 只合并查询参数，
+			// 不会再次读流并套用标准库的默认上限。未声明类型的原始 POST 仍按原文处理。
+			method := r.Method(true)
+			declared := r.headerValue("Content-Type") != ""
+			if method == http.MethodDelete || (declared && r.raw.PostForm == nil &&
+				(method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch)) {
 				values, err := url.ParseQuery(string(body))
 				if err != nil {
 					r.setFormError(fmt.Errorf("%w: %v", ErrInvalidFormBody, err))

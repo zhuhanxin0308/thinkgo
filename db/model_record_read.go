@@ -74,7 +74,7 @@ func (mq *ModelQuery) findRecordRow(bindRecord bool) (map[string]any, map[string
 			return nil, nil, err
 		}
 	}
-	return mq.model.applyGetters(row), raw, nil
+	return mq.model.applyGetters(row, mq.isOracleDialect()), raw, nil
 }
 
 func (mq *ModelQuery) selectRecordRows(bindRecord bool) ([]map[string]any, []map[string]any, error) {
@@ -108,8 +108,9 @@ func (mq *ModelQuery) prepareRecordRows(rows []map[string]any, bindRecord bool) 
 			return nil, nil, err
 		}
 	}
+	oracleDialect := mq.isOracleDialect()
 	for _, row := range rows {
-		mq.model.applyGetters(row)
+		mq.model.applyGetters(row, oracleDialect)
 	}
 	return rows, raw, nil
 }

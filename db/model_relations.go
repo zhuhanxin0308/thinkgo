@@ -2,6 +2,14 @@ package db
 
 import "fmt"
 
+// sourceKey 是挂载关联前必须从父行保留的数据库键。
+func (relation RelationDefinition) sourceKey() string {
+	if relation.Type == relationBelongsTo {
+		return relation.ForeignKey
+	}
+	return relation.LocalKey
+}
+
 // With 预加载指定关联。
 func (m *Model) With(relations ...string) *ModelQuery {
 	mq := m.newModelQuery()
@@ -113,11 +121,8 @@ func (m *Model) BelongsToMany(relatedModel *Model, pivotTable string, foreignKey
 	if !usable {
 		return []map[string]interface{}{}, nil
 	}
-	m.mu.RLock()
-	database := m.db
-	m.mu.RUnlock()
 	// 1. 查询中间表，获取关联模型的 ID 列表
-	pivotRows, err := mq.newRelationTableQuery(database, pivotTable).Field(relatedForeignKey).Where(foreignKey+" = ?", keyValue).Select()
+	pivotRows, err := mq.newRelationTableQuery(mq.query.db, pivotTable).Field(relatedForeignKey).Where(foreignKey+" = ?", keyValue).Select()
 	if err != nil {
 		return nil, fmt.Errorf("查询中间表 %s 失败: %w", pivotTable, err)
 	}
@@ -126,7 +131,7 @@ func (m *Model) BelongsToMany(relatedModel *Model, pivotTable string, foreignKey
 	}
 
 	// 2. 提取关联模型 ID
-	relatedKeys, err := collectRelationKeys(pivotRows, relatedForeignKey)
+	relatedKeys, err := collectRelationKeys(pivotRows, relatedForeignKey, mq.isOracleDialect())
 	if err != nil {
 		return nil, err
 	}
@@ -139,8 +144,9 @@ func (m *Model) BelongsToMany(relatedModel *Model, pivotTable string, foreignKey
 	if err != nil {
 		return nil, err
 	}
+	oracleDialect := relatedQuery.isOracleDialect()
 	for _, row := range rows {
-		relatedModel.applyGetters(row)
+		relatedModel.applyGetters(row, oracleDialect)
 	}
 	return rows, nil
 }

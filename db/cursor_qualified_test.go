@@ -76,6 +76,52 @@ func TestQualifiedSQLCursorUsesProjectedColumnAcrossRoutes(t *testing.T) {
 	}
 }
 
+// TestTypedJoinedCursorUsesMainKey 验证主表和关联表都有 id 时，默认游标始终使用带前缀的主表主键。
+func TestTypedJoinedCursorUsesMainKey(t *testing.T) {
+	database, raw := newModelScanSQLite(t)
+	database.prefix = "tg_"
+	if _, err := raw.Exec(`CREATE TABLE tg_users (id INTEGER PRIMARY KEY);
+		CREATE TABLE tg_orders (id INTEGER PRIMARY KEY, user_id INTEGER, note TEXT);
+		INSERT INTO tg_users VALUES (1), (2), (3);
+		INSERT INTO tg_orders VALUES (103, 1, 'one'), (101, 2, 'two'), (102, 3, 'three');`); err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		ID   int64
+		Note string
+	}
+	want := []row{{1, "one"}, {2, "two"}, {3, "three"}}
+	joined := NewModel(database, "users").Join("orders", "tg_orders.user_id = tg_users.id")
+	query := joined.Field("tg_users.id, tg_orders.note")
+	t.Run("默认分页", func(t *testing.T) {
+		first, err := SeekPage[row](query, 2, nil)
+		if err != nil || !first.HasMore || first.NextCursor != int64(2) || !slices.Equal(first.List, want[:2]) {
+			t.Fatalf("首页应按主表主键排序: %+v, %v", first, err)
+		}
+		next, err := SeekPage[row](query, 2, first.NextCursor)
+		if err != nil || next.HasMore || next.NextCursor != nil || !slices.Equal(next.List, want[2:]) {
+			t.Fatalf("续页应按主表主键过滤: %+v, %v", next, err)
+		}
+	})
+	t.Run("默认分批", func(t *testing.T) {
+		var got []row
+		err := ChunkById(query, 2, func(rows []row) (bool, error) {
+			got = append(got, rows...)
+			return true, nil
+		})
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("分批应按主表主键依次返回所有行: %+v, %v", got, err)
+		}
+	})
+	t.Run("显式关联表游标", func(t *testing.T) {
+		query := joined.Field("tg_users.id, tg_orders.id AS order_cursor, tg_orders.note")
+		page, err := SeekPageWithCodec[row](query, 1, "tg_orders.id", OrderedCursorCodec{}, nil)
+		if err != nil || page.NextCursor != int64(101) || !slices.Equal(page.List, want[1:2]) {
+			t.Fatalf("显式游标应按关联表主键排序: %+v, %v", page, err)
+		}
+	})
+}
+
 func TestQualifiedCursorKeepsExactFieldForNonSQLDrivers(t *testing.T) {
 	connection := &queryHardeningConnection{selectRows: []map[string]any{
 		{"id": int64(11), "address.id": int64(2)},

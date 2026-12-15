@@ -10,12 +10,36 @@ import (
 
 const (
 	// IntegerEncoding 标识精确整数的类型，不依赖缓存后端或并发提交协议。
-	IntegerEncoding      = "integer:"
-	maxExactFloatInteger = 1 << 53
+	IntegerEncoding        = "integer:"
+	maxExactFloat32Integer = 1 << 24
+	maxExactFloatInteger   = 1 << 53
 )
 
 // ErrInvalidEncoding 表示整数类型标记、文本或平台范围不合法。
 var ErrInvalidEncoding = errors.New("缓存精确整数编码无效")
+
+// 超过连续整数范围的有限浮点数都没有小数部分。用完整十进制整数写入 JSON，
+// 避免最短表示在按其他位宽或按整数读取时改变计数基值。
+type integralFloat[T float32 | float64] struct{ Value T }
+
+func (n integralFloat[T]) MarshalJSON() ([]byte, error) {
+	return strconv.AppendFloat(nil, float64(n.Value), 'f', 0, 64), nil
+}
+
+// ExactFloat 只改变有精度风险的浮点数的序列化方式，不新增持久化类型标记。
+func ExactFloat(value interface{}) interface{} {
+	switch n := value.(type) {
+	case float32:
+		if math.Abs(float64(n)) > maxExactFloat32Integer && !math.IsInf(float64(n), 0) {
+			return integralFloat[float32]{n}
+		}
+	case float64:
+		if math.Abs(n) > maxExactFloatInteger && !math.IsInf(n, 0) {
+			return integralFloat[float64]{n}
+		}
+	}
+	return value
+}
 
 // ValidateNumber 拒绝 JSON 数字的空值与非法语法，普通值交由后端编码器验证。
 func ValidateNumber(value interface{}) error {
@@ -45,6 +69,8 @@ func EncodeInteger(value interface{}) (interface{}, string) {
 		}
 	case uint64:
 		return strconv.FormatUint(typed, 10), IntegerEncoding + "uint64"
+	case float32, float64:
+		return ExactFloat(typed), ""
 	case json.Number:
 		if validJSONInteger(typed.String()) {
 			if _, err := strconv.ParseInt(typed.String(), 10, 64); err == nil {
@@ -59,6 +85,13 @@ func EncodeInteger(value interface{}) (interface{}, string) {
 // DecodeInteger 校验编码后恢复类型，不能把损坏文本或架构溢出静默转成其他数值。
 func DecodeInteger(value interface{}, encoding string) (interface{}, error) {
 	if encoding == "" {
+		// 内存后端没有经过 JSON 序列化，直接还原输入的浮点类型。
+		switch n := value.(type) {
+		case integralFloat[float32]:
+			return n.Value, nil
+		case integralFloat[float64]:
+			return n.Value, nil
+		}
 		return value, nil
 	}
 	text, ok := value.(string)

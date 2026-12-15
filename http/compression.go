@@ -504,7 +504,7 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 			return true
 		}
 	}
-	if status < http.StatusOK || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified || status == http.StatusPartialContent {
+	if !httpwriter.AllowsBody(status) || status == http.StatusPartialContent {
 		return true
 	}
 	if w.Header().Get("Content-Range") != "" {
@@ -532,12 +532,20 @@ func (w *CompressionResponseWriter) shouldBypassRepresentation(status int, conte
 
 // startPlainWriter 切换到普通写出模式。
 func (w *CompressionResponseWriter) startPlainWriter() {
-	if w.statusCode >= http.StatusOK && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusResetContent && w.statusCode != http.StatusNotModified &&
-		w.responseCodingRejected() {
+	if !httpwriter.AllowsBody(w.statusCode) {
+		// 宿主按物理提交的状态处理拒写；独立使用时由压缩器保留相同语义。
+		if w.bodyPolicy == nil {
+			w.commitHeader(httpwriter.BodylessWriter{})
+		} else {
+			w.commitHeader(w.ResponseWriter)
+		}
+		return
+	}
+	if w.responseCodingRejected() {
 		// 无法转换的原表示也不能违反协商：发送无实体 406，丢弃原正文及其验证信息。
 		for name := range w.Header() {
 			switch http.CanonicalHeaderKey(name) {
-			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Range", "Last-Modified", "Trailer":
+			case "Content-Type", "Content-Length", "Content-Encoding", "Content-Disposition", "Content-Range", "Last-Modified", "Trailer":
 				delete(w.Header(), name)
 			}
 		}

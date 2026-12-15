@@ -172,7 +172,7 @@ func (mq *ModelQuery) FindMap() (map[string]interface{}, error) {
 		}
 		row = rows[0]
 	}
-	return mq.model.applyGetters(row), nil
+	return mq.model.applyGetters(row, q.isOracleDialect()), nil
 }
 
 // SelectMaps 以动态字典查询多条记录，自动应用获取器并预加载关联。
@@ -188,8 +188,9 @@ func (mq *ModelQuery) SelectMaps() ([]map[string]interface{}, error) {
 			return nil, err
 		}
 	}
+	oracleDialect := q.isOracleDialect()
 	for _, row := range rows {
-		mq.model.applyGetters(row)
+		mq.model.applyGetters(row, oracleDialect)
 	}
 	return rows, nil
 }
@@ -206,8 +207,10 @@ func (mq *ModelQuery) Each(callback func(row map[string]interface{}) bool) error
 	if len(mq.relations) > 0 {
 		return fmt.Errorf("%w: ModelQuery Each 不支持关联预加载，请使用 Select 或 Chunk", ErrUnsupportedFeature)
 	}
-	return mq.prepareQuery().Each(func(row map[string]interface{}) bool {
-		mq.model.applyGetters(row)
+	q := mq.prepareQuery()
+	oracleDialect := q.isOracleDialect()
+	return q.Each(func(row map[string]interface{}) bool {
+		mq.model.applyGetters(row, oracleDialect)
 		return callback(row)
 	})
 }
@@ -768,7 +771,8 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		definitions[name] = definition
 	}
 	mq.model.mu.RUnlock()
-	source := relationSourceRows(rows, mq.relations, definitions)
+	oracleDialect := mq.isOracleDialect()
+	source := relationSourceRows(rows, mq.relations, definitions, oracleDialect)
 	loaded := make(map[string]bool, len(mq.relations))
 	for _, relationName := range mq.relations {
 		if loaded[relationName] {
@@ -779,7 +783,7 @@ func (mq *ModelQuery) loadRelations(rows []map[string]interface{}) error {
 		if !ok {
 			return fmt.Errorf("%w: 关联 %q 未定义", ErrInvalidRelation, relationName)
 		}
-		if err := mq.loadRelation(rows, source, relation); err != nil {
+		if err := mq.loadRelation(rows, source, relation, oracleDialect); err != nil {
 			return err
 		}
 	}
@@ -799,18 +803,18 @@ func detachMountedRelationRow(row map[string]interface{}, mounted map[uintptr]bo
 }
 
 // loadRelation 预加载单个关系。
-func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relation RelationDefinition) error {
+func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relation RelationDefinition, oracleDialect bool) error {
+	keys, err := collectRelationKeys(source, relation.sourceKey(), oracleDialect)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		initializeEmptyRelation(rows, relation)
+		return nil
+	}
 	mounted := make(map[uintptr]bool)
 	switch relation.Type {
 	case relationHasOne, relationHasMany:
-		keys, err := collectRelationKeys(source, relation.LocalKey)
-		if err != nil {
-			return err
-		}
-		if len(keys) == 0 {
-			initializeEmptyRelation(rows, relation)
-			return nil
-		}
 		relatedRows, err := selectRelationRows(mq.relationModelQuery(relation.Related), relation.ForeignKey, keys)
 		if err != nil {
 			return err
@@ -820,7 +824,7 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 			return err
 		}
 		for index, row := range rows {
-			value, exists := source[index][relation.LocalKey]
+			_, value, exists := lookupModelColumn(source[index], relation.LocalKey, oracleDialect)
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}
@@ -859,14 +863,6 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 			row[relation.Name] = detachedList
 		}
 	case relationBelongsTo:
-		keys, err := collectRelationKeys(source, relation.ForeignKey)
-		if err != nil {
-			return err
-		}
-		if len(keys) == 0 {
-			initializeEmptyRelation(rows, relation)
-			return nil
-		}
 		relatedRows, err := selectRelationRows(mq.relationModelQuery(relation.Related), relation.OwnerKey, keys)
 		if err != nil {
 			return err
@@ -876,7 +872,7 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 			return err
 		}
 		for index, row := range rows {
-			value, exists := source[index][relation.ForeignKey]
+			_, value, exists := lookupModelColumn(source[index], relation.ForeignKey, oracleDialect)
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少外键 %q", ErrInvalidRelation, index, relation.ForeignKey)
 			}
@@ -895,18 +891,7 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 			}
 		}
 	case relationBelongsToMany:
-		keys, err := collectRelationKeys(source, relation.LocalKey)
-		if err != nil {
-			return err
-		}
-		if len(keys) == 0 {
-			initializeEmptyRelation(rows, relation)
-			return nil
-		}
-		mq.model.mu.RLock()
-		database := mq.model.db
-		mq.model.mu.RUnlock()
-		pivotQuery := mq.newRelationTableQuery(database, relation.PivotTable).
+		pivotQuery := mq.newRelationTableQuery(mq.query.db, relation.PivotTable).
 			Field(relation.ForeignKey + ", " + relation.RelatedForeignKey)
 		pivotRows, err := selectRelationKeyBatches(pivotQuery, relation.ForeignKey, keys)
 		if err != nil {
@@ -922,8 +907,8 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 		relatedKeySet := make(map[relationComparableKey]bool)
 		allRelatedKeys := make([]interface{}, 0)
 		for index, pivotRow := range pivotRows {
-			localValue, localExists := pivotRow[relation.ForeignKey]
-			relatedValue, relatedExists := pivotRow[relation.RelatedForeignKey]
+			_, localValue, localExists := lookupModelColumn(pivotRow, relation.ForeignKey, oracleDialect)
+			_, relatedValue, relatedExists := lookupModelColumn(pivotRow, relation.RelatedForeignKey, oracleDialect)
 			if !localExists || !relatedExists {
 				return fmt.Errorf("%w: 中间表第 %d 行缺少关联键", ErrInvalidRelation, index)
 			}
@@ -959,7 +944,7 @@ func (mq *ModelQuery) loadRelation(rows, source []map[string]interface{}, relati
 			return err
 		}
 		for index, row := range rows {
-			localValue, exists := source[index][relation.LocalKey]
+			_, localValue, exists := lookupModelColumn(source[index], relation.LocalKey, oracleDialect)
 			if !exists {
 				return fmt.Errorf("%w: 第 %d 行缺少本地键 %q", ErrInvalidRelation, index, relation.LocalKey)
 			}

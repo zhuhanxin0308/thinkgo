@@ -2,6 +2,7 @@ package asynq
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -149,6 +150,13 @@ func (scheduler *Scheduler) Register(spec string, task queue.Task, options queue
 	}
 	if scheduler.entries >= maximumScheduleEntries {
 		return "", fmt.Errorf("%w: Scheduler 计划超过 %d 条", queue.ErrBackendUnavailable, maximumScheduleEntries)
+	}
+	// Cron 解析器按第一个空格切分时区声明，缺少计划时必须在交给它之前返回错误。
+	if strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=") {
+		zone, plan, _ := strings.Cut(spec, " ")
+		if strings.HasSuffix(zone, "=") || strings.TrimSpace(plan) == "" {
+			return "", fmt.Errorf("%w: Cron 时区和后续计划均不能为空", queue.ErrInvalidOptions)
+		}
 	}
 	entryID, err := scheduler.scheduler.Register(spec, converted, resolvedOptions...)
 	if err != nil {

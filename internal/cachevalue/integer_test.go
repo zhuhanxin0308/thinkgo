@@ -14,6 +14,7 @@ import (
 func TestIntegerEncodingRoundTrip(t *testing.T) {
 	values := []interface{}{
 		nil, true, "plain", int(42), uint(42), float64(1.5),
+		float32(1 << 30), float32(math.MaxFloat32), float64(-1 << 60), float64(math.MaxFloat64),
 		int64(math.MinInt64), int64(math.MaxInt64), int64(0),
 		uint64(math.MaxUint64), uint64(0),
 		json.Number("0"), json.Number("-0"), json.Number("9223372036854775807"),
@@ -38,6 +39,44 @@ func TestIntegerEncodingRoundTrip(t *testing.T) {
 		got, err := DecodeInteger(encoded, kind)
 		if err != nil || !reflect.DeepEqual(got, value) {
 			t.Errorf("整数往返改变原值：输入=%#v (%T)，输出=%#v (%T)，错误=%v", value, value, got, got, err)
+		}
+	}
+}
+
+// 即使转成最短十进制串后仍能还原同位宽浮点数，按整数解析也可能读到另一个值。
+func TestIntegralFloatsMarshalExactly(t *testing.T) {
+	for _, tc := range []struct {
+		value interface{}
+		want  string
+	}{
+		{float32(1 << 30), "1073741824"},
+		{float32(1 << 63), "9223372036854775808"},
+		{float64(-1 << 60), "-1152921504606846976"},
+		{float64(math.MinInt64), "-9223372036854775808"},
+		{float32(1.5), "1.5"},
+	} {
+		encoded, kind := EncodeInteger(tc.value)
+		raw, err := json.Marshal(encoded)
+		if err != nil || kind != "" || string(raw) != tc.want {
+			t.Errorf("%T(%v) 编码为 %s，类型=%q，错误=%v", tc.value, tc.value, raw, kind, err)
+		}
+	}
+}
+
+// 兼容已有 JSON 类型，并拒绝无法构成单值的缓存内容。
+func TestDecodeJSONPreservesPreciseNumbers(t *testing.T) {
+	const raw = `{"numbers":[42,1.5,0.1,1e-7,1.0,1e3,1.0000000000000001,1e400,1e-400,9007199254740993],"text":"123"}`
+	want := map[string]interface{}{
+		"numbers": []interface{}{float64(42), 1.5, 0.1, 1e-7, json.Number("1.0"), json.Number("1e3"),
+			json.Number("1.0000000000000001"), json.Number("1e400"), json.Number("1e-400"), json.Number("9007199254740993")},
+		"text": "123",
+	}
+	if got, err := DecodeJSON([]byte(raw)); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("数字类型或精度改变，结果=%#v，错误=%v", got, err)
+	}
+	for _, invalid := range []string{"", "01", "1e", "1 null"} {
+		if got, err := DecodeJSON([]byte(invalid)); err == nil || got != nil {
+			t.Errorf("接受了损坏数据 %q，结果=%#v", invalid, got)
 		}
 	}
 }

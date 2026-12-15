@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cachevalue"
 )
 
 const (
@@ -411,8 +412,8 @@ func (c *Redis) GetManyContext(parent context.Context, keys []string) (valuesRes
 
 // decodeRedisJSON 统一单键和批量读取的 JSON 解码错误语义。
 func decodeRedisJSON(raw []byte) (interface{}, error) {
-	var value interface{}
-	if err := json.Unmarshal(raw, &value); err != nil {
+	value, err := cachevalue.DecodeJSON(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptCacheEntry, err)
 	}
 	return value, nil

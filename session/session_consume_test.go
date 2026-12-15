@@ -71,3 +71,37 @@ func loadStringSession(t *testing.T, manager *Session, cookie *http.Cookie) *Ses
 	}
 	return request
 }
+
+// TestConsumeStringDistinguishesNull 只有字符串可以匹配，尝试后仍按原规则消费存在的值。
+func TestConsumeStringDistinguishesNull(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  bool
+	}{
+		{"null", nil, false}, {"empty", "", true}, {"bool", false, false}, {"number", 0, false}, {"list", []string{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, reload := range []bool{false, true} {
+				manager, _, cookie := newPersistedStringSession(t)
+				current := loadStringSession(t, manager, cookie)
+				if err := current.Set("value", tc.value); err != nil {
+					t.Fatal(err)
+				}
+				if reload {
+					if err := current.Save(); err != nil {
+						t.Fatal(err)
+					}
+					current = loadStringSession(t, manager, cookie)
+				}
+				matched, err := current.ConsumeString("value", "")
+				if err != nil || matched != tc.want || current.Has("value") {
+					t.Fatalf("重读=%t，匹配=%t，错误=%v", reload, matched, err)
+				}
+				if ok, err := current.ConsumeString("value", ""); ok || err != nil {
+					t.Fatalf("重复消费 %v %v", ok, err)
+				}
+			}
+		})
+	}
+}

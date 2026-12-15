@@ -138,6 +138,51 @@ func TestResolveViewDriverConfigMatchesNativeApplicationLookupOrder(t *testing.T
 	}
 }
 
+func TestNativeApplicationUsesConfiguredViewDirectory(t *testing.T) {
+	base := t.TempDir()
+	app := NewAppUninitialized(base)
+	t.Cleanup(func() { _ = app.Close() })
+	register := func(*App) error { return nil }
+	if err := app.RegisterApplications(register, ApplicationDefinition{Name: "admin", Register: register}); err != nil {
+		t.Fatal(err)
+	}
+	config := map[string]any{"view_dir_name": "templates"}
+	checkPath := func(want string) {
+		t.Helper()
+		driver, err := app.resolveViewDriverConfig(config)
+		if err != nil || driver["view_path"] != filepath.Join(base, want) {
+			t.Errorf("多应用视图目录应为 %s，实际为 %v，错误为 %v", want, driver["view_path"], err)
+		}
+	}
+
+	// 逐级补齐候选目录，旧的 view 目录不能遮挡配置指定的模板。
+	const local = "app/admin/templates"
+	if err := os.MkdirAll(filepath.Join(base, "app/admin/view"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkPath(local)
+	for _, dir := range []string{"templates/admin", "app/templates/admin", local} {
+		if err := os.MkdirAll(filepath.Join(base, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		checkPath(dir)
+	}
+	if err := os.WriteFile(filepath.Join(base, local, "page.html"), []byte("管理页面"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Config().Set("view", config); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&appViewProvider{}).Initialize(app); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := app.View().Fetch("page", nil); err != nil || got != "管理页面" {
+		t.Fatalf("当前应用模板渲染错误: got=%q err=%v", got, err)
+	}
+	config["view_path"] = "pages"
+	checkPath("pages")
+}
+
 // TestResolveViewDriverConfigDoesNotLeakGenericRootView 验证多应用找不到模板
 // 目录时仍固定在当前应用目录，不能退回其它应用可能共用的无前缀 view。
 func TestResolveViewDriverConfigDoesNotLeakGenericRootView(t *testing.T) {

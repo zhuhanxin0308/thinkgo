@@ -151,7 +151,7 @@ func (r *Router) matchMissPrefixParts(candidate *Route, parts []string) (map[str
 			return nil, 0, 0, false
 		}
 		for index, part := range candidate.missParts {
-			if !routeLiteralEqual(r, part.literal, parts[index]) {
+			if !routeLiteralEqual(r.caseSensitive, part.literal, parts[index]) {
 				return nil, 0, 0, false
 			}
 		}
@@ -171,7 +171,7 @@ func (r *Router) matchMissPrefixParts(candidate *Route, parts []string) (map[str
 		}
 		part := candidate.missParts[routeIndex]
 		if part.param == "" {
-			if requestIndex < len(parts) && routeLiteralEqual(r, part.literal, parts[requestIndex]) {
+			if requestIndex < len(parts) && routeLiteralEqual(r.caseSensitive, part.literal, parts[requestIndex]) {
 				if params, consumed, spec, matched := visit(routeIndex+1, requestIndex+1); matched {
 					return params, consumed, spec + 100, true
 				}
@@ -404,6 +404,7 @@ func (r *Route) matchRequestParts(requestParts []string, trailingSlash bool, req
 		return false, nil
 	}
 	completeMatch := requireComplete || r.jsonContract || r.router == nil || r.router.completeMatch
+	caseSensitive := r.router == nil || r.router.caseSensitive
 	if isStaticRouteParts(r.pathParts) {
 		// 根路由没有可消费的路径段，只能匹配首页，不能成为所有路径的空前缀。
 		if len(r.pathParts) == 0 || completeMatch {
@@ -414,13 +415,17 @@ func (r *Route) matchRequestParts(requestParts []string, trailingSlash bool, req
 			return false, nil
 		}
 		for index, part := range r.pathParts {
-			if !routeLiteralEqual(r.router, part.literal, parts[index]) {
+			if !routeLiteralEqual(caseSensitive, part.literal, parts[index]) {
 				return false, nil
 			}
 		}
 		return r.acceptsLiteralRequestEnd(parts, len(r.pathParts)), nil
 	}
+	return r.matchDynamicParts(parts, completeMatch, caseSensitive)
+}
 
+// matchDynamicParts 对剥离后缀的路径段按声明顺序回溯，正向匹配与 URL 生成共用同一套参数选择规则。
+func (r *Route) matchDynamicParts(parts []string, completeMatch, caseSensitive bool) (bool, map[string]string) {
 	type state struct{ routeIndex, requestIndex int }
 	failed := make(map[state]bool)
 	var visit func(int, int) (map[string]string, bool)
@@ -439,7 +444,7 @@ func (r *Route) matchRequestParts(requestParts []string, trailingSlash bool, req
 
 		part := r.pathParts[routeIndex]
 		if part.param == "" {
-			if requestIndex < len(parts) && routeLiteralEqual(r.router, part.literal, parts[requestIndex]) {
+			if requestIndex < len(parts) && routeLiteralEqual(caseSensitive, part.literal, parts[requestIndex]) {
 				if params, matched := visit(routeIndex+1, requestIndex+1); matched {
 					return params, true
 				}
@@ -789,8 +794,8 @@ func routeLiteralFoldKey(part string) string {
 }
 
 // routeLiteralEqual 按路由器大小写配置比较静态路径段。
-func routeLiteralEqual(router *Router, expected, actual string) bool {
-	if router == nil || router.caseSensitive {
+func routeLiteralEqual(caseSensitive bool, expected, actual string) bool {
+	if caseSensitive {
 		return expected == actual
 	}
 	return strings.EqualFold(expected, actual)

@@ -3,6 +3,7 @@ package route
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -37,6 +38,74 @@ func TestNamedRouteURLRejectsSegmentsThatCannotRoundTrip(t *testing.T) {
 	matched, params, err := router.Match(request)
 	if err != nil || matched != item || params["name"] != valid {
 		t.Fatalf("合法命名路由 URL 无法往返: %q, %v, %v", path, params, err)
+	}
+}
+
+func TestNamedRouteURLOptionalParameterPositions(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, pattern string
+		caseSensitive       bool
+		params              map[string]any
+		url                 string
+		want                map[string]string
+	}{
+		{"省略首项", "/docs/:lang?/:page?", "", false, map[string]any{"page": 2}, "", nil},
+		{"空值跳过中间项", "/docs/:id/:lang?/:page?", "", false, map[string]any{"id": 1, "lang": "", "page": 2}, "", nil},
+		{"跳过多项", "/docs/:lang?/:year?/:page?", "", false, map[string]any{"lang": nil, "page": 2}, "", nil},
+		{"跨字面段错位", "/docs/:lang?/v/:page?", "", false, map[string]any{"page": "V"}, "", nil},
+		{"大小写消歧", "/docs/:lang?/v/:page?", "", true, map[string]any{"page": "V"}, "/docs/v/V.html", map[string]string{"page": "V"}},
+		{"约束消歧", "/docs/:lang?/:page?/", "[a-z]+", false, map[string]any{"page": 2, "q": "go"}, "/docs/2.html/?q=go", map[string]string{"page": "2"}},
+		{"字面后缀消歧", "/docs/:lang?/v/:page?/index.html", "", false, map[string]any{"page": 2}, "/docs/v/2/index.html", map[string]string{"page": "2"}},
+		{"仅省略尾项", "/docs/:lang?/:page?", "", false, map[string]any{"lang": "zh", "page": ""}, "/docs/zh.html", map[string]string{"lang": "zh"}},
+		{"全部省略", "/docs/:lang?/:page?", "", false, nil, "/docs.html", nil},
+		{"全部填写", "/docs/:lang?/:page?", "", false, map[string]any{"lang": "zh", "page": 2}, "/docs/zh/2.html", map[string]string{"lang": "zh", "page": "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := NewRouter()
+			if err := router.SetCaseSensitive(tc.caseSensitive); err != nil {
+				t.Fatal(err)
+			}
+			item, err := router.Get(tc.path, "Document@Show")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := item.WithName("document"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pattern != "" {
+				if err := item.WithPattern("lang", tc.pattern); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache, err := router.ExportNameCache()
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored := NewRouter()
+			if err := restored.SetCaseSensitive(tc.caseSensitive); err != nil {
+				t.Fatal(err)
+			}
+			if err := restored.LoadNameCache(cache); err != nil {
+				t.Fatal(err)
+			}
+			for _, source := range []*Router{router, restored} {
+				path, err := source.URL("document", tc.params)
+				if tc.url == "" {
+					if !errors.Is(err, ErrInvalidRouteParameter) || path != "" {
+						t.Errorf("应拒绝会改变参数归属的 URL，实际为 %q，错误=%v", path, err)
+					}
+					continue
+				}
+				if err != nil || path != tc.url {
+					t.Fatalf("生成 URL=%q，预期=%q，错误=%v", path, tc.url, err)
+				}
+				request := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, path, nil))
+				matched, params, err := router.Match(request)
+				if err != nil || matched != item || !maps.Equal(params, tc.want) {
+					t.Fatalf("URL %q 回配参数=%v，预期=%v，错误=%v", path, params, tc.want, err)
+				}
+			}
+		})
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -261,5 +262,83 @@ func TestRunLeaseReferenceCountingAndNilSafety(t *testing.T) {
 	}
 	if err := app.Close(); err != nil {
 		t.Fatalf("租约全部释放后关闭应用失败: %v", err)
+	}
+}
+
+type delayedRegistration struct {
+	*blockingProvider
+	failure error
+}
+
+func (p *delayedRegistration) Register(app *App) error {
+	if err := p.blockingProvider.Register(app); err != nil {
+		return err
+	}
+	return p.failure
+}
+
+// TestRegistrationFailureWhileStarting 让注册失败精确落在启动方等待期间，
+// 确保所有入口都能感知原始错误，且不会在半装配状态下运行。
+func TestRegistrationFailureWhileStarting(t *testing.T) {
+	for _, entry := range []string{"boot", "lease", "run", "success"} {
+		t.Run(entry, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTestAppConfigFiles(t, dir)
+				app, err := BuildConsoleApp(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer app.Close()
+				probe := &lifecycleBootProbeProvider{}
+				if err := app.RegisterProvider(probe); err != nil {
+					t.Fatal(err)
+				}
+				kernel := &lifecycleReadyKernel{app: app}
+				app.Kernel = kernel
+				p := &delayedRegistration{blockingProvider: newBlockingProvider()}
+				if entry != "success" {
+					p.failure = errors.New("注册未完成")
+				}
+				registered := make(chan error, 1)
+				go func() { registered <- app.RegisterProvider(p) }()
+				<-p.registerStarted
+				started := make(chan error, 1)
+				var lease *RunLease
+				go func() {
+					switch entry {
+					case "boot":
+						started <- app.BootProviders()
+					case "run":
+						started <- app.Run()
+					default:
+						var e error
+						lease, e = app.AcquireRunLease()
+						started <- e
+					}
+				}()
+				synctest.Wait()
+				close(p.allowRegisterFinish)
+				regErr, startErr := <-registered, <-started
+				if lease != nil {
+					defer lease.Release()
+				}
+				if !errors.Is(regErr, p.failure) {
+					t.Fatalf("注册错误 %v", regErr)
+				}
+				if p.failure == nil {
+					if startErr != nil || lease == nil || probe.bootCount.Load() != 1 {
+						t.Fatalf("正常注册后启动失败 %v", startErr)
+					}
+					return
+				}
+				if !errors.Is(startErr, p.failure) || !errors.Is(app.StartupError(), p.failure) || lease != nil || probe.bootCount.Load() != 0 || kernel.called.Load() {
+					t.Fatalf("注册失败后仍启动或丢失错误，入口 %s，状态 %v，启动错误 %v，Boot 次数 %d", entry, app.State(), startErr, probe.bootCount.Load())
+				}
+				if app.EnsureReady() == nil {
+					t.Fatal("注册失败后仍报告就绪")
+				}
+			})
+		})
 	}
 }

@@ -143,3 +143,39 @@ func TestDispatcherForgetRemovesExactAndWildcardListeners(t *testing.T) {
 		t.Fatalf("已移除监听器不应执行，实际调用 %d 次", called)
 	}
 }
+
+type propagationProbe struct {
+	Event
+	stopped func() bool
+}
+
+func (p propagationProbe) IsPropagationStopped() bool { return p.stopped() }
+
+// TestPropagationCallbackBoundary 停止传播检查与监听器遵循相同的异常返回约定。
+func TestPropagationCallbackBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func() bool
+		calls int
+		want  error
+	}{
+		{"continue", func() bool { return false }, 2, nil},
+		{"stop", func() bool { return true }, 1, nil},
+		{"panic", func() bool { panic("传播检查失败") }, 1, ErrEventCallbackPanic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDispatcher()
+			calls := 0
+			const name = "invoice.sent"
+			for range 2 {
+				if err := d.Listen(name, &SimpleListener{Handler: func(Event) error { calls++; return nil }}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := d.Dispatch(propagationProbe{NewEvent(name, nil), tc.probe})
+			if !errors.Is(err, tc.want) || calls != tc.calls {
+				t.Fatalf("调用 %d 次，返回 %v", calls, err)
+			}
+		})
+	}
+}

@@ -7,14 +7,25 @@ const defaultResponseContentType = "text/html; charset=utf-8"
 // responseHeaders 单独保存最常见的单值 Content-Type，其余头部按需创建映射。
 // 状态保持独立的共享对象，使 Response 值复制仍共享头部，而公开读取始终返回隔离快照。
 type responseHeaders struct {
-	values            http.Header
-	contentType       string
-	inlineContentType bool
-	contentTypeSet    bool
+	values              http.Header
+	contentType         string
+	inlineContentType   bool
+	contentTypeSet      bool
+	downloadType        bool
+	downloadDisposition bool
 }
 
 // set 接受已经校验并规范化的头部名称，避免默认类型被 JSON 替换时创建无用映射和切片。
 func (headers *responseHeaders) set(key, value string, appendValue bool) {
+	// 显式覆盖后，首值归业务所有；追加只影响后续值。
+	if !appendValue {
+		switch key {
+		case "Content-Disposition":
+			headers.downloadDisposition = false
+		case "Content-Type":
+			headers.downloadType = false
+		}
+	}
 	if key == "Content-Type" {
 		headers.contentTypeSet = true
 		if headers.inlineContentType {
@@ -50,6 +61,31 @@ func (headers *responseHeaders) set(key, value string, appendValue bool) {
 		headers.values[key] = values[:1]
 	} else {
 		headers.values[key] = []string{value}
+	}
+}
+
+// clearDownloadDefaults 只移除 Download 自动生成的首值，保留业务覆盖或追加的头部。
+func (headers *responseHeaders) clearDownloadDefaults() {
+	if headers.downloadDisposition {
+		headers.removeFirst("Content-Disposition")
+		headers.downloadDisposition = false
+	}
+	if headers.downloadType {
+		headers.removeFirst("Content-Type")
+		headers.downloadType = false
+		if len(headers.values["Content-Type"]) == 0 {
+			headers.contentType = defaultResponseContentType
+			headers.inlineContentType = true
+			headers.contentTypeSet = false
+		}
+	}
+}
+
+func (headers *responseHeaders) removeFirst(key string) {
+	if values := headers.values[key]; len(values) > 1 {
+		headers.values[key] = values[1:]
+	} else {
+		headers.values.Del(key)
 	}
 }
 

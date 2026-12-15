@@ -635,7 +635,7 @@ func (r *Response) Send(w http.ResponseWriter) error {
 		err := fmt.Errorf("%w: %d", ErrInvalidResponseStatus, r.status)
 		return errors.Join(r.err, err, markResponseTransmissionError(writeInternalServerError(w)))
 	}
-	if !responseStatusAllowsBody(r.status) {
+	if !httpwriter.AllowsBody(r.status) {
 		r.writeHeaders(w)
 		if err := r.saveSession(w); err != nil {
 			return errors.Join(r.err, err)
@@ -730,6 +730,11 @@ func (w *deferredStreamWriter) Write(body []byte) (int, error) {
 	}
 	w.commit()
 	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	// 直接 Send 没有宿主写入器时，回调仍需遵守自己通过 WriteHeader 设置的状态。
+	if !httpwriter.AllowsBody(w.status) && findResponseBodyPolicy(w.writer) == nil {
+		_, w.writeErr = httpwriter.BodylessWriter{}.Write(body)
 		return 0, w.writeErr
 	}
 	written, err := w.writer.Write(body)
@@ -835,6 +840,9 @@ func (r *Response) clearEntitySource() {
 	if r == nil {
 		return
 	}
+	if r.header != nil {
+		r.header.clearDownloadDefaults()
+	}
 	r.body = nil
 	r.filePath = ""
 	r.fileRoot = ""
@@ -918,10 +926,6 @@ func isRedirectResponseStatus(code int) bool {
 	default:
 		return false
 	}
-}
-
-func responseStatusAllowsBody(code int) bool {
-	return code != http.StatusNoContent && code != http.StatusResetContent && code != http.StatusNotModified
 }
 
 func writeInternalServerError(w http.ResponseWriter) error {

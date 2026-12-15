@@ -201,13 +201,15 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 		if len(fields) > maximumFields {
 			return nil, fmt.Errorf("%w: 字段过多", ErrDefinition)
 		}
-		rules, names := make(map[string]string), make(map[string]bool)
+		rules, names := make(map[string]string), make(map[string]*field)
+		var defaults map[string]any
 		// 字段声明在计划发布后保持只读；仅请求体和表单字段进入来源白名单。
 		result.knownFields = make(map[string]bool, len(fields))
 		if root && !compiler.output {
 			result.sources.Fields = &fwcontext.SourceFields{}
 		}
-		for _, item := range fields {
+		for index := range fields {
+			item := &fields[index]
 			result.hasBody = result.hasBody || item.source == "body"
 			result.hasForm = result.hasForm || item.source == "form"
 			if projection := result.sources.Fields; projection != nil {
@@ -231,10 +233,16 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 			if item.source == "body" || item.source == "form" {
 				result.knownFields[item.name] = true
 			}
-			if names[item.name] {
+			if names[item.name] != nil {
 				return nil, fmt.Errorf("%w: 字段名 %q 重复", ErrDefinition, item.name)
 			}
-			names[item.name] = true
+			names[item.name] = item
+			if item.hasDefault {
+				if defaults == nil {
+					defaults = make(map[string]any)
+				}
+				defaults[item.name] = validationFieldValue(item.node, item.defaultValue)
+			}
 			if underlyingNode(item.node).rawJSON {
 				result.rawJSONFields = append(result.rawJSONFields, item.name)
 			}
@@ -247,8 +255,15 @@ func (compiler *nodeCompiler) compileNode(typ reflect.Type, root, addressable bo
 		}
 		if len(rules) > 0 {
 			result.validator = validate.NewValidator().SetRules(rules)
-			if _, err := result.validator.Validate(nil, validate.CollectAllErrors()); err != nil {
+			// 匿名字段提升后再验证同层默认值，避免声明顺序影响跨字段规则。
+			checked, err := result.validator.Validate(defaults, validate.CollectAllErrors(), validate.WithNonNullPresenceFields(result.rawJSONFields...))
+			if err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrDefinition, err)
+			}
+			for _, violation := range checked.Violations() {
+				if value, exists := defaults[violation.Field]; exists && !requiresRequestValue(violation, value, names) {
+					return nil, fmt.Errorf("%w: 字段 %s 默认值不符合规则 %s", ErrDefinition, names[violation.Field].goName, violation.Rule)
+				}
 			}
 		}
 	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -414,25 +429,15 @@ func (compiler *nodeCompiler) compileFields(typ reflect.Type, root, addressable 
 			if len(state.issues) > 0 {
 				return nil, fmt.Errorf("%w: 字段 %s 默认值类型无效", ErrDefinition, spec.Name)
 			}
-			if item.rules != "" {
-				var ruleOpts []validate.Option
-				if underlyingNode(child).rawJSON {
-					ruleOpts = append(ruleOpts, validate.WithNonNullPresenceFields(item.name))
-				}
-				validation, err := validate.ValidateRules(map[string]interface{}{item.name: validationFieldValue(child, item.defaultValue)}, map[string]string{item.name: item.rules}, ruleOpts...)
-				if err != nil || !validation.Valid() {
-					return nil, fmt.Errorf("%w: 字段 %s 默认值不符合规则", ErrDefinition, spec.Name)
-				}
-				if item.defaultValue != nil {
-					if assigned, ok := assignedFloatValue(child, probe); ok {
-						validation, err = validate.ValidateRules(map[string]interface{}{item.name: assigned}, map[string]string{item.name: item.rules}, validate.CollectAllErrors())
-						if err != nil {
-							return nil, fmt.Errorf("%w: 字段 %s 默认值规则无效", ErrDefinition, spec.Name)
-						}
-						for _, violation := range validation.Violations() {
-							if isNumericRangeRule(violation.Rule) {
-								return nil, fmt.Errorf("%w: 字段 %s 默认值舍入后不符合规则", ErrDefinition, spec.Name)
-							}
+			if item.rules != "" && item.defaultValue != nil {
+				if assigned, ok := assignedFloatValue(child, probe); ok {
+					validation, err := validate.ValidateRules(map[string]any{item.name: assigned}, map[string]string{item.name: item.rules}, validate.CollectAllErrors())
+					if err != nil {
+						return nil, fmt.Errorf("%w: 字段 %s 默认值规则无效", ErrDefinition, spec.Name)
+					}
+					for _, violation := range validation.Violations() {
+						if isNumericRangeRule(violation.Rule) {
+							return nil, fmt.Errorf("%w: 字段 %s 默认值舍入后不符合规则", ErrDefinition, spec.Name)
 						}
 					}
 				}
@@ -447,6 +452,40 @@ func (compiler *nodeCompiler) compileFields(typ reflect.Type, root, addressable 
 		}
 	}
 	return result, nil
+}
+
+// 只有已声明且尚无值的比较目标可以等到绑定时再判断。日期字面量与
+// 同名字段冲突时，沿用验证器的日期解析规则，不能把字面量当作字段。
+func requiresRequestValue(violation validate.Violation, value any, fields map[string]*field) bool {
+	name := violation.Param
+	if violation.Rule == "confirm" && name == "" {
+		name = violation.Field + "_confirm"
+	}
+	target := fields[name]
+	if target == nil || target.hasDefault {
+		return false
+	}
+	switch violation.Rule {
+	case "confirm":
+		// 确认值必须与默认值完全相同，先排除目标类型根本无法接收该值的情况。
+		state := bindState{}
+		state.assign(target.node, reflect.New(target.node.typ).Elem(), value, name, 0)
+		return len(state.issues) == 0 && state.definitionErr == nil
+	case "different":
+		return true
+	case "after", "before", "afterField", "beforeField":
+		if (violation.Rule == "after" || violation.Rule == "before") && validDefaultDate(name) {
+			return false
+		}
+		leaf := underlyingNode(target.node)
+		return (leaf.text || leaf.rawJSON || leaf.typ.Kind() == reflect.String && !leaf.number) && validDefaultDate(value)
+	}
+	return false
+}
+
+func validDefaultDate(value any) bool {
+	result, err := validate.ValidateRules(map[string]any{"value": value}, map[string]string{"value": "date"})
+	return err == nil && result.Valid()
 }
 
 // withElement 在计划发布前连上元素边。只有新边闭合的环需要标记，
@@ -471,6 +510,12 @@ func (plan *node) withElement(elem *node, err error) (*node, error) {
 	return plan, nil
 }
 
+// 文本解码器和二进制字段都接收单个字符串，即使底层类型是数组或切片。
+func (plan *node) multiValueParameter() bool {
+	kind := plan.typ.Kind()
+	return !plan.text && !plan.binary && (kind == reflect.Array || kind == reflect.Slice)
+}
+
 func validParameterNode(plan *node) bool {
 	plan = underlyingNode(plan)
 	if plan.rawJSON {
@@ -479,7 +524,7 @@ func validParameterNode(plan *node) bool {
 	if plan.binary {
 		return true
 	}
-	if plan.typ.Kind() == reflect.Array || plan.typ.Kind() == reflect.Slice {
+	if plan.multiValueParameter() {
 		plan = underlyingNode(plan.elem)
 	}
 	return plan.text || plan.typ.Kind() >= reflect.Bool && plan.typ.Kind() <= reflect.Float64 || plan.typ.Kind() == reflect.String

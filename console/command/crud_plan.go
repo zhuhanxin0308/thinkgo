@@ -247,9 +247,10 @@ func collectCRUDFields(modelType, baseType types.Type) (map[string]crudField, er
 			if jsonTag == "" || strings.HasPrefix(jsonTag, ",") {
 				jsonTag = column + jsonTag
 			}
-			nullable := isPointer
-			switch underlying.Underlying().(type) {
-			case *types.Map, *types.Slice:
+			// 与 PATCH 契约一致，按字段自身的底层类型判断能否清空。
+			nullable := false
+			switch field.Type().Underlying().(type) {
+			case *types.Pointer, *types.Map, *types.Slice:
 				nullable = true
 			}
 			fields[field.Name()] = crudField{Name: field.Name(), Column: column, JSON: jsonTag, Nullable: nullable,

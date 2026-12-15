@@ -32,9 +32,11 @@ func (r *Router) URL(name string, params map[string]interface{}) (string, error)
 		return "", fmt.Errorf("%w: 未找到命名路由 %q", ErrInvalidRouteParameter, name)
 	}
 
+	// 路径参数不进入查询串，值为 false 表示空字符串已按可选段省略。
 	consumed := make(map[string]bool)
 	pathParts := make([]string, 0, len(registered.pathParts))
-	for _, part := range registered.pathParts {
+	checkPositions := false
+	for index, part := range registered.pathParts {
 		if part.param == "" {
 			pathParts = append(pathParts, part.literal)
 			continue
@@ -49,7 +51,7 @@ func (r *Router) URL(name string, params map[string]interface{}) (string, error)
 		text, valid := scalarRouteParameter(value)
 		if !valid || text == "" {
 			if part.optional && valid {
-				consumed[part.param] = true
+				consumed[part.param] = false
 				continue
 			}
 			return "", fmt.Errorf("%w: 参数 %q 类型或值非法", ErrInvalidRouteParameter, part.param)
@@ -57,8 +59,20 @@ func (r *Router) URL(name string, params map[string]interface{}) (string, error)
 		if !registered.validateParam(part.param, text) {
 			return "", fmt.Errorf("%w: 参数 %q 不满足路由约束", ErrInvalidRouteParameter, part.param)
 		}
+		// 只有先跳过可选段、又填写后面的可选段时，匹配器才可能把值分给前面的参数。
+		if part.optional && len(pathParts) < index {
+			checkPositions = true
+		}
 		consumed[part.param] = true
 		pathParts = append(pathParts, text)
+	}
+	if checkPositions {
+		matched, actual := registered.matchDynamicParts(pathParts, true, caseSensitive)
+		for _, part := range registered.pathParts {
+			if _, present := actual[part.param]; part.optional && (!matched || present != consumed[part.param]) {
+				return "", fmt.Errorf("%w: 路由 %q 省略可选段后参数 %q 无法正确匹配", ErrInvalidRouteParameter, name, part.param)
+			}
+		}
 	}
 
 	if registered.ext != "" && !registered.hasLiteralExtension(caseSensitive) && (len(pathParts) > 0 || registered.extensionRequired) {
@@ -88,7 +102,7 @@ func (r *Router) URL(name string, params map[string]interface{}) (string, error)
 
 	queryKeys := make([]string, 0, len(params))
 	for key, value := range params {
-		if consumed[key] || value == nil {
+		if _, used := consumed[key]; used || value == nil {
 			continue
 		}
 		queryKeys = append(queryKeys, key)

@@ -91,7 +91,7 @@ func (s typedModelScanner[T]) scan(query *ModelQuery, rows, raw []map[string]any
 
 func (s typedModelScanner[T]) seek(query *ModelQuery, pageSize int, pkField string, codec CursorCodec, after any) (*CursorPage[T], error) {
 	if pkField == "" {
-		pkField = query.model.primaryKeyField()
+		pkField = query.orderedPrimaryKey()
 	}
 	page, err := query.prepareQuery().SeekPageWithCodec(pageSize, pkField, codec, after)
 	if err != nil {
