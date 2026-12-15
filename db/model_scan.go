@@ -28,7 +28,7 @@ func (mq *ModelQuery) Find(target any) (bool, error) {
 	if row == nil {
 		return false, nil
 	}
-	candidate := &modelScanCandidate{value: reflect.New(destination.Type()).Elem()}
+	candidate := &modelScanCandidate{value: reflect.New(destination.Type()).Elem(), oracleRelations: mq.oracleRelationFields()}
 	candidate.value.Set(destination)
 	oracleDialect := mq.isOracleDialect()
 	if err := mapModelScanRow(ctx, candidate, row, metadata, oracleDialect); err != nil {
@@ -79,6 +79,7 @@ func (mq *ModelQuery) scanModelRows(ctx context.Context, sliceType reflect.Type,
 		return reflect.Value{}, err
 	}
 	oracleDialect := mq.isOracleDialect()
+	oracleRelations := mq.oracleRelationFields()
 	staged := reflect.MakeSlice(sliceType, len(rows), len(rows))
 	for index, row := range rows {
 		if err := ctx.Err(); err != nil {
@@ -89,7 +90,7 @@ func (mq *ModelQuery) scanModelRows(ctx context.Context, sliceType reflect.Type,
 			record.Set(reflect.New(record.Type().Elem()))
 			record = record.Elem()
 		}
-		candidate := &modelScanCandidate{value: record}
+		candidate := &modelScanCandidate{value: record, oracleRelations: oracleRelations}
 		if metadata.modelPath != nil {
 			// 可保存记录的取值器能保留内联字段地址，快照回调应继续使用独立暂存。
 			candidate.value = reflect.New(record.Type()).Elem()
@@ -168,11 +169,6 @@ func mapModelScanRow(ctx context.Context, candidate *modelScanCandidate, row map
 	return mapModelScanFieldsWithDialect(ctx, candidate, row, metadata, false, oracleDialect, make(map[uintptr]bool))
 }
 
-// mapModelScanFields 在只读投影内部递归转换，普通数据库字段保持严格的标量语义。
-func mapModelScanFields(ctx context.Context, candidate reflect.Value, row map[string]any, metadata modelMetadata, projection bool, visiting map[uintptr]bool) error {
-	return mapModelScanFieldsWithDialect(ctx, &modelScanCandidate{value: candidate}, row, metadata, projection, false, visiting)
-}
-
 func mapModelScanFieldsWithDialect(ctx context.Context, candidate *modelScanCandidate, row map[string]any, metadata modelMetadata, projection bool, oracleDialect bool, visiting map[uintptr]bool) error {
 	if projection {
 		identity := reflect.ValueOf(row).Pointer()
@@ -187,7 +183,7 @@ func mapModelScanFieldsWithDialect(ctx context.Context, candidate *modelScanCand
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		source, exists := lookupModelScanColumn(row, field.column, projection, oracleDialect)
+		_, source, exists := lookupModelColumn(row, field.column, oracleDialect)
 		if !exists {
 			continue
 		}
@@ -197,7 +193,7 @@ func mapModelScanFieldsWithDialect(ctx context.Context, candidate *modelScanCand
 			return err
 		}
 		if projection || field.readOnly {
-			err = assignModelScanProjection(ctx, value, source, visiting)
+			err = assignModelScanProjection(ctx, value, source, visiting, candidate.oracleRelations[field.column])
 		} else {
 			err = assignModelScanValue(value, source)
 		}
@@ -212,7 +208,8 @@ func mapModelScanFieldsWithDialect(ctx context.Context, candidate *modelScanCand
 }
 
 type modelScanCandidate struct {
-	value reflect.Value
+	value           reflect.Value
+	oracleRelations map[string]bool
 	// 按指针字段本身的地址记录已分离路径，直接字段不需要分配此表。
 	detached map[any]bool
 }

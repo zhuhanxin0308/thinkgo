@@ -36,7 +36,7 @@ func validateModelScanProjectionType(typ reflect.Type, visited map[reflect.Type]
 }
 
 // assignModelScanProjection 将关联对象和数组转换到临时 DTO；嵌套标量复用严格转换规则。
-func assignModelScanProjection(ctx context.Context, destination reflect.Value, source any, visiting map[uintptr]bool) error {
+func assignModelScanProjection(ctx context.Context, destination reflect.Value, source any, visiting map[uintptr]bool, oracleDialect bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func assignModelScanProjection(ctx context.Context, destination reflect.Value, s
 			return nil
 		}
 		staged := reflect.New(typ.Elem())
-		if err := assignModelScanProjection(ctx, staged.Elem(), source, visiting); err != nil {
+		if err := assignModelScanProjection(ctx, staged.Elem(), source, visiting, oracleDialect); err != nil {
 			return err
 		}
 		destination.Set(staged)
@@ -70,7 +70,7 @@ func assignModelScanProjection(ctx context.Context, destination reflect.Value, s
 			return err
 		}
 		staged := reflect.New(typ).Elem()
-		if err := mapModelScanFields(ctx, staged, row, metadata, true, visiting); err != nil {
+		if err := mapModelScanFieldsWithDialect(ctx, &modelScanCandidate{value: staged}, row, metadata, true, oracleDialect, visiting); err != nil {
 			return err
 		}
 		destination.Set(staged)
@@ -88,7 +88,7 @@ func assignModelScanProjection(ctx context.Context, destination reflect.Value, s
 			}
 			staged := reflect.MakeSlice(typ, len(rows), len(rows))
 			for index, row := range rows {
-				if err := assignModelScanProjection(ctx, staged.Index(index), row, visiting); err != nil {
+				if err := assignModelScanProjection(ctx, staged.Index(index), row, visiting, oracleDialect); err != nil {
 					return fmt.Errorf("第 %d 个关联元素转换失败: %w", index+1, err)
 				}
 			}

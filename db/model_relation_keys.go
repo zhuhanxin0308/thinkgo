@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -30,12 +31,13 @@ type relationFloatKey struct {
 	text     string
 }
 
-func makeRelationRows(rows []map[string]interface{}, keyFields []string, model *Model) ([]relationRow, error) {
+func makeRelationRows(rows []map[string]interface{}, keyFields []string, query *ModelQuery) ([]relationRow, error) {
 	result := make([]relationRow, len(rows))
+	oracleDialect := query.isOracleDialect()
 	for index, row := range rows {
 		rawKeys := make(map[string]interface{}, len(keyFields))
 		for _, field := range keyFields {
-			value, exists := row[field]
+			_, value, exists := lookupModelColumn(row, field, oracleDialect)
 			if !exists {
 				return nil, fmt.Errorf("%w: 第 %d 行缺少关联字段 %q", ErrInvalidRelation, index, field)
 			}
@@ -49,10 +51,7 @@ func makeRelationRows(rows []map[string]interface{}, keyFields []string, model *
 		if err != nil {
 			return nil, err
 		}
-		if model != nil {
-			data = model.applyGetters(data)
-		}
-		result[index] = relationRow{data: data, rawKeys: rawKeys}
+		result[index] = relationRow{data: query.model.applyGetters(data, oracleDialect), rawKeys: rawKeys}
 	}
 	return result, nil
 }
@@ -65,7 +64,7 @@ func selectRelationRows(query *ModelQuery, keyField string, keys []interface{}) 
 	if err != nil {
 		return nil, err
 	}
-	return makeRelationRows(rows, []string{keyField}, query.model)
+	return makeRelationRows(rows, []string{keyField}, query)
 }
 
 // selectRelationKeyBatches 按执行连接的参数预算预加载关联，保留已有条件和事务。
@@ -282,7 +281,7 @@ func separateRelationParents(rows []map[string]any) []map[string]any {
 
 // 只有挂载关联可能覆盖后续连接键时，才单独保留主表的原始键槽。
 // 保留不存在与 NULL 的区别，不复制与关联无关的业务列，也不提前求值。
-func relationSourceRows(rows []map[string]any, names []string, definitions map[string]RelationDefinition) []map[string]any {
+func relationSourceRows(rows []map[string]any, names []string, definitions map[string]RelationDefinition, oracleDialect bool) []map[string]any {
 	if len(names) < 2 {
 		return rows
 	}
@@ -294,11 +293,12 @@ func relationSourceRows(rows []map[string]any, names []string, definitions map[s
 			continue
 		}
 		collision = collision || fields[relation.Name]
-		field := relation.LocalKey
-		if relation.Type == relationBelongsTo {
-			field = relation.ForeignKey
-		}
+		field := relation.sourceKey()
 		fields[field] = true
+		if oracleDialect {
+			// 大写结果键也可能被先挂载的同名关联覆盖。
+			fields[strings.ToUpper(field)] = true
+		}
 	}
 	if !collision {
 		return rows
@@ -316,11 +316,11 @@ func relationSourceRows(rows []map[string]any, names []string, definitions map[s
 	return source
 }
 
-func collectRelationKeys(rows []map[string]interface{}, field string) ([]interface{}, error) {
+func collectRelationKeys(rows []map[string]interface{}, field string, oracleDialect bool) ([]interface{}, error) {
 	seen := make(map[relationComparableKey]bool)
 	keys := make([]interface{}, 0)
 	for index, row := range rows {
-		value, ok := row[field]
+		_, value, ok := lookupModelColumn(row, field, oracleDialect)
 		if !ok {
 			return nil, fmt.Errorf("%w: 第 %d 行缺少关联字段 %q", ErrInvalidRelation, index, field)
 		}

@@ -264,7 +264,7 @@ func TestModelScanReadonlyCancellation(t *testing.T) {
 	row := map[string]any{"id": int64(1)}
 	row["next"] = row
 	value := reflect.New(reflect.TypeFor[node]()).Elem()
-	if err := assignModelScanProjection(context.Background(), value, row, make(map[uintptr]bool)); err == nil {
+	if err := assignModelScanProjection(context.Background(), value, row, make(map[uintptr]bool), false); err == nil {
 		t.Fatal("循环关联数据没有被拒绝")
 	}
 }

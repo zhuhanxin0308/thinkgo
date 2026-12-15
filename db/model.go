@@ -255,7 +255,7 @@ func (m *Model) Searcher(field string, fn ModelSearcherFunc) error {
 }
 
 // applyGetters 对查询结果行应用获取器转换。
-func (m *Model) applyGetters(row map[string]interface{}) map[string]interface{} {
+func (m *Model) applyGetters(row map[string]interface{}, oracleDialect bool) map[string]interface{} {
 	if m == nil || row == nil {
 		return row
 	}
@@ -263,8 +263,8 @@ func (m *Model) applyGetters(row map[string]interface{}) map[string]interface{} 
 	getters := m.getterSnapshot
 	m.mu.RUnlock()
 	for _, entry := range getters {
-		if val, ok := row[entry.field]; ok {
-			row[entry.field] = entry.getter(val, row)
+		if column, val, ok := lookupModelColumn(row, entry.field, oracleDialect); ok {
+			row[column] = entry.getter(val, row)
 		}
 	}
 	return row
