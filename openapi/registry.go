@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"sort"
@@ -95,47 +96,78 @@ func (registry *Registry) Register(method, path string, operation *openapi3.Oper
 	return registry.register(method, path, operation, nil)
 }
 
+type registration struct {
+	method, path string
+	operation    *openapi3.Operation
+	schemas      openapi3.Schemas
+}
+
 func (registry *Registry) register(method, path string, operation *openapi3.Operation, schemas openapi3.Schemas) error {
+	return registry.registerBatch([]registration{{method, path, operation, schemas}})
+}
+
+// registerBatch 仅暂存本批的增量，在锁内检查全部冲突后一次发布，不复制已有文档。
+func (registry *Registry) registerBatch(batch []registration) error {
 	if registry == nil {
 		return ErrInvalidDocument
 	}
-	normalizedMethod, err := normalizeMethod(method)
-	if err != nil {
-		return err
+	for i := range batch {
+		item := &batch[i]
+		var err error
+		if item.method, err = normalizeMethod(item.method); err != nil {
+			return err
+		}
+		if item.path, err = normalizePath(item.path); err != nil {
+			return err
+		}
+		if item.operation, err = cloneOperation(item.operation, item.schemas != nil); err != nil {
+			return err
+		}
+		if item.schemas, err = cloneOpenAPISnapshot(item.schemas, item.schemas != nil); err != nil {
+			return fmt.Errorf("%w: 复制组件失败: %v", ErrInvalidDocument, err)
+		}
 	}
-	normalizedPath, err := normalizePath(path)
-	if err != nil {
-		return err
-	}
-	clonedOperation, err := cloneOperation(operation, schemas != nil)
-	if err != nil {
-		return err
-	}
-	key := operationKey(normalizedMethod, normalizedPath)
-	clonedSchemas, err := cloneOpenAPISnapshot(schemas, schemas != nil)
-	if err != nil {
-		return fmt.Errorf("%w: 复制组件失败: %v", ErrInvalidDocument, err)
-	}
-
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	if registry.frozen {
 		return ErrRegistryFrozen
 	}
-	if len(registry.operations) >= maximumContractRoutes {
+	if len(batch) > maximumContractRoutes-len(registry.operations) {
 		return fmt.Errorf("%w: 操作数量超过 %d", ErrInvalidDocument, maximumContractRoutes)
 	}
-	if _, exists := registry.operations[key]; exists {
-		return fmt.Errorf("%w: %s", ErrDuplicateOperation, key)
-	}
-	if previous, exists := registry.operationIDs[clonedOperation.OperationID]; exists {
-		return fmt.Errorf("%w: %q 已用于 %s", ErrDuplicateOperationID, clonedOperation.OperationID, previous)
-	}
-	for name, schema := range clonedSchemas {
-		if len(name) > maximumComponentName || !componentNamePattern.MatchString(name) || schema == nil {
-			return ErrInvalidDocument
+	keys := make(map[string]struct{}, len(batch))
+	ids := make(map[string]string, len(batch))
+	schemas := make(openapi3.Schemas)
+	for _, entry := range batch {
+		key := operationKey(entry.method, entry.path)
+		_, exists := registry.operations[key]
+		_, duplicate := keys[key]
+		item := registry.document.Paths.Value(entry.path)
+		if exists || duplicate || item != nil && item.GetOperation(entry.method) != nil {
+			return fmt.Errorf("%w: %s", ErrDuplicateOperation, key)
 		}
-		if previous, exists := registry.document.Components.Schemas[name]; exists {
+		id := entry.operation.OperationID
+		previous, exists := registry.operationIDs[id]
+		if !exists {
+			previous, exists = ids[id]
+		}
+		if exists {
+			return fmt.Errorf("%w: %q 已用于 %s", ErrDuplicateOperationID, id, previous)
+		}
+		keys[key] = struct{}{}
+		ids[id] = key
+		for name, schema := range entry.schemas {
+			if len(name) > maximumComponentName || !componentNamePattern.MatchString(name) || schema == nil {
+				return ErrInvalidDocument
+			}
+			previous := registry.document.Components.Schemas[name]
+			if previous == nil {
+				previous = schemas[name]
+			}
+			if previous == nil {
+				schemas[name] = schema
+				continue
+			}
 			same, err := sameSchemaComponent(previous, schema)
 			if err != nil {
 				return fmt.Errorf("%w: 比较 Schema %q 失败: %v", ErrInvalidDocument, name, err)
@@ -143,24 +175,19 @@ func (registry *Registry) register(method, path string, operation *openapi3.Oper
 			if !same {
 				return fmt.Errorf("%w: Schema %q 内容冲突", ErrDuplicateOperation, name)
 			}
-			// 相等的标准数值可以有不同写法；保留首次登记的组件及其发布原文。
-			delete(clonedSchemas, name)
 		}
 	}
-	item := registry.document.Paths.Value(normalizedPath)
-	if item == nil {
-		item = &openapi3.PathItem{}
-		registry.document.Paths.Set(normalizedPath, item)
+	for _, entry := range batch {
+		item := registry.document.Paths.Value(entry.path)
+		if item == nil {
+			item = &openapi3.PathItem{}
+			registry.document.Paths.Set(entry.path, item)
+		}
+		item.SetOperation(entry.method, entry.operation)
 	}
-	if item.GetOperation(normalizedMethod) != nil {
-		return fmt.Errorf("%w: %s", ErrDuplicateOperation, key)
-	}
-	item.SetOperation(normalizedMethod, clonedOperation)
-	for name, schema := range clonedSchemas {
-		registry.document.Components.Schemas[name] = schema
-	}
-	registry.operations[key] = struct{}{}
-	registry.operationIDs[clonedOperation.OperationID] = key
+	maps.Copy(registry.operations, keys)
+	maps.Copy(registry.operationIDs, ids)
+	maps.Copy(registry.document.Components.Schemas, schemas)
 	return nil
 }
 

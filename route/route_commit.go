@@ -24,19 +24,41 @@ func (g *Group) AddWithCommit(method, path string, handler HandlerFunc, commit f
 		return nil, ErrInvalidRoute
 	}
 	definitions := []routeDefinition{g.newDefinition(method, path, handler, handlers)}
-	routes, err := g.router.registerDefinitionsWithCommit(definitions, commit)
+	routes, err := g.router.registerDefinitionsWithCommit(definitions, func(infos []RouteInfo) error { return commit(infos[0]) })
 	if err != nil {
 		return nil, err
 	}
 	return routes[0], nil
 }
 
-// registerDefinitionsWithCommit 将所有可能失败的检查放在关联状态发布之前。
-// 当前关联提交仅用于单条路由，普通资源路由仍按整批校验、整批发布执行。
-func (r *Router) registerDefinitionsWithCommit(definitions []routeDefinition, commit func(RouteInfo) error) ([]*Route, error) {
-	if commit != nil && len(definitions) != 1 {
+// Registration 是待注册的路由，路由分组负责应用前缀和中间件。
+type Registration struct {
+	Method, Path string
+	Handler      HandlerFunc
+}
+
+// AddBatchWithCommit 在全部路由检查通过后按声明顺序提交关联契约，失败时整批不注册。
+func (r *Router) AddBatchWithCommit(batch []Registration, commit func([]RouteInfo) error, handlers ...middleware.Handler) ([]*Route, error) {
+	if r == nil {
 		return nil, ErrInvalidRoute
 	}
+	return r.rootGroup().AddBatchWithCommit(batch, commit, handlers...)
+}
+
+// AddBatchWithCommit 持锁调用一次 commit，回调不能重入路由器，失败时须保持关联状态不变。
+func (g *Group) AddBatchWithCommit(batch []Registration, commit func([]RouteInfo) error, handlers ...middleware.Handler) ([]*Route, error) {
+	if g == nil || g.router == nil || len(batch) == 0 || commit == nil {
+		return nil, ErrInvalidRoute
+	}
+	definitions := make([]routeDefinition, len(batch))
+	for i, item := range batch {
+		definitions[i] = g.newDefinition(item.Method, item.Path, item.Handler, handlers)
+	}
+	return g.router.registerDefinitionsWithCommit(definitions, commit)
+}
+
+// registerDefinitionsWithCommit 将所有可能失败的检查放在关联状态发布之前。
+func (r *Router) registerDefinitionsWithCommit(definitions []routeDefinition, commit func([]RouteInfo) error) ([]*Route, error) {
 	prepared := make([]*Route, 0, len(definitions))
 	for _, definition := range definitions {
 		method, err := normalizeRouteMethod(definition.method)
@@ -124,16 +146,19 @@ func (r *Router) registerDefinitionsWithCommit(definitions []routeDefinition, co
 		}
 	}
 	if commit != nil {
-		candidate := prepared[0]
-		if err := commit(RouteInfo{
-			Method:            candidate.method,
-			Path:              candidate.displayPath(),
-			Handler:           candidate.handler,
-			Domain:            candidate.domain,
-			Extension:         candidate.ext,
-			ExtensionRequired: candidate.extensionRequired,
-			MiddlewareCount:   len(candidate.middlewares),
-		}); err != nil {
+		infos := make([]RouteInfo, len(prepared))
+		for i, candidate := range prepared {
+			infos[i] = RouteInfo{
+				Method:            candidate.method,
+				Path:              candidate.displayPath(),
+				Handler:           candidate.handler,
+				Domain:            candidate.domain,
+				Extension:         candidate.ext,
+				ExtensionRequired: candidate.extensionRequired,
+				MiddlewareCount:   len(candidate.middlewares),
+			}
+		}
+		if err := commit(infos); err != nil {
 			return nil, err
 		}
 	}

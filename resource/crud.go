@@ -39,7 +39,7 @@ func (c CRUD[M, K, O]) Register(router openapi.RouteRegistrar, registry *openapi
 		return fmt.Errorf("%w: 资源缺少名称、路径、主键或字段声明", openapi.ErrInvalidOperation)
 	}
 	detail := c.Path + "/:id"
-	for _, op := range []struct {
+	actions := []struct {
 		method, path, action string
 		status               int
 		handler              any
@@ -49,7 +49,9 @@ func (c CRUD[M, K, O]) Register(router openapi.RouteRegistrar, registry *openapi
 		{http.MethodGet, detail, "read", http.StatusOK, handlers.Read},
 		{http.MethodPatch, detail, "update", http.StatusOK, handlers.Update},
 		{http.MethodDelete, detail, "delete", http.StatusNoContent, handlers.Delete},
-	} {
+	}
+	endpoints := make([]openapi.Endpoint, len(actions))
+	for i, op := range actions {
 		metadata := openapi.Operation{
 			Method: op.method, Path: op.path, OperationID: c.Name + "." + op.action,
 			SuccessStatus: op.status, Tags: []string{c.Name},
@@ -57,11 +59,9 @@ func (c CRUD[M, K, O]) Register(router openapi.RouteRegistrar, registry *openapi
 		if op.path == detail {
 			metadata.ErrorStatuses = []int{http.StatusNotFound}
 		}
-		if err := openapi.Handle(router, registry, metadata, op.handler); err != nil {
-			return err
-		}
+		endpoints[i] = openapi.Endpoint{Operation: metadata, Handler: op.handler}
 	}
-	return nil
+	return openapi.HandleBatch(router, registry, endpoints)
 }
 
 // projected 让列表和详情使用相同的获取器输入。获取器能依赖整行，

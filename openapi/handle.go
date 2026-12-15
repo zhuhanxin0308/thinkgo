@@ -37,12 +37,73 @@ type RouteRegistrar interface {
 // Handle 同时注册实际处理器和 OpenAPI 契约，保留请求、服务和模型自动注入。
 // 处理器应返回具体 DTO、(DTO, error)、error 或无返回值；普通原始响应继续使用 Router.Add。
 func Handle(target RouteRegistrar, registry *Registry, metadata Operation, callback any, handlers ...middleware.Handler) error {
-	if target == nil {
+	return HandleBatch(target, registry, []Endpoint{{Operation: metadata, Handler: callback}}, handlers...)
+}
+
+// Endpoint 将接口声明与实际业务处理器配对。
+type Endpoint struct {
+	Operation Operation
+	Handler   any
+}
+
+// BatchRouteRegistrar 在同一个路由注册锁内校验整批路由，并只调用一次契约提交。
+// 缺少此能力的第三方路由器仍可使用 Handle 注册单个接口。
+type BatchRouteRegistrar interface {
+	RouteRegistrar
+	AddBatchWithCommit([]route.Registration, func([]route.RouteInfo) error, ...middleware.Handler) ([]*route.Route, error)
+}
+
+// HandleBatch 同时注册一批路由及其契约，任何一项失败都不发布。
+func HandleBatch(target RouteRegistrar, registry *Registry, endpoints []Endpoint, handlers ...middleware.Handler) error {
+	if target == nil || len(endpoints) == 0 {
 		return ErrInvalidOperation
 	}
 	if registry == nil || registry.document == nil {
 		return ErrInvalidDocument
 	}
+	batch, ok := target.(BatchRouteRegistrar)
+	if len(endpoints) > 1 && !ok {
+		return fmt.Errorf("%w: 多个接口必须使用支持批量提交的路由器", ErrUnsupportedRoute)
+	}
+	routes := make([]route.Registration, len(endpoints))
+	plans := make([]endpointPlan, len(endpoints))
+	for i, endpoint := range endpoints {
+		if err := plans[i].prepare(registry, endpoint); err != nil {
+			return err
+		}
+		routes[i] = route.Registration{Method: plans[i].metadata.Method, Path: plans[i].metadata.Path, Handler: plans[i].handler}
+	}
+	commit := func(infos []route.RouteInfo) error {
+		if len(infos) != len(plans) {
+			return ErrInvalidOperation
+		}
+		changes := make([]registration, len(infos))
+		for i, info := range infos {
+			if err := plans[i].describe(registry, info, &changes[i]); err != nil {
+				return err
+			}
+		}
+		return registry.registerBatch(changes)
+	}
+	if len(routes) == 1 {
+		r := routes[0]
+		_, err := target.AddWithCommit(r.Method, r.Path, r.Handler, func(info route.RouteInfo) error { return commit([]route.RouteInfo{info}) }, handlers...)
+		return err
+	}
+	_, err := batch.AddBatchWithCommit(routes, commit, handlers...)
+	return err
+}
+
+type endpointPlan struct {
+	metadata Operation
+	symbol   string
+	input    reflect.Type
+	handler  *route.JSONHandler
+}
+
+// prepare 在持有路由锁前检查签名并解析源码元数据。
+func (p *endpointPlan) prepare(registry *Registry, endpoint Endpoint) error {
+	metadata, callback := endpoint.Operation, endpoint.Handler
 	method, err := normalizeMethod(metadata.Method)
 	if err != nil {
 		return err
@@ -66,56 +127,63 @@ func Handle(target RouteRegistrar, registry *Registry, metadata Operation, callb
 	if err != nil {
 		return err
 	}
-	_, err = target.AddWithCommit(method, metadata.Path, handler, func(info route.RouteInfo) error {
-		if info.Domain != "" || info.ExtensionRequired || strings.ContainsAny(info.Path, "{}") {
-			return fmt.Errorf("%w: 域名分组、强制后缀或花括号路径未声明契约", ErrUnsupportedRoute)
+	metadata.Method = method
+	*p = endpointPlan{metadata: metadata, symbol: symbol, input: input, handler: handler}
+	return nil
+}
+
+// describe 使用合并分组后的最终路径生成契约，尚不修改注册表。
+func (p *endpointPlan) describe(registry *Registry, info route.RouteInfo, change *registration) error {
+	metadata, symbol, input, handler := p.metadata, p.symbol, p.input, p.handler
+	if info.Domain != "" || info.ExtensionRequired || strings.ContainsAny(info.Path, "{}") {
+		return fmt.Errorf("%w: 域名分组、强制后缀或花括号路径未声明契约", ErrUnsupportedRoute)
+	}
+	path, err := normalizePath(info.Path)
+	if err != nil {
+		return err
+	}
+	if metadata.OperationID == "" && symbol != "" {
+		metadata.OperationID = automaticOperationID(symbol, info.Method, path)
+	}
+	var docs binding.Documentation
+	if registry.comments != nil {
+		docs = registry.comments.Types
+	}
+	operation, schemas, err := documentedOperation(input, handler.OutputType(), metadata.OperationID, handler.SuccessStatus(), docs)
+	if err != nil {
+		return err
+	}
+	operation.Summary, operation.Description = metadata.Summary, metadata.Description
+	operation.Tags = append([]string(nil), metadata.Tags...)
+	operation.Deprecated, operation.Security = metadata.Deprecated, metadata.Security
+	// 默认契约为所有接口提供 400 的 JSON 和纯文本格式，新增错误复用相同结构。
+	const maxErrorStatus = 599
+	for _, status := range metadata.ErrorStatuses {
+		if status < http.StatusBadRequest || status > maxErrorStatus {
+			return fmt.Errorf("%w: 错误状态码 %d 超出 4xx、5xx 范围", ErrInvalidOperation, status)
 		}
-		path, err := normalizePath(info.Path)
-		if err != nil {
-			return err
+		if operation.Responses.Status(status) != nil {
+			continue
 		}
-		if metadata.OperationID == "" && symbol != "" {
-			metadata.OperationID = automaticOperationID(symbol, info.Method, path)
+		description := http.StatusText(status)
+		if description == "" {
+			description = fmt.Sprintf("HTTP %d", status)
 		}
-		var docs binding.Documentation
-		if registry.comments != nil {
-			docs = registry.comments.Types
-		}
-		operation, schemas, err := documentedOperation(input, handler.OutputType(), metadata.OperationID, handler.SuccessStatus(), docs)
-		if err != nil {
-			return err
-		}
-		operation.Summary, operation.Description = metadata.Summary, metadata.Description
-		operation.Tags = append([]string(nil), metadata.Tags...)
-		operation.Deprecated, operation.Security = metadata.Deprecated, metadata.Security
-		// 默认契约为所有接口提供 400 的 JSON 和纯文本格式，新增错误复用相同结构。
-		const maxErrorStatus = 599
-		for _, status := range metadata.ErrorStatuses {
-			if status < http.StatusBadRequest || status > maxErrorStatus {
-				return fmt.Errorf("%w: 错误状态码 %d 超出 4xx、5xx 范围", ErrInvalidOperation, status)
-			}
-			if operation.Responses.Status(status) != nil {
-				continue
-			}
-			description := http.StatusText(status)
-			if description == "" {
-				description = fmt.Sprintf("HTTP %d", status)
-			}
-			content := operation.Responses.Status(http.StatusBadRequest).Value.Content
-			operation.AddResponse(status, openapi3.NewResponse().WithDescription(description).WithContent(content))
-		}
-		// 字符串结果同样输出 JSON，保持实际响应与文档一致。
-		response := operation.Responses.Value(strconv.Itoa(handler.SuccessStatus())).Value
-		if text, exists := response.Content["text/plain"]; exists {
-			delete(response.Content, "text/plain")
-			response.Content["application/json"] = text
-		}
-		if err := validateOperationPath(path, operation); err != nil {
-			return err
-		}
-		return registry.register(info.Method, path, operation, schemas)
-	}, handlers...)
-	return err
+		content := operation.Responses.Status(http.StatusBadRequest).Value.Content
+		operation.AddResponse(status, openapi3.NewResponse().WithDescription(description).WithContent(content))
+	}
+	// 字符串结果同样输出 JSON，保持实际响应与文档一致。
+	response := operation.Responses.Value(strconv.Itoa(handler.SuccessStatus())).Value
+	if text, exists := response.Content["text/plain"]; exists {
+		delete(response.Content, "text/plain")
+		response.Content["application/json"] = text
+	}
+	if err := validateOperationPath(path, operation); err != nil {
+		return err
+	}
+
+	*change = registration{info.Method, path, operation, schemas}
+	return nil
 }
 
 // callbackInput 只从显式 Input 推导请求，未声明请求参数时使用空输入计划。

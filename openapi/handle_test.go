@@ -257,3 +257,35 @@ func TestHandleConcurrentRegistration(t *testing.T) {
 		t.Fatalf("空返回未推导无内容状态: %s %v", encoded, err)
 	}
 }
+
+// TestHandleBatchRejectsConflictBeforePublication 校验同批内的契约冲突不会污染分组或注册表。
+func TestHandleBatchRejectsConflictBeforePublication(t *testing.T) {
+	reg, err := NewRegistry(openapi3.Info{Title: "批量接口", Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := route.NewRouter()
+	batch := []Endpoint{
+		{Operation: Operation{Method: http.MethodGet, Path: "/products", OperationID: "products"}, Handler: func() string { return "list" }},
+		{Operation: Operation{Method: http.MethodPost, Path: "/products", OperationID: "products"}, Handler: func() string { return "new" }},
+	}
+	if err = r.Group("/api", func(g *route.Group) error {
+		if err := HandleBatch(g, reg, batch); !errors.Is(err, ErrDuplicateOperationID) {
+			t.Fatalf("同批重复操作名返回 %v", err)
+		}
+		if len(reg.operations) != 0 || len(reg.operationIDs) != 0 || reg.document.Paths.Len() != 0 {
+			t.Fatal("失败后残留操作")
+		}
+		batch[1].Operation.OperationID = "create"
+		return HandleBatch(g, reg, batch)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = reg.ValidateRouter(r, "/api"); err != nil {
+		t.Fatal(err)
+	}
+	item := reg.document.Paths.Value("/api/products")
+	if item == nil || item.Get == nil || item.Post == nil || len(reg.operations) != 2 {
+		t.Fatal("分组契约不完整")
+	}
+}
