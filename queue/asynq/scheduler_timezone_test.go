@@ -137,3 +137,27 @@ func schedulerSeasonalUTCTestLocation(t *testing.T) *time.Location {
 	}
 	return location
 }
+
+// TestSchedulerRequiresPlanAfterZone 无效计划应返回选项错误，不提交任务或消耗名额。
+func TestSchedulerRequiresPlanAfterZone(t *testing.T) {
+	server := miniredis.RunT(t)
+	s, err := NewScheduler(RedisConfig{Address: server.Addr()}, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown()
+	task, err := queue.NewTask("timezone.fixture", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []string{"invalid cron", "TZ=UTC", "CRON_TZ=UTC", "TZ=UTC   ", "TZ="} {
+		if id, err := s.Register(spec, task, queue.EnqueueOptions{}); !errors.Is(err, queue.ErrInvalidOptions) || id != "" || s.entries != 0 {
+			t.Fatalf("非法计划 %q 的结果 %q %v，数量 %d", spec, id, err, s.entries)
+		}
+	}
+	for i, spec := range []string{"0 0 * * *", "TZ=UTC 0 0 * * *", "CRON_TZ=UTC @daily"} {
+		if id, err := s.Register(spec, task, queue.EnqueueOptions{}); err != nil || id == "" || s.entries != i+1 {
+			t.Fatalf("合法计划 %q 注册失败 %v", spec, err)
+		}
+	}
+}
