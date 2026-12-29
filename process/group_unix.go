@@ -44,6 +44,7 @@ func startGroup(cmd *exec.Cmd) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	// #nosec G204 -- 组长只重新执行 os.Executable 返回的当前宿主，固定 argv，不运行外部命令。
 	guard := exec.Command(self)
 	guard.Args = []string{groupOwner}
 	guard.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

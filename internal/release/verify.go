@@ -27,7 +27,7 @@ func Filename() string {
 }
 
 func Digest(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return "", err
 	}
@@ -48,7 +48,7 @@ func Verify(base, slot, digest string) error {
 	if err != nil || len(key) != ed25519.PublicKeySize {
 		return errors.New("生产模式需要应用专属 Ed25519 公钥")
 	}
-	sig, err := os.Open(filepath.Join(base, slot, Filename()+".sig"))
+	sig, err := os.OpenInRoot(filepath.Join(base, slot), Filename()+".sig")
 	if err != nil {
 		return err
 	}
@@ -69,13 +69,17 @@ func Stage(base, slot, dir string) (string, error) {
 	if slot != Current && slot != Previous {
 		return "", errors.New("非法发布目录")
 	}
-	in, err := os.Open(filepath.Join(base, slot, Filename()))
+	in, err := os.OpenInRoot(filepath.Join(base, slot), Filename())
 	if err != nil {
 		return "", err
 	}
 	defer in.Close()
-	dst := filepath.Join(dir, Filename())
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	dst, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer dst.Close()
+	out, err := dst.OpenFile(Filename(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -87,5 +91,6 @@ func Stage(base, slot, dir string) (string, error) {
 	if err = Verify(base, slot, hex.EncodeToString(hash.Sum(nil))); err != nil {
 		return "", err
 	}
-	return dst, os.Chmod(dst, 0700)
+	// 验签成功才开放所有者的执行权限，组和其他用户均不可访问。
+	return filepath.Join(dir, Filename()), dst.Chmod(Filename(), 0700)
 }

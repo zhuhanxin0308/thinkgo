@@ -207,13 +207,7 @@ func (s *Scheduler) Pause() error {
 		<-s.stopped
 		s.stop = nil
 		if s.Cluster != nil {
-			// 主动交接只释放调度权，已领取的任务保有各自的运行租约。
-			if s.expiry != nil {
-				s.expiry.Stop()
-				s.expiry = nil
-				s.leadCtx = nil
-				s.loseLead = nil
-			}
+			s.clearLeadership(false)
 			c := s.Cluster
 			if _, err := c.eval(context.Background(), renew, []string{c.prefix + "leader"}, c.owner, 0); err != nil {
 				// 领取循环已退出。协调不可用时租约自然到期，不允许无锁调度。
@@ -222,6 +216,17 @@ func (s *Scheduler) Pause() error {
 		}
 	}
 	return nil
+}
+
+// 主动交接时在途任务保留运行租约，非主动失权时一并取消。
+func (s *Scheduler) clearLeadership(cancelJobs bool) {
+	if s.expiry != nil {
+		s.expiry.Stop()
+	}
+	if cancelJobs && s.loseLead != nil {
+		s.loseLead()
+	}
+	s.expiry, s.loseLead, s.leadCtx = nil, nil, nil
 }
 
 func (s *Scheduler) Wait() error {
@@ -254,14 +259,12 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			}
 			s.expiry = time.AfterFunc(leaderTTL-redisTimeout, s.loseLead)
 			ctx = s.leadCtx
-		} else if s.loseLead != nil {
-			s.loseLead()
-			s.expiry.Stop()
-			s.expiry = nil
-		}
-		if err != nil {
-			s.report(Result{Err: err})
+		} else {
+			s.clearLeadership(true)
 			leader = false
+			if err != nil {
+				s.report(Result{Err: err})
+			}
 		}
 	}
 	limit := s.Concurrency

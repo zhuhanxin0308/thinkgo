@@ -42,14 +42,29 @@ func TestSignedDeploymentLifecycle(t *testing.T) {
 	if out, e := bootstrap.CombinedOutput(); e != nil {
 		t.Fatal(e, string(out))
 	}
+	// 两个角色的开关相反。队列在自己的环境内停用，不能把它的变量带进调度清单。
+	writeDiscoveryFixture(t, root, "app/index/queue/check.go", `package queue
+import("os";"context";"github.com/zhuhanxin0308/thinkgo/v3/queue")
+type Check struct{queue.Consumer}
+func(c *Check)Configure(){c.Name="test.queue";c.Disabled=os.Getenv("EXAMPLE_DENIED")=="hidden" && os.Getenv("EXAMPLE_ALLOWED")==""}
+func(c *Check)Handle(context.Context,queue.Task)error{return nil}
+`)
 	const source = "app/index/schedule/check.go" // 运行时版本标志。
 	build := func(tag string) workerBuild {
 		writeDiscoveryFixture(t, root, source, fmt.Sprintf(`package schedule
 import("os";"context";"github.com/zhuhanxin0308/thinkgo/v3/schedule")
 type Check struct{schedule.Task}
-func(j *Check)Configure(){j.Name="test.clock";j.EverySeconds(1)}
+func(j *Check)Configure(){j.Name="test.clock";j.EverySeconds(1);j.Disabled=os.Getenv("EXAMPLE_ALLOWED")!="ok" || os.Getenv("EXAMPLE_DENIED")!=""}
 func(j *Check)Execute(ctx context.Context)error{return os.WriteFile(%q,[]byte(os.Getenv("EXAMPLE_ALLOWED")+"/"+os.Getenv("EXAMPLE_DENIED")),0600)}
 `, tag))
+		// 普通 Worker 由原制品保留。两版在受限环境中的开关相反，混入队列变量时结果反转。
+		writeDiscoveryFixture(t, root, "app/index/worker/gate.go", fmt.Sprintf(`package worker
+import("os";"context")
+type Gate struct{}
+func(*Gate)Name()string{return "gate"}
+func(*Gate)Enabled()bool{return os.Getenv("EXAMPLE_ALLOWED")=="ok" && (os.Getenv("EXAMPLE_DENIED")=="hidden") != %t}
+func(*Gate)Run(ctx context.Context)error{<-ctx.Done();return ctx.Err()}
+`, tag == "two"))
 		b, e := compileWorkers(ctx, root, t.TempDir())
 		if e != nil {
 			t.Fatal(e)
@@ -87,11 +102,20 @@ func(j *Check)Execute(ctx context.Context)error{return os.WriteFile(%q,[]byte(os
 	}
 	stage(release.Current, a, true)
 	writeDiscoveryFixture(t, root, source, "package schedule\nfunc broken(")
-	writeDiscoveryFixture(t, root, "config/process.json", `{"production":true,"defaults":{"observation_ms":400},"processes":{"schedule:work":{"inherit_env":["EXAMPLE_ALLOWED"]}}}`)
+	configure := func(enabled bool) {
+		mode := `"auto"`
+		if !enabled {
+			mode = "false"
+		}
+		writeDiscoveryFixture(t, root, "config/process.json", fmt.Sprintf(`{"production":true,"schedule":{"enabled":%s},"defaults":{"observation_ms":400},"processes":{"schedule:work":{"inherit_env":["EXAMPLE_ALLOWED"]},"queue:work":{"inherit_env":["EXAMPLE_DENIED"]},"worker:gate":{"inherit_env":["EXAMPLE_ALLOWED"]}}}`, mode))
+	}
+	configure(true)
+	t.Setenv("EXAMPLE_ALLOWED", "ok")
+	t.Setenv("EXAMPLE_DENIED", "hidden")
+	t.Setenv(release.KeyEnv, base64.StdEncoding.EncodeToString(pub))
 	cmd := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, cli, args...)
 		c.Dir = root
-		c.Env = append(os.Environ(), release.KeyEnv+"="+base64.StdEncoding.EncodeToString(pub), "EXAMPLE_ALLOWED=ok", "EXAMPLE_DENIED=hidden")
 		return c
 	}
 	if out, e := cmd("help", process.Schedule).CombinedOutput(); e != nil || !bytes.Contains(out, []byte(process.Schedule)) {
@@ -129,10 +153,20 @@ func(j *Check)Execute(ctx context.Context)error{return os.WriteFile(%q,[]byte(os
 				t.Fatal("提前退出", err)
 			default:
 			}
-			resp, e := process.Control(root, "status", process.Schedule)
-			data, readErr := os.ReadFile(filepath.Join(root, tag))
-			if e == nil && len(resp.Processes) == 1 && resp.Processes[0].Ready && resp.Processes[0].BuildID == v.id && readErr == nil && string(data) == "ok/" {
+			resp, e := process.Control(root, "status", "")
+			for _, s := range resp.Processes {
+				if s.Name != process.Schedule {
+					t.Fatal("管理器或候选制品误启了原版应停用的角色", resp)
+				}
+			}
+			// 旧版可以在管理指令返回后继续排空，等待状态里也不再出现该进程。
+			if e == nil && tag == "" && len(resp.Processes) == 0 {
 				return
+			}
+			if e == nil && len(resp.Processes) == 1 && resp.Processes[0].Ready && resp.Processes[0].BuildID == v.id {
+				if data, readErr := os.ReadFile(filepath.Join(root, tag)); readErr == nil && string(data) == "ok/" {
+					return
+				}
 			}
 			time.Sleep(time.Millisecond * 100)
 		}
@@ -146,6 +180,32 @@ func(j *Check)Execute(ctx context.Context)error{return os.WriteFile(%q,[]byte(os
 	}
 	wait("one", a)
 	stage(release.Current, b, true)
+	// 新版独立首启应启用普通 Worker，在线升级则必须继续沿用原版的停用状态。
+	b.signed = true
+	if err := release.Verify(filepath.Join(root, "runtime", "thinkgo"), release.Current, b.id); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := processPlan(ctx, root, b, b, nil, process.Probe{})
+	if err != nil || len(plan) != 2 || plan[0].Name != "worker:gate" || plan[0].Handoff || plan[0].Digest != b.id || plan[1].Name != process.Schedule {
+		t.Fatal("新版独立首启未按角色环境启用普通 Worker", plan, err)
+	}
+	configure(false)
+	if _, err = process.Control(root, "upgrade", ""); err == nil {
+		t.Fatal("升级不能静默移除正在运行的调度进程")
+	}
+	wait("one", a)
+	if _, err = process.Control(root, "reload", ""); err != nil {
+		t.Fatal("显式停用调度失败", err)
+	}
+	if _, err = process.Control(root, "rollback", ""); err == nil {
+		t.Fatal("相同制品也不能把空计划报告为回滚成功")
+	}
+	wait("", workerBuild{})
+	configure(true)
+	if _, err = process.Control(root, "reload", ""); err != nil {
+		t.Fatal("恢复调度失败", err)
+	}
+	wait("one", a)
 	if out, err := cmd("process:upgrade").CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -42,6 +43,7 @@ func TestEarlyExitDuringHandoff(t *testing.T) {
 	if err := m.Action("reload", ""); err != nil {
 		t.Fatal(err)
 	}
+	waitProcessCount(t, m, 1)
 	if got := m.Status(); len(got) != 1 || !got[0].Ready {
 		t.Fatal("退出结果未被正确共享", got)
 	}
@@ -83,8 +85,8 @@ func TestStabilityRestoresOldWorker(t *testing.T) {
 	}
 }
 
-func TestRejectedRollbackQuarantinesCandidate(t *testing.T) {
-	a, b := lifecycleSpec(t, "a", "ok"), lifecycleSpec(t, "b", "ok")
+func TestRejectedRollbackWaitsForPauseConfirmation(t *testing.T) {
+	a, b := lifecycleSpec(t, "a", "old"), lifecycleSpec(t, "b", "ok")
 	b.DependsOn = []string{"a"}
 	other := helper(t, "unrelated", "healthy")
 	m := runTestManager(t, a, b, other)
@@ -93,21 +95,15 @@ func TestRejectedRollbackQuarantinesCandidate(t *testing.T) {
 	before := m.Status()
 	next := lifecycleSpec(t, "a", "refuse")
 	b.Env = map[string]string{"THINKGO_TEST_CHILD": "yes", "ROLE": "fail-start"}
-	m.Reload = func() ([]Spec, error) { return []Spec{next, b, other}, nil }
-	result := make(chan error, 1)
-	go func() { result <- m.Action("reload", "") }()
-	permit := filepath.Join(m.root, "permit")
-	defer func() { _ = os.WriteFile(permit, nil, 0600) }()
-	select {
-	case err := <-result:
-		if err == nil {
-			t.Fatal("未报告交接失败")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("拒绝停领阻塞管理器")
+	m.Upgrade = func(context.Context) ([]Spec, func(bool), error) { return []Spec{next, b, other}, nil, nil }
+	defer markGuardFile(t, m, "permit")
+	err := handoffResult(t, startHandoff(m, "upgrade"))
+	if err == nil || strings.Contains(err.Error(), "已隔离") || !strings.Contains(err.Error(), "仍可能领取") {
+		t.Error("未准确报告候选进程仍可能领取任务", err)
 	}
-	if s := m.Status(); len(s) != 4 || s[0].Ready || s[1].Ready || s[3].State != "pause_failed" {
-		t.Fatal("未隔离无法停领的候选", s)
+	candidate := waitState(t, m, a.Name, "pause_failed", 0)
+	if s := m.Status(); s[0].Ready || s[1].Ready || candidate.Ready || candidate.HeartbeatAt == nil || candidate.Active == 0 {
+		t.Fatal("未保留候选停领失败状态", s)
 	}
 	if err := m.Action("start", "a"); err == nil {
 		t.Fatal("恢复期间不允许抢占")
@@ -115,13 +111,31 @@ func TestRejectedRollbackQuarantinesCandidate(t *testing.T) {
 	if err := m.Action("start", other.Name); err != nil {
 		t.Fatal("无关角色不应被锁住", err)
 	}
-	if err := os.WriteFile(permit, nil, 0600); err != nil {
-		t.Fatal(err)
+	// 候选仍在处理工作。等待它再收到一次暂停指令，确认旧版未抢占。
+	markGuardFile(t, m, "old.pending")
+	markGuardFile(t, m, "refuse.pending")
+	deadline := time.Now().Add(guardTimeout)
+	for {
+		got := waitState(t, m, a.Name, "pause_failed", 0)
+		if !missing(filepath.Join(m.root, "refuse.handled")) && got.HeartbeatAt != nil && *got.HeartbeatAt > *candidate.HeartbeatAt {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("候选拒绝暂停后未如实显示在途工作", got)
+		}
+		time.Sleep(receiptPoll)
 	}
+	if !missing(filepath.Join(m.root, "old.handled")) || m.Status()[0].State != paused {
+		t.Fatal("候选尚未停领，旧版已恢复")
+	}
+	markGuardFile(t, m, "permit")
 	for _, old := range before {
 		if got := waitState(t, m, old.Name, "running", 0); !got.Ready || got.PID != old.PID {
 			t.Fatal("未按序恢复", got)
 		}
+	}
+	if missing(filepath.Join(m.root, "old.handled")) {
+		t.Fatal("停领确认后旧版未恢复工作")
 	}
 }
 

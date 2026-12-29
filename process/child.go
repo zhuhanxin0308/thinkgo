@@ -73,7 +73,8 @@ type child struct {
 	spec      Spec
 	cmd       *exec.Cmd
 	done      chan struct{}
-	result    error // 关闭 done 前写入一次，监控、回滚和排空共享结果。
+	result    error    // 关闭 done 前写入一次，监控、回滚和排空共享结果。
+	final     *receipt // 清理目录前保存的排空回执，只能在 done 关闭后读取。
 	input     io.WriteCloser
 	directory string
 	sequence  uint64
@@ -97,22 +98,6 @@ func start(spec Spec, out io.Writer) (*child, error) {
 		}
 	}
 	var heartbeat string
-	if spec.Health.Type == "heartbeat" || spec.Readiness.Type == "heartbeat" {
-		file, err := os.CreateTemp("", "thinkgo-heartbeat-")
-		if err != nil {
-			return nil, err
-		}
-		heartbeat = filepath.Clean(file.Name())
-		file.Close()
-		cmd.Env = append(cmd.Env, heartbeatKey+"="+heartbeat)
-		if spec.Health.Type == "heartbeat" {
-			spec.Health.Target = heartbeat
-		}
-		if spec.Readiness.Type == "heartbeat" {
-			spec.Readiness.Target = heartbeat
-			_ = os.Chtimes(heartbeat, time.Unix(0, 0), time.Unix(0, 0))
-		}
-	}
 	p := &child{spec: spec, cmd: cmd, done: make(chan struct{}), exited: make(chan struct{})}
 	cleanup := func() {
 		if p.input != nil {
@@ -123,6 +108,25 @@ func start(spec Spec, out io.Writer) (*child, error) {
 		}
 		if p.directory != "" {
 			_ = os.RemoveAll(p.directory)
+		}
+	}
+	if spec.Health.Type == "heartbeat" || spec.Readiness.Type == "heartbeat" {
+		file, err := os.CreateTemp("", "thinkgo-heartbeat-")
+		if err != nil {
+			return nil, err
+		}
+		heartbeat = filepath.Clean(file.Name())
+		if err = file.Close(); err != nil {
+			cleanup()
+			return nil, err
+		}
+		cmd.Env = append(cmd.Env, heartbeatKey+"="+heartbeat)
+		if spec.Health.Type == "heartbeat" {
+			p.spec.Health.Target = heartbeat
+		}
+		if spec.Readiness.Type == "heartbeat" {
+			p.spec.Readiness.Target = heartbeat
+			_ = os.Chtimes(heartbeat, time.Unix(0, 0), time.Unix(0, 0))
 		}
 	}
 	if spec.Handoff {
@@ -152,6 +156,11 @@ func start(spec Spec, out io.Writer) (*child, error) {
 		err := cmd.Wait()
 		close(p.exited)
 		release()
+		if p.spec.Handoff {
+			if report, ok := p.latest(); ok && report.Phase == draining {
+				p.final = &report
+			}
+		}
 		cleanup()
 		p.result = err
 		close(p.done)
@@ -165,11 +174,6 @@ func reservedEnv(key string) bool {
 		return true
 	}
 	return false
-}
-
-func (p *child) wait() error {
-	<-p.done
-	return p.result
 }
 
 func (p *child) stop() {

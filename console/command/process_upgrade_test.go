@@ -57,6 +57,40 @@ func TestCatalogReportsUnsupportedWithoutSecrets(t *testing.T) {
 	}
 }
 
+func TestCatalogResolvesOnlySelectedWorker(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoveryFixture(t, root, "config/process.json", `{"production":true,"processes":{"schedule:work":{"inherit_env":["SCHEDULE_SWITCH"]}}}`)
+	commands := []console.ICommand{&Version{}, worker.Schedules(), worker.Consumers()}
+	var out bytes.Buffer
+	if err := WriteWorkerCatalog(root, commands, &out, catalogDiscovery); err != nil {
+		t.Fatal(err)
+	}
+	var entries []workerEntry
+	if err := json.Unmarshal(out.Bytes(), &entries); err != nil || len(entries) != 2 {
+		t.Fatal(err, entries)
+	}
+	if entries[0].Name != process.Schedule || entries[0].Index == nil || *entries[0].Index != 0 || commands[1].GetDescription() != "" {
+		t.Fatal("需要独立环境的调度命令已在发现阶段提前初始化", entries)
+	}
+	if entries[1].Name != process.Queue || entries[1].Index != nil || !entries[1].Disabled {
+		t.Fatal("无额外白名单的队列应直接解析", entries)
+	}
+	out.Reset()
+	if err := WriteWorkerCatalog(root, commands, &out, "0"); err != nil {
+		t.Fatal(err)
+	}
+	entries = nil
+	if err := json.Unmarshal(out.Bytes(), &entries); err != nil || len(entries) != 1 || entries[0].Name != process.Schedule || entries[0].Index != nil || !entries[0].Disabled || !entries[0].Handoff {
+		t.Fatal("独立解析包含其他命令或丢失调度状态", entries, err)
+	}
+	for _, args := range [][]string{{"-1"}, {"2"}, {"bad"}, {"1", "2"}} {
+		out.Reset()
+		if err := WriteWorkerCatalog(root, commands, &out, args...); err == nil || out.Len() != 0 {
+			t.Fatal("非法清单下标不应返回内容", args)
+		}
+	}
+}
+
 func TestUpgradeUsesIsolatedCatalog(t *testing.T) {
 	if testing.Short() {
 		t.Skip("测试需要编译应用宿主")
@@ -114,7 +148,7 @@ func(j *Added)Execute(ctx context.Context)error{return ctx.Err()}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := (workerBuild{path: original}).catalog(ctx, root); err == nil {
+	if _, err := (workerBuild{path: original}).catalog(ctx, root, process.Config{}); err == nil {
 		t.Fatal("未响应取消请求")
 	}
 	// 编译失败不得覆盖已经通过交接的程序。即使工作区此时不能编译，仍应能读回旧清单。

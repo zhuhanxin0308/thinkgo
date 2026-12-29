@@ -78,3 +78,33 @@ func TestVerifySelectedProgram(t *testing.T) {
 		t.Fatal("非法版本目录")
 	}
 }
+
+// 部署方可以切换整个版本目录，程序本身不得从目录之外的软链接读入。
+func TestSignedInputBoundToVersionDirectory(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(KeyEnv, base64.StdEncoding.EncodeToString(pub))
+	base := t.TempDir()
+	slot := filepath.Join(base, Current)
+	if err = os.Mkdir(slot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(base, "outside")
+	data := []byte("signed")
+	if err = os.WriteFile(other, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(slot, Filename())
+	if err = os.Symlink(other, path); err != nil {
+		t.Skipf("无法创建临时软链接 %v", err)
+	}
+	hash := sha256.Sum256(data)
+	if err = os.WriteFile(path+".sig", ed25519.Sign(key, hash[:]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Stage(base, Current, t.TempDir()); err == nil {
+		t.Fatal("程序文件指向其他目录")
+	}
+}

@@ -233,6 +233,14 @@ func (m *Manager) execute(action, name string) error {
 	}
 	select {
 	case r.actions <- action:
+		// 受理停机后，下一次交接不能再把该实例当作可试启的冷却进程。
+		if action == "stop" {
+			m.mu.Lock()
+			if r.state.State != "stopped" {
+				r.setLocked("stopping", r.state.PID, false)
+			}
+			m.mu.Unlock()
+		}
 		return nil
 	case <-m.done:
 		return errors.New("管理器已关闭")
@@ -335,18 +343,29 @@ func copyStamp(t *int64) *int64 {
 	return &n
 }
 
-func (m *Manager) ready(r *role) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.run.Err() != nil || r.reserved || m.byName[r.spec.Name] != r {
-		return false
-	}
-	for _, dep := range r.spec.DependsOn {
-		if m.byName[dep] == nil || !m.byName[dep].state.Ready {
-			return false
+// 调用方持有管理器锁。交接时同批上游由候选回执确认，其余上游始终看实时就绪状态。
+func (r *role) blockedBy(roles map[string]*role, prepared map[*role]*child) string {
+	for _, name := range r.spec.DependsOn {
+		dep := roles[name]
+		if dep == nil {
+			return name
+		}
+		p := prepared[dep]
+		if p == nil {
+			if !dep.state.Ready {
+				return name
+			}
+			p = dep.current
+		}
+		if p == nil || p.finished() {
+			return name
 		}
 	}
-	return true
+	return ""
+}
+
+func (m *Manager) canStartLocked(r *role) bool {
+	return m.run.Err() == nil && !r.reserved && m.byName[r.spec.Name] == r && r.blockedBy(m.byName, nil) == ""
 }
 
 func (m *Manager) set(r *role, state string, pid int, ready bool) {
@@ -404,25 +423,26 @@ func (m *Manager) supervise(r *role, prepared *child) {
 		var err error
 		if p == nil {
 			var wake <-chan time.Time
+			m.mu.Lock()
 			switch {
 			case !enabled:
-				m.set(r, "stopped", 0, false)
+				r.setLocked("stopped", 0, false)
 			case !retry.IsZero():
-				m.mu.Lock()
 				r.setLocked("cooldown", 0, false)
 				at := retry.UnixMilli()
 				r.state.RetryAt = &at
-				m.mu.Unlock()
 				wake = time.After(time.Until(retry))
 			case wait > 0:
-				m.set(r, "backoff", 0, false)
+				r.setLocked("backoff", 0, false)
+				// #nosec G404 -- 随机数仅用于重启退避抖动，不生成安全凭证。
 				wake = time.After(wait - time.Duration(rand.Int64N(int64(wait)/jitterDivisor+1)))
-			case !m.ready(r):
-				m.set(r, "waiting", 0, false)
+			case !m.canStartLocked(r):
+				r.setLocked("waiting", 0, false)
 				wake = time.After(dependencyPoll)
 			default:
 				wake = time.After(0)
 			}
+			m.mu.Unlock()
 			select {
 			case action := <-r.actions:
 				if action == "shutdown" || action == "retire" {
@@ -435,11 +455,15 @@ func (m *Manager) supervise(r *role, prepared *child) {
 			case <-wake:
 				retry = time.Time{}
 			}
-			if !m.ready(r) {
+			// 试启与回滚争用同一把锁，避免在检查通过和启动之间被另一方抢占。
+			m.mu.Lock()
+			if !m.canStartLocked(r) {
+				m.mu.Unlock()
 				wait = 0
 				continue
 			}
-			m.set(r, "starting", 0, false)
+			r.setLocked("starting", 0, false)
+			m.mu.Unlock()
 			p, err = start(r.spec, log)
 		}
 		startAt := time.Now()
@@ -522,51 +546,64 @@ func (m *Manager) monitor(r *role, p *child, activated bool) (string, error) {
 		if reserved || m.run.Err() != nil {
 			return
 		}
-		dependencies := m.ready(r)
 		if (!s.Handoff || activated) && !time.Now().Before(probeAt) {
 			probeReady = s.Readiness.check(m.run) == nil
 			probeAt = time.Now().Add(s.Readiness.Interval)
 		}
 		if !s.Handoff {
-			available := probeReady && dependencies
+			m.mu.Lock()
+			available := probeReady && m.canStartLocked(r)
+			r.setLocked("running", pid, available)
+			m.mu.Unlock()
 			if !available && !alerted {
 				fmt.Fprintln(roleWriter{m, r}, "依赖或就绪检查失败，进程不支持暂停，仅标记未就绪")
 			}
 			alerted = !available
-			m.set(r, "running", pid, available)
 			return
 		}
 		report, fresh := p.latest()
+		// 探测期间可能已进入交接。归属检查、状态更新和撤销就绪必须在同一把锁内。
+		m.mu.Lock()
+		if r.reserved || m.run.Err() != nil {
+			m.mu.Unlock()
+			return
+		}
 		if !fresh {
-			m.set(r, "starting", pid, false)
+			if r.state.State != "pause_failed" {
+				r.setLocked("starting", pid, false)
+			}
+			m.mu.Unlock()
 			return
 		}
 		// 自身的监听探针可能依赖激活。只有上游依赖和 Worker 的 Check 决定是否允许领取。
-		available := dependencies && report.Available
+		available := report.Available && r.blockedBy(m.byName, nil) == ""
 		if !activated {
-			m.set(r, "starting", pid, false)
+			r.setLocked("starting", pid, false)
+			m.mu.Unlock()
 			if report.Phase == standby && available {
 				activated = p.send(active) == nil
 			}
 			return
 		}
-		if report.Phase == active && available {
-			m.record(r, p, report, probeReady)
+		r.updateMetricsLocked(report)
+		switch {
+		case report.Phase == active && available:
+			r.setLocked("running", pid, probeReady)
+			m.mu.Unlock()
 			alerted = false
 			return
-		}
-		if report.Phase == standby {
+		case report.Phase == paused && !available:
+			r.setLocked(paused, pid, false)
+			m.mu.Unlock()
 			return
-		}
-		// 与升级预留互斥，撤销就绪后再发命令，避免同时切换两次。
-		m.mu.Lock()
-		if r.reserved {
+		case report.Phase == standby:
 			m.mu.Unlock()
 			return
 		}
-		r.setLocked("unavailable", pid, false)
-		r.state.HeartbeatAt = &report.At
-		r.state.Metrics = report.Metrics
+		// 恢复前先撤销暂停状态，避免回滚同时接管。停领失败则保留告警直到收到确认。
+		if r.state.State != "pause_failed" || available {
+			r.setLocked("unavailable", pid, false)
+		}
 		m.mu.Unlock()
 		if !alerted {
 			fmt.Fprintln(roleWriter{m, r}, "依赖不可用，暂停领取，等待恢复")
@@ -590,6 +627,7 @@ func (m *Manager) monitor(r *role, p *child, activated bool) (string, error) {
 			}
 		}
 		if phase == paused {
+			m.refreshMetrics(r, p)
 			m.set(r, paused, pid, false)
 		}
 	}
@@ -636,7 +674,16 @@ func (m *Manager) monitor(r *role, p *child, activated bool) (string, error) {
 			if err != nil {
 				failures++
 				if failures >= s.Health.Failures {
-					return "unhealthy", err
+					// 只允许监控或交接中的一方处置旧进程。
+					m.mu.Lock()
+					reserved = r.reserved
+					if !reserved {
+						r.state.Ready = false
+					}
+					m.mu.Unlock()
+					if !reserved {
+						return "unhealthy", err
+					}
 				}
 			} else {
 				failures = 0

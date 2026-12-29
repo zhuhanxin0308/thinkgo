@@ -32,8 +32,10 @@ type Metrics struct {
 	LastFinishedAt *int64 `json:"last_finished_at,omitempty"`
 }
 
-// Lifecycle 的回调按顺序执行。Activate 失败必须保持暂停，Pause 返回后不得再领取任务。
+// Lifecycle 的控制回调按顺序执行。Activate 失败必须保持暂停，Pause 成功后不得再领取任务。
 // Drain 等待已经领取的任务完成，不能因管理器的普通停止时限而取消任务。
+// 托管排空期间 Stats 可与 Drain 并发，Drain 返回后还会采集一次最终统计。
+// Stats 必须快速返回并发安全的只读快照。
 type Lifecycle struct {
 	Live     func() error // 只检测执行循环是否卡死，依赖状态交给 Check。
 	Check    func(context.Context) error
@@ -62,6 +64,20 @@ type mailbox struct {
 }
 type mailboxKey struct{}
 
+func (r *role) updateMetricsLocked(report receipt) {
+	r.state.Metrics = report.Metrics
+	r.state.HeartbeatAt = &report.At
+}
+
+// 停领重试和排空期间仅更新当前指令的统计，不改变状态和就绪标记。
+func (m *Manager) refreshMetrics(r *role, p *child) {
+	if report, ok := p.latest(); ok && report.ID == p.sequence {
+		m.mu.Lock()
+		r.updateMetricsLocked(report)
+		m.mu.Unlock()
+	}
+}
+
 func (b *mailbox) read(input io.Reader, cancel context.CancelFunc) {
 	defer cancel()
 	decoder := json.NewDecoder(input)
@@ -78,7 +94,11 @@ func (b *mailbox) read(input io.Reader, cancel context.CancelFunc) {
 	}
 }
 
-func (b *mailbox) publish(r receipt) error {
+func (b *mailbox) publish(r receipt, stats func() Metrics) error {
+	if stats != nil {
+		r.Metrics = stats()
+	}
+	r.At = time.Now().UnixMilli()
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -96,6 +116,35 @@ func (b *mailbox) publish(r receipt) error {
 		}
 		time.Sleep(receiptPoll)
 	}
+}
+
+// 主流程负责等待任务结束。上报失败也要继续排空，退出前收回上报协程。
+func (b *mailbox) drain(r receipt, l Lifecycle, ticks <-chan time.Time) (err error) {
+	if l.Stats == nil {
+		return l.Drain()
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	var reportErr error
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticks:
+				if e := b.publish(r, l.Stats); reportErr == nil {
+					reportErr = e
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+		// 最后一次采样与定时上报串行，避免旧快照覆盖已完成任务。
+		err = errors.Join(err, reportErr, b.publish(r, l.Stats))
+	}()
+	return l.Drain()
 }
 
 // Serve 允许同一份组件在独立命令和托管模式下运行。托管时必须等到明确的接管指令。
@@ -134,17 +183,14 @@ func Serve(ctx context.Context, l Lifecycle) error {
 		r.Healthy = l.Live == nil || l.Live() == nil
 		r.Available = r.Healthy && r.Phase != draining && check() == nil
 		r.Ready = (r.Phase == standby || r.Phase == active) && r.Available
-		if l.Stats != nil {
-			r.Metrics = l.Stats()
-		}
-		r.At = time.Now().UnixMilli()
 		if r.Healthy {
 			_ = Heartbeat()
 		}
+		err := b.publish(r, l.Stats)
 		if r.Phase == draining {
-			return errors.Join(b.publish(r), l.Drain())
+			return errors.Join(err, b.drain(r, l, ticker.C))
 		}
-		if err := b.publish(r); err != nil {
+		if err != nil {
 			return err
 		}
 		select {

@@ -66,11 +66,11 @@ func TryLock(root, name string) (func(), error) {
 		return nil, err
 	}
 	if err = lockFile(file); err != nil {
-		file.Close()
+		closeErr := file.Close()
 		if lockBusy(err) {
-			return nil, nil
+			return nil, closeErr
 		}
-		return nil, err
+		return nil, errors.Join(err, closeErr)
 	}
 	return func() { _ = file.Close() }, nil
 }
@@ -84,13 +84,17 @@ func (m *Manager) listen() (func(), error) {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	lock, err := dir.OpenFile(filepath.Base(path)+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err = lockFile(lock); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("该项目已有运行中的进程管理器或无法加锁: %w", err)
+		return nil, errors.Join(fmt.Errorf("该项目已有运行中的进程管理器或无法加锁: %w", err), lock.Close())
 	}
 	// 只有取得项目锁后才能清理崩溃残留的套接字。
 	socket := path + ".sock"
@@ -99,13 +103,12 @@ func (m *Manager) listen() (func(), error) {
 	}
 	l, err := net.Listen("unix", socket)
 	if err != nil {
-		lock.Close()
-		return nil, err
+		return nil, errors.Join(err, lock.Close())
 	}
 	key := rand.Text()
 	var serving sync.WaitGroup
 	cleanup := func() { _ = l.Close(); serving.Wait(); _ = os.Remove(socket); _ = os.Remove(path); _ = lock.Close() }
-	err = os.WriteFile(path, []byte(key), 0600)
+	err = dir.WriteFile(filepath.Base(path), []byte(key), 0600)
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -172,7 +175,12 @@ func ControlContext(ctx context.Context, root, action, name string) (Reply, erro
 	if err != nil {
 		return reply, err
 	}
-	raw, err := os.ReadFile(path)
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return reply, errors.New("当前项目没有运行中的进程管理器")
+	}
+	defer dir.Close()
+	raw, err := dir.ReadFile(filepath.Base(path))
 	if err != nil {
 		return reply, errors.New("当前项目没有运行中的进程管理器")
 	}

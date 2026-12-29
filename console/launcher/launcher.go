@@ -58,8 +58,8 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 	if stdout == nil || stderr == nil {
 		return console.ErrInvalidOutput
 	}
-	if register != nil && len(args) == 1 && args[0] == command.WorkerCatalogArgument {
-		return command.WriteWorkerCatalog(projectCommandBasePath(basePath), projectCommands, stdout)
+	if register != nil && len(args) > 0 && args[0] == command.WorkerCatalogArgument {
+		return command.WriteWorkerCatalog(projectCommandBasePath(basePath), projectCommands, stdout, args[1:]...)
 	}
 	args = console.NormalizeInformationalArguments(args)
 	preflight, err := projectCommandConsole(nil, io.Discard, io.Discard, nil)

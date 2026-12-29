@@ -140,6 +140,7 @@ func TestHandoffRetainsUnreadyAndDraining(t *testing.T) {
 		if s.PID != old.PID || !s.Ready {
 			t.Fatal("原进程未恢复", s)
 		}
+		waitProcessCount(t, m, 1)
 	}
 	m.Reload = func() ([]Spec, error) { return []Spec{lifecycleSpec(t, "jobs", "new")}, nil }
 	if err := m.Action("reload", ""); err != nil {
@@ -151,21 +152,12 @@ func TestHandoffRetainsUnreadyAndDraining(t *testing.T) {
 		t.Fatal(states)
 	}
 	finish()
-	deadline := time.Now().Add(3 * time.Second)
-	for len(m.Status()) != 1 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond * 10)
-	}
-	if len(m.Status()) != 1 {
-		t.Fatal("排空完成未回收")
-	}
+	waitProcessCount(t, m, 1)
 	m.Reload = func() ([]Spec, error) { return nil, nil }
 	if err := m.Action("reload", ""); err != nil {
 		t.Fatal(err)
 	}
-	deadline = time.Now().Add(4 * time.Second)
-	for len(m.Status()) != 0 && time.Now().Before(deadline) {
-		time.Sleep(receiptPoll)
-	}
+	waitProcessCount(t, m, 0)
 	if reply, err := Control(m.root, "status", ""); err != nil || len(reply.Processes) != 0 {
 		t.Fatal(reply, err)
 	}

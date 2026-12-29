@@ -2,10 +2,11 @@ package schedule
 
 import (
 	"context"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestLimitSkipsAndRotates(t *testing.T) {
@@ -85,11 +86,10 @@ func TestLosingLeadershipCancelsExecution(t *testing.T) {
 	srv := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
 	defer client.Close()
-	started, canceled := make(chan struct{}), make(chan struct{})
+	started := make(chan context.Context, 1)
 	s, err := New(regular("lease", func(ctx context.Context) error {
-		close(started)
+		started <- ctx
 		<-ctx.Done()
-		close(canceled)
 		return ctx.Err()
 	}))
 	if err != nil {
@@ -99,24 +99,81 @@ func TestLosingLeadershipCancelsExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _ := NewCluster(client, "check")
-	now := time.Now().UTC()
-	s.reset(now.Add(-time.Second))
-	s.tick(t.Context(), now)
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("未触发")
+	other, err := NewCluster(client, "check")
+	if err != nil {
+		t.Fatal(err)
 	}
-	srv.FastForward(leaderTTL + time.Second)
-	if ok, err := other.lead(t.Context()); err != nil || !ok {
-		t.Fatal("新主无法接管", err)
+	var failures int
+	s.Report = func(r Result) {
+		if r.Name == "" && r.Err != nil {
+			failures++
+		}
 	}
-	s.tick(t.Context(), now.Add(time.Second))
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("旧主任务未收到取消信号")
+	now := time.Now().UTC().Truncate(resolution)
+	s.reset(now)
+	tick := func() {
+		now = now.Add(resolution)
+		s.tick(t.Context(), now)
 	}
-	s.active.Wait()
+	run := func() context.Context {
+		t.Helper()
+		tick()
+		select {
+		case ctx := <-started:
+			ex, ok := ExecutionFrom(ctx)
+			if !ok || ex.ScheduledAt != now.UnixMilli() || ctx.Err() != nil {
+				t.Fatal("主节点只能执行当前时间槽", ex, ctx.Err())
+			}
+			return ctx
+		case <-time.After(time.Second):
+			t.Fatal("主节点未触发任务")
+			return nil
+		}
+	}
+	checkLoss := func(ctx context.Context) {
+		t.Helper()
+		tick()
+		if ctx.Err() != context.Canceled {
+			t.Fatal("失权时未取消在途任务")
+		}
+		s.active.Wait()
+		tick()
+		if s.leadCtx != nil || s.loseLead != nil || s.expiry != nil {
+			t.Fatal("从节点仍保留旧主的租约状态")
+		}
+		if !s.entries[0].next.Equal(now.Add(resolution)) || s.inFlight.Load() != 0 {
+			t.Fatal("从节点必须跳过已到期的时间槽")
+		}
+	}
+
+	takeover := func() {
+		t.Helper()
+		srv.FastForward(leaderTTL)
+		if ok, err := other.lead(t.Context()); err != nil || !ok {
+			t.Fatal("新主无法接管", err)
+		}
+	}
+
+	first := run()
+	takeover()
+	checkLoss(first)
+	if failures != 0 {
+		t.Fatal("正常退为从节点不应报告协调错误")
+	}
+
+	// 重新当选后应能再次失权，连续协调失败也不得领取或补跑旧任务。
+	srv.FastForward(leaderTTL)
+	second := run()
+	srv.SetError("ERR coordination unavailable")
+	checkLoss(second)
+	if failures != 2 {
+		t.Fatal("每次协调失败都应报告错误", failures)
+	}
+
+	// 故障期间无法释放运行租约。等它过期后，恢复的节点只能执行当前时间槽。
+	srv.SetError("")
+	srv.FastForward(leaderTTL)
+	third := run()
+	takeover()
+	checkLoss(third)
 }

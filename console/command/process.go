@@ -38,12 +38,7 @@ func processConfiguration(root string) (process.Config, error) {
 	path := filepath.Join(root, "config", "process.json")
 	configuration := config.NewConfig()
 	err := configuration.Load(path, "process")
-	if errors.Is(err, os.ErrNotExist) {
-		cfg, err := process.ParseConfig(nil)
-		_, cfg.Production = os.LookupEnv(release.KeyEnv)
-		return cfg, err
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return process.Config{}, err
 	}
 	cfg, err := process.ParseConfig(configuration.Get("process"))
@@ -58,21 +53,41 @@ func processPlan(ctx context.Context, root string, original, selected workerBuil
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Production != original.signed {
+		return nil, errors.New("变更部署模式必须重新启动管理器")
+	}
+	// 生产环境首次启动和后续版本都由受限宿主解析，管理器的完整环境不能决定角色开关。
+	useCatalog := selected.signed || selected != original
+	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
 	var specs []process.Spec
 	retained := map[string]bool{}
 	if httpArgs != nil {
 		specs = append(specs, process.Spec{Name: process.HTTP, Managed: true, Drain: slices.Contains(httpArgs, "--no-reload"), Readiness: probe, BuildID: original.id, Command: append([]string{original.path, "run", "--http-only"}, httpArgs...)})
 	}
-	for _, p := range providers {
-		spec, err := p.Process(cfg, original.path)
+	for i, p := range providers {
+		w, compiled := p.(*worker.Command)
+		var role string
+		if original.signed && compiled {
+			role = workerRole(w)
+		}
+		var spec process.Spec
+		if role != "" {
+			if selected == original || !strings.HasPrefix(role, servicePrefix) {
+				continue
+			}
+			// 只向原制品查询自定义 Worker。普通 Worker 不支持交接，启停决定也要来自原版。
+			spec, err = original.resolveWorker(ctx, root, cfg, workerEntry{Name: role, Index: &i})
+		} else {
+			spec, err = p.Process(cfg, original.path)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if spec.Name == process.HTTP {
 			return nil, errors.New("http 是保留进程名称")
 		}
-		_, compiled := p.(*worker.Command)
-		if compiled && spec.Managed && spec.Handoff && selected != original {
+		if useCatalog && compiled && spec.Managed && spec.Handoff {
 			continue
 		}
 		retained[spec.Name] = true
@@ -81,23 +96,20 @@ func processPlan(ctx context.Context, root string, original, selected workerBuil
 		}
 		specs = append(specs, spec)
 	}
-	if selected != original {
-		newSpecs, err := selected.catalog(ctx, root)
+	if useCatalog {
+		newSpecs, err := selected.catalog(ctx, root, cfg)
 		if err != nil {
 			return nil, err
 		}
 		for _, entry := range newSpecs {
-			if !entry.Handoff {
-				if !retained[entry.Name] && !entry.Disabled {
-					return nil, fmt.Errorf("进程 %q 无法安全接管，保留原版，请单独安排启动", entry.Name)
-				}
+			if entry.Handoff || selected == original && entry.Managed {
+				specs = append(specs, entry)
 				continue
 			}
-			specs = append(specs, entry)
+			if !retained[entry.Name] && !entry.Disabled {
+				return nil, fmt.Errorf("进程 %q 无法安全接管，保留原版，请单独安排启动", entry.Name)
+			}
 		}
-	}
-	if cfg.Production != original.signed {
-		return nil, errors.New("变更部署模式必须重新启动管理器")
 	}
 	if original.signed {
 		for i := range specs {
