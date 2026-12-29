@@ -50,6 +50,7 @@ type instruction struct {
 type receipt struct {
 	instruction
 	Healthy          bool
+	Available        bool // 暂停期间仍检查依赖，但不能把可恢复误报为正在服务。
 	Ready            bool
 	FailedTransition bool
 	At               int64
@@ -131,7 +132,8 @@ func Serve(ctx context.Context, l Lifecycle) error {
 	}()
 	for {
 		r.Healthy = l.Live == nil || l.Live() == nil
-		r.Ready = r.Healthy && (r.Phase == standby || r.Phase == active) && check() == nil
+		r.Available = r.Healthy && r.Phase != draining && check() == nil
+		r.Ready = (r.Phase == standby || r.Phase == active) && r.Available
 		if l.Stats != nil {
 			r.Metrics = l.Stats()
 		}
@@ -154,9 +156,7 @@ func Serve(ctx context.Context, l Lifecycle) error {
 			switch cmd.Phase {
 			case active:
 				if r.Phase != active {
-					if r.Phase == standby {
-						err = check()
-					}
+					err = check()
 					if err == nil {
 						err = l.Activate()
 					}
@@ -197,9 +197,6 @@ func (p *child) change(ctx context.Context, phase string) error {
 		if err := p.send(phase); err != nil {
 			return err
 		}
-	}
-	if phase == draining {
-		return nil
 	}
 	timer := time.NewTimer(p.spec.StopTimeout)
 	defer timer.Stop()

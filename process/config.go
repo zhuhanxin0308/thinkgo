@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	maxConcurrency  = 1024                // 每个调度或队列进程允许的最大并发任务数。
 	maxInstances    = 128                 // 单个进程定义允许的最大本机副本数。
 	maxWaitMS       = 86400000            // 配置的单次等待时间最多一天，单位毫秒。
 	Schedule        = "schedule:work"     // 框架调度进程命令。
@@ -39,23 +40,32 @@ func (s *Switch) UnmarshalJSON(value []byte) error {
 }
 
 type Policy struct {
-	Enabled        Switch   `json:"enabled"`
-	Restart        string   `json:"restart"`
-	RestartDelayMS int64    `json:"restart_delay_ms"`
-	MaxDelayMS     int64    `json:"restart_max_delay_ms"`
-	StopTimeoutMS  int64    `json:"stop_timeout_ms"`
-	Instances      int      `json:"instances"`
-	DependsOn      []string `json:"depends_on"`
-	Health         *Probe   `json:"health"`
-	Readiness      *Probe   `json:"readiness"`
+	RestartLimit    int      `json:"restart_limit"`
+	RestartWindowMS int64    `json:"restart_window_ms"`
+	CooldownMS      int64    `json:"cooldown_ms"`
+	MaxDraining     int      `json:"max_draining"`
+	DrainWarnMS     int64    `json:"drain_warn_ms"`
+	InheritEnv      []string `json:"inherit_env"`
+	Enabled         Switch   `json:"enabled"`
+	Restart         string   `json:"restart"`
+	RestartDelayMS  int64    `json:"restart_delay_ms"`
+	MaxDelayMS      int64    `json:"restart_max_delay_ms"`
+	StopTimeoutMS   int64    `json:"stop_timeout_ms"`
+	ObservationMS   int64    `json:"observation_ms"`
+	Instances       int      `json:"instances"`
+	DependsOn       []string `json:"depends_on"`
+	Health          *Probe   `json:"health"`
+	Readiness       *Probe   `json:"readiness"`
 }
 
 type Config struct {
-	RedisEnv string `json:"redis_url_env"`
-	Schedule struct {
-		Enabled   Switch `json:"enabled"`
-		Mode      string `json:"mode"`
-		Namespace string `json:"namespace"`
+	Production bool   `json:"production"`
+	RedisEnv   string `json:"redis_url_env"`
+	Schedule   struct {
+		Enabled     Switch `json:"enabled"`
+		Mode        string `json:"mode"`
+		Namespace   string `json:"namespace"`
+		Concurrency int    `json:"concurrency"`
 	} `json:"schedule"`
 	Queue struct {
 		Enabled     Switch `json:"enabled"`
@@ -86,23 +96,44 @@ func ParseConfig(value any) (Config, error) {
 	if mode == ClusterMode && !namePattern.MatchString(cfg.Schedule.Namespace) {
 		return cfg, errors.New("集群调度必须指定命名空间")
 	}
-	if cfg.Queue.Concurrency < 0 || cfg.Queue.Concurrency > 1024 {
+	if cfg.Queue.Concurrency < 0 || cfg.Queue.Concurrency > maxConcurrency {
 		return cfg, errors.New("队列并发度超出范围")
 	}
-	if cfg.Defaults.Instances != 0 || cfg.Defaults.DependsOn != nil || cfg.Defaults.Enabled != "" || cfg.Defaults.Health != nil || cfg.Defaults.Readiness != nil {
+	if cfg.Schedule.Concurrency < 0 || cfg.Schedule.Concurrency > maxConcurrency {
+		return cfg, errors.New("调度并发度超出范围")
+	}
+	if cfg.Defaults.InheritEnv != nil || cfg.Defaults.Instances != 0 || cfg.Defaults.DependsOn != nil || cfg.Defaults.Enabled != "" || cfg.Defaults.Health != nil || cfg.Defaults.Readiness != nil {
 		return cfg, errors.New("defaults 只能定义重启与停止策略")
 	}
 	return cfg, nil
 }
 
 func (p Policy) apply(s *Spec) error {
+	if p.InheritEnv != nil {
+		s.InheritEnv = p.InheritEnv
+	}
+	if p.RestartLimit != 0 {
+		s.RestartLimit = p.RestartLimit
+	}
+	if p.MaxDraining != 0 {
+		s.MaxDraining = p.MaxDraining
+	}
+	if p.RestartWindowMS != 0 {
+		s.RestartWindow = time.Duration(p.RestartWindowMS) * time.Millisecond
+	}
+	if p.CooldownMS != 0 {
+		s.Cooldown = time.Duration(p.CooldownMS) * time.Millisecond
+	}
+	if p.DrainWarnMS != 0 {
+		s.DrainWarn = time.Duration(p.DrainWarnMS) * time.Millisecond
+	}
 	if p.Health != nil {
 		s.Health = *p.Health
 	}
 	if p.Readiness != nil {
 		s.Readiness = *p.Readiness
 	}
-	for _, ms := range []int64{p.RestartDelayMS, p.MaxDelayMS, p.StopTimeoutMS} {
+	for _, ms := range []int64{p.RestartDelayMS, p.MaxDelayMS, p.StopTimeoutMS, p.ObservationMS, p.RestartWindowMS, p.CooldownMS, p.DrainWarnMS} {
 		if ms < 0 || ms > maxWaitMS {
 			return errors.New("进程等待时间超出范围")
 		}
@@ -118,6 +149,9 @@ func (p Policy) apply(s *Spec) error {
 	}
 	if p.StopTimeoutMS != 0 {
 		s.StopTimeout = time.Duration(p.StopTimeoutMS) * time.Millisecond
+	}
+	if p.ObservationMS > 0 {
+		s.Observation = time.Duration(p.ObservationMS) * time.Millisecond
 	}
 	if p.DependsOn != nil {
 		s.DependsOn = p.DependsOn
@@ -164,6 +198,8 @@ func (c Config) Configure(specs []Spec) ([]Spec, error) {
 	}
 	var out []Spec
 	for _, s := range specs {
+		s.RestrictEnv = s.RestrictEnv || c.Production
+		s.Role = s.Name
 		if err := c.Defaults.apply(&s); err != nil {
 			return nil, err
 		}

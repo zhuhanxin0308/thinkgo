@@ -22,16 +22,17 @@ import (
 )
 
 const (
-	Always          = "always"         // 除主动关闭外一律重新启动。
-	OnFailure       = "on-failure"     // 仅在进程异常退出时重启。
-	Never           = "never"          // 退出后等待人工启动。
-	defaultDelay    = time.Second      // 首次重启的基础等待时间。
-	defaultMaximum  = time.Minute      // 默认重启等待上限。
-	defaultStop     = 30 * time.Second // 请求退出后默认等待的时间。
-	checkTimeout    = 2 * time.Second  // 单次健康探测超时。
-	defaultInterval = 5 * time.Second  // 两次探测之间的间隔。
-	defaultFailures = 3                // 连续探测失败后重启的阈值。
-	stableWindow    = time.Minute      // 持续稳定运行满一分钟后重置退避。
+	Always             = "always"         // 除主动关闭外一律重新启动。
+	OnFailure          = "on-failure"     // 仅在进程异常退出时重启。
+	Never              = "never"          // 退出后等待人工启动。
+	defaultDelay       = time.Second      // 首次重启的基础等待时间。
+	defaultMaximum     = time.Minute      // 默认重启等待上限。
+	defaultStop        = 30 * time.Second // 请求退出后默认等待的时间。
+	checkTimeout       = 2 * time.Second  // 单次健康探测超时。
+	defaultInterval    = 5 * time.Second  // 两次探测之间的间隔。
+	defaultFailures    = 3                // 连续探测失败后重启的阈值。
+	stableWindow       = time.Minute      // 持续稳定运行满一分钟后重置退避。
+	defaultObservation = 30 * time.Second // 升级候选接手后默认持续观察三十秒。
 )
 
 type Probe struct {
@@ -44,6 +45,12 @@ type Probe struct {
 
 // Spec 由发现阶段构造，Command 始终是参数数组，不经 Shell 解析。
 type Spec struct {
+	Role                                string // 扩容前的逻辑角色，跨副本共同计算排空上限。
+	RestartLimit, MaxDraining           int
+	RestartWindow, Cooldown, DrainWarn  time.Duration
+	RestrictEnv                         bool
+	InheritEnv                          []string
+	Digest                              string // 生产制品启动前与已验签的完整摘要核对。
 	Name                                string
 	Command                             []string
 	Directory, EnvFile                  string
@@ -51,6 +58,7 @@ type Spec struct {
 	DependsOn                           []string
 	Restart                             string
 	RestartDelay, MaxDelay, StopTimeout time.Duration
+	Observation                         time.Duration // 代码升级观察期，配置重读不延迟。
 	Health                              Probe
 	Readiness                           Probe
 	Revision                            string // 副本使用的非敏感配置标记，用于识别需要重启的进程。
@@ -148,6 +156,9 @@ func (p Probe) check(parent context.Context) error {
 }
 
 func (s *Spec) resolve(base string) error {
+	if err := s.governance(); err != nil {
+		return err
+	}
 	if (s.Handoff || s.Drain) && !s.Managed {
 		return errors.New("交接协议需要托管的子进程")
 	}
@@ -168,6 +179,12 @@ func (s *Spec) resolve(base string) error {
 	}
 	if s.StopTimeout == 0 {
 		s.StopTimeout = defaultStop
+	}
+	if s.Observation == 0 {
+		s.Observation = defaultObservation
+	}
+	if s.Observation < 0 {
+		return errors.New("升级观察期无效")
 	}
 	if s.StopTimeout < 0 || s.RestartDelay < 0 || s.MaxDelay < s.RestartDelay {
 		return errors.New("进程等待时间无效")
@@ -288,7 +305,7 @@ func Run(ctx context.Context, base string, spec Spec, out io.Writer) error {
 	case <-ctx.Done():
 		p.stop()
 		return nil
-	case err := <-p.done:
-		return err
+	case <-p.done:
+		return p.result
 	}
 }

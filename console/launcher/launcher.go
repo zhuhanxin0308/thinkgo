@@ -18,11 +18,13 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/console/command"
 	"github.com/zhuhanxin0308/thinkgo/v3/db/connector"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/gotool"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/release"
 	"github.com/zhuhanxin0308/thinkgo/v3/process"
 	_ "time/tzdata" // 内置时区数据，保证 Windows CLI 制品可加载配置中的时区。
 )
 
 const (
+	verifiedHostEnv              = "THINKGO_EXPECT_RUNTIME" // 只允许已装配的宿主承接生产启动，防止误签 CLI 后递归启动。
 	runtimeBuildTag              = "thinkgo_runtime"
 	runtimeCleanupWindow         = 2 * time.Second
 	RuntimeCleanupInitialBackoff = 5 * time.Millisecond
@@ -47,6 +49,12 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 	}
 	ctx, stopChild := process.ChildContext(ctx)
 	defer stopChild()
+	if os.Getenv(verifiedHostEnv) == "1" {
+		os.Unsetenv(verifiedHostEnv)
+		if register == nil {
+			return errors.New("生产制品必须使用 thinkgo_runtime 标签构建")
+		}
+	}
 	if stdout == nil || stderr == nil {
 		return console.ErrInvalidOutput
 	}
@@ -59,12 +67,21 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 		return err
 	}
 	if projectCommands == nil && needsProjectCommands(args, preflight) {
-		commands, err := command.DiscoverProjectCommandsContext(ctx, projectCommandBasePath(basePath))
+		production, err := command.ProductionMode(projectCommandBasePath(basePath))
 		if err != nil {
-			return fmt.Errorf("发现项目命令失败: %w", err)
+			return err
 		}
-		if len(commands) > 0 {
-			return runProjectCommandHost(ctx, basePath, args, stdout, stderr, commands, false)
+		if production && register == nil {
+			return RunRuntime(ctx, basePath, args, stdout, stderr)
+		}
+		if !production {
+			commands, err := command.DiscoverProjectCommandsContext(ctx, projectCommandBasePath(basePath))
+			if err != nil {
+				return fmt.Errorf("发现项目命令失败: %w", err)
+			}
+			if len(commands) > 0 {
+				return runProjectCommandHost(ctx, basePath, args, stdout, stderr, commands, false)
+			}
 		}
 	}
 	for _, current := range projectCommands {
@@ -164,7 +181,7 @@ func NeedsOnlySource(args []string) bool {
 	}
 	switch args[0] {
 	case "build", "create", "service:discover", command.OpenAPIGenerateSignature, "version", "help", "list",
-		"process:status", "process:stop", "process:restart", "process:logs", "process:reload", "process:upgrade", "process:drain":
+		"process:status", "process:stop", "process:restart", "process:logs", "process:reload", "process:upgrade", "process:rollback", "process:drain":
 		return true
 	default:
 		return false
@@ -191,31 +208,50 @@ func RunRuntime(ctx context.Context, basePath string, args []string, stdout, std
 		return err
 	}
 	supervised := len(args) > 0 && (args[0] == "run" || args[0] == "process:start")
-	// 先刷新静态清单，确保未安装 Air 时新组件也能参与本轮编译。
-	if supervised {
-		if err := command.RefreshControllerDiscovery(&framework.App{BasePath: base, ApplicationPath: filepath.Join(base, "app")}); err != nil {
-			return err
-		}
-	}
 	directory, err := os.MkdirTemp("", "thinkgo-cli-*")
 	if err != nil {
 		return err
 	}
 	defer func() { returnErr = errors.Join(returnErr, RemoveRuntimeDirectory(directory)) }()
-	filename := "think-runtime"
-	if runtime.GOOS == "windows" {
-		filename += ".exe"
+	executable, err := command.StageProduction(base, directory, release.Current)
+	if err != nil {
+		return err
 	}
-	executable := filepath.Join(directory, filename)
-	// 使用当前激活 Go 工具链并强制关闭 GOWORK，避免宿主工作区或工具链降级干扰项目宿主编译。
-	build := gotool.CommandContext(ctx, "build", "-mod=readonly", "-tags="+runtimeBuildTag, "-o", executable, "./cmd/think")
-	build.Dir, build.Stdout, build.Stderr = base, stdout, stderr
-	if err := build.Run(); err != nil {
-		return errors.Join(fmt.Errorf("编译业务命令宿主失败: %w", err), ctx.Err())
+	signed := executable != ""
+	if !signed {
+		if supervised {
+			if err := command.RefreshControllerDiscovery(&framework.App{BasePath: base, ApplicationPath: filepath.Join(base, "app")}); err != nil {
+				return err
+			}
+		}
+		executable = filepath.Join(directory, release.Filename())
+		// 使用当前激活 Go 工具链并强制关闭 GOWORK，避免宿主工作区或工具链降级干扰项目宿主编译。
+		build := gotool.CommandContext(ctx, "build", "-mod=readonly", "-tags="+runtimeBuildTag, "-o", executable, "./cmd/think")
+		build.Dir, build.Stdout, build.Stderr = base, stdout, stderr
+		if err := build.Run(); err != nil {
+			return errors.Join(fmt.Errorf("编译业务命令宿主失败: %w", err), ctx.Err())
+		}
+	} else if len(args) > 0 && args[0] == "run" {
+		hasNoReload := false
+		for _, arg := range args {
+			if arg == "--no-reload" {
+				hasNoReload = true
+			}
+			if strings.HasPrefix(arg, "--no-reload=") {
+				return errors.New("生产模式不允许覆盖热重载策略")
+			}
+		}
+		if !hasNoReload {
+			args = append(args, "--no-reload")
+		}
 	}
 	// #nosec G204 G702 -- 只启动本次构建的独占宿主，用户参数按 argv 原样传递，不拼接命令或执行 shell。
 	child := exec.CommandContext(ctx, executable, args...)
 	child.Dir, child.Stdin, child.Stdout, child.Stderr = base, os.Stdin, stdout, stderr
+	child.Env = (process.Spec{}).Environment()
+	if signed {
+		child.Env = append(child.Env, verifiedHostEnv+"=1")
+	}
 	if supervised {
 		if err := process.BindParent(child); err != nil {
 			return err

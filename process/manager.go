@@ -27,37 +27,47 @@ type Status struct {
 	PID         int    `json:"pid"`
 	Ready       bool   `json:"ready"`
 	Restarts    int    `json:"restarts"`
+	RetryAt     *int64 `json:"retry_at,omitempty"`
+	DrainAt     *int64 `json:"drain_at,omitempty"`
 	StartedAt   *int64 `json:"started_at"`
 	LastExit    string `json:"last_exit,omitempty"`
 }
 
 type role struct {
-	current  *child
-	reserved bool
-	spec     Spec
-	state    Status
-	actions  chan string
-	stopped  chan struct{}
-	drained  chan struct{}
-	log      []byte
+	generation   uint64
+	current      *child
+	reserved     bool
+	spec         Spec
+	state        Status
+	actions      chan string
+	drainRequest chan chan error
+	stopped      chan struct{}
+	drained      chan struct{}
+	log          []byte
 }
 
 type Manager struct {
-	Reload     func() ([]Spec, error)
-	Upgrade    func(context.Context) ([]Spec, func(bool), error)
-	run        context.Context
-	retiring   []*role
-	retired    sync.WaitGroup
-	transition sync.Mutex
-	root       string
-	out        io.Writer
-	mu         sync.Mutex
-	logging    sync.Mutex
-	roles      []*role
-	byName     map[string]*role
-	started    bool
-	done       chan struct{}
-	cancel     context.CancelFunc
+	Audit        func(action, name, result string) error
+	RequireAudit bool
+	generation   uint64
+	Rollback     func(context.Context) ([]Spec, func(bool), error)
+	Reload       func() ([]Spec, error)
+	Upgrade      func(context.Context) ([]Spec, func(bool), error)
+	run          context.Context
+	retiring     []*role
+	candidates   []*role
+	retired      sync.WaitGroup
+	recovering   bool
+	transition   sync.Mutex
+	root         string
+	out          io.Writer
+	mu           sync.Mutex
+	logging      sync.Mutex
+	roles        []*role
+	byName       map[string]*role
+	started      bool
+	done         chan struct{}
+	cancel       context.CancelFunc
 }
 
 func NewManager(root string, list []Spec, out io.Writer) (*Manager, error) {
@@ -84,8 +94,11 @@ func (m *Manager) Status() []Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	result := make([]Status, 0, len(m.roles))
-	for _, r := range append(append([]*role(nil), m.roles...), m.retiring...) {
+	all := append(append([]*role(nil), m.roles...), m.retiring...)
+	for _, r := range append(all, m.candidates...) {
 		s := r.state
+		s.RetryAt = copyStamp(s.RetryAt)
+		s.DrainAt = copyStamp(s.DrainAt)
 		s.HeartbeatAt = copyStamp(s.HeartbeatAt)
 		s.LastFinishedAt = copyStamp(s.LastFinishedAt)
 		if s.StartedAt != nil {
@@ -124,7 +137,44 @@ func (m *Manager) Logs(name string) (string, error) {
 	return string(r.log), nil
 }
 
-func (m *Manager) Action(action, name string) error {
+func (m *Manager) audit(action, name, result string) error {
+	if m.Audit == nil {
+		if m.RequireAudit {
+			return errors.New("未配置管理审计")
+		}
+		return nil
+	}
+	if err := m.Audit(action, name, result); err != nil {
+		m.logging.Lock()
+		fmt.Fprintln(m.out, "进程管理审计写入失败", action, result)
+		m.logging.Unlock()
+		if m.RequireAudit {
+			return errors.New("进程管理审计写入失败")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Action(action, name string) (err error) {
+	if !namePattern.MatchString(action) || name != "" && !namePattern.MatchString(name) {
+		return errors.New("无效进程操作或名称")
+	}
+	if e := m.audit(action, name, "requested"); e != nil && !(action == "stop" && name == "") {
+		return e
+	}
+	defer func() {
+		result := "accepted"
+		if err != nil {
+			result = "failed"
+		}
+		if e := m.audit(action, name, result); e != nil && err == nil && !(action == "stop" && name == "") {
+			err = errors.New("操作已受理，但结果审计失败，请核对状态后再操作")
+		}
+	}()
+	return m.execute(action, name)
+}
+
+func (m *Manager) execute(action, name string) error {
 	if name == "" && action == "stop" {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -138,30 +188,48 @@ func (m *Manager) Action(action, name string) error {
 		return errors.New("管理器正在切换进程，请稍后重试")
 	}
 	defer m.transition.Unlock()
-	if (action == "reload" || action == "upgrade") && name == "" {
+	m.mu.Lock()
+	r := m.byName[name]
+	recovering := m.recovering && (name == "" || r != nil && r.reserved)
+	running := m.cancel != nil
+	m.mu.Unlock()
+	if recovering {
+		return errors.New("候选进程尚未停领或旧版本仍在恢复，禁止并行调整")
+	}
+	if (action == "reload" || action == "upgrade" || action == "rollback") && name == "" {
 		return m.reload(action)
 	}
 	if action != "start" && action != "stop" && action != "restart" && action != "drain" {
 		return errors.New("无效进程操作")
 	}
-	m.mu.Lock()
-	cancel := m.cancel
-	m.mu.Unlock()
-	if cancel == nil {
+	if !running {
 		return errors.New("管理器尚未启动")
 	}
-	r := m.byName[name]
 	if r == nil {
 		return fmt.Errorf("未找到进程 %q", name)
 	}
 	m.mu.Lock()
-	ready, busy := r.state.Ready, r.state.State == draining
+	ready, state, current := r.state.Ready, r.state.State, r.current
 	m.mu.Unlock()
-	if busy {
+	if action == "drain" && (state == draining || state == "stopped") {
+		return nil
+	}
+	if state == draining {
 		return errors.New("进程正在排空，请等待完成")
 	}
-	if action == "drain" && (!ready || !r.spec.Drain && !r.spec.Handoff) {
-		return errors.New("进程未就绪或不支持排空")
+	if action == "drain" {
+		if current == nil || (!ready && state != paused) || !r.spec.Drain && !r.spec.Handoff {
+			return errors.New("进程未就绪或不支持排空")
+		}
+		ack := make(chan error, 1)
+		select {
+		case r.drainRequest <- ack:
+			return <-ack
+		case <-current.exited:
+			return errors.New("进程已退出")
+		case <-m.run.Done():
+			return m.run.Err()
+		}
 	}
 	select {
 	case r.actions <- action:
@@ -198,6 +266,13 @@ func (m *Manager) Run(ctx context.Context) error {
 		return err
 	}
 	defer closeControl()
+	if err := m.audit("start", "", "requested"); err != nil {
+		m.mu.Lock()
+		m.cancel = nil
+		m.mu.Unlock()
+		m.transition.Unlock()
+		return err
+	}
 	for _, r := range m.roles {
 		go m.supervise(r, nil)
 	}
@@ -249,7 +324,7 @@ func (r *role) send(action string) {
 }
 
 func newRole(s Spec) *role {
-	return &role{spec: s, state: Status{Name: s.Name, State: "waiting", BuildID: s.BuildID, Handoff: s.Handoff}, actions: make(chan string), stopped: make(chan struct{})}
+	return &role{spec: s, state: Status{Name: s.Name, State: "waiting", BuildID: s.BuildID, Handoff: s.Handoff}, actions: make(chan string), stopped: make(chan struct{}), drainRequest: make(chan chan error)}
 }
 
 func copyStamp(t *int64) *int64 {
@@ -281,6 +356,15 @@ func (m *Manager) set(r *role, state string, pid int, ready bool) {
 }
 
 func (r *role) setLocked(state string, pid int, ready bool) {
+	if state != "cooldown" {
+		r.state.RetryAt = nil
+	}
+	if state != draining {
+		r.state.DrainAt = nil
+	} else if r.state.DrainAt == nil {
+		now := time.Now().UnixMilli()
+		r.state.DrainAt = &now
+	}
 	if pid == 0 {
 		r.state.Active = 0
 	}
@@ -310,6 +394,8 @@ func (m *Manager) supervise(r *role, prepared *child) {
 	defer close(r.stopped)
 	log := roleWriter{m, r}
 	var wait time.Duration
+	var budget restartBudget
+	var retry time.Time
 	enabled := true
 	for {
 		p := prepared
@@ -321,6 +407,13 @@ func (m *Manager) supervise(r *role, prepared *child) {
 			switch {
 			case !enabled:
 				m.set(r, "stopped", 0, false)
+			case !retry.IsZero():
+				m.mu.Lock()
+				r.setLocked("cooldown", 0, false)
+				at := retry.UnixMilli()
+				r.state.RetryAt = &at
+				m.mu.Unlock()
+				wake = time.After(time.Until(retry))
 			case wait > 0:
 				m.set(r, "backoff", 0, false)
 				wake = time.After(wait - time.Duration(rand.Int64N(int64(wait)/jitterDivisor+1)))
@@ -337,8 +430,10 @@ func (m *Manager) supervise(r *role, prepared *child) {
 					return
 				}
 				enabled, wait = action != "stop" && action != "drain", 0
+				retry, budget = time.Time{}, restartBudget{}
 				continue
 			case <-wake:
+				retry = time.Time{}
 			}
 			if !m.ready(r) {
 				wait = 0
@@ -363,11 +458,7 @@ func (m *Manager) supervise(r *role, prepared *child) {
 				return
 			}
 			if action == "drain" {
-				m.set(r, draining, p.cmd.Process.Pid, false)
-				if err := p.send(draining); err != nil {
-					fmt.Fprintf(log, "发送排空通知失败: %v\n", err)
-				}
-				if err := <-p.done; err != nil {
+				if err := m.waitDrain(r, p); err != nil {
 					fmt.Fprintf(log, "排空进程退出异常: %v\n", err)
 				}
 				enabled, wait = false, 0
@@ -381,6 +472,7 @@ func (m *Manager) supervise(r *role, prepared *child) {
 					return
 				}
 				if action != "unhealthy" {
+					budget = restartBudget{}
 					enabled, wait = action == "restart", 0
 					continue
 				}
@@ -399,56 +491,128 @@ func (m *Manager) supervise(r *role, prepared *child) {
 			wait = 0
 		}
 		wait = delay(wait, r.spec)
+		if enabled && budget.exhausted(r.spec, startAt, time.Now()) {
+			retry = time.Now().Add(r.spec.Cooldown)
+			wait = 0
+			fmt.Fprintf(log, "重启熔断，%s 后试启\n", r.spec.Cooldown)
+		}
 	}
 }
 
-// 就绪失败仅阻塞尚未启动的依赖方。只有存活检查持续失败才触发重启。
+// 依赖不可用时暂停协作实例，外部服务仅告警；持续存活检查失败才重启。
 func (m *Manager) monitor(r *role, p *child, activated bool) (string, error) {
 	s := p.spec
 	pid := p.cmd.Process.Pid
 	live := time.NewTicker(s.Health.Interval)
 	defer live.Stop()
 	interval := s.Readiness.Interval
-	if s.Handoff {
+	if s.Handoff || len(s.DependsOn) > 0 {
 		interval = min(interval, dependencyPoll)
 	}
 	readiness := time.NewTicker(interval)
 	defer readiness.Stop()
 	failures := 0
 	started := time.Now()
-	var probeAt time.Time
-	var ready bool
+	var probeAt, retryAt time.Time
+	var probeReady, alerted bool
 	checkReady := func() {
-		if !s.Handoff {
-			m.set(r, "running", pid, s.Readiness.check(context.Background()) == nil)
-			return
-		}
 		m.mu.Lock()
 		reserved := r.reserved
 		m.mu.Unlock()
-		if reserved {
+		if reserved || m.run.Err() != nil {
+			return
+		}
+		dependencies := m.ready(r)
+		if (!s.Handoff || activated) && !time.Now().Before(probeAt) {
+			probeReady = s.Readiness.check(m.run) == nil
+			probeAt = time.Now().Add(s.Readiness.Interval)
+		}
+		if !s.Handoff {
+			available := probeReady && dependencies
+			if !available && !alerted {
+				fmt.Fprintln(roleWriter{m, r}, "依赖或就绪检查失败，进程不支持暂停，仅标记未就绪")
+			}
+			alerted = !available
+			m.set(r, "running", pid, available)
 			return
 		}
 		report, fresh := p.latest()
-		if !activated && fresh && report.Phase == standby && report.Ready {
-			activated = true
-			_ = p.send(active)
-		}
-		if !fresh || report.Phase != active {
+		if !fresh {
 			m.set(r, "starting", pid, false)
 			return
 		}
-		if report.Ready && !time.Now().Before(probeAt) {
-			ready = s.Readiness.check(context.Background()) == nil
-			probeAt = time.Now().Add(s.Readiness.Interval)
+		// 自身的监听探针可能依赖激活。只有上游依赖和 Worker 的 Check 决定是否允许领取。
+		available := dependencies && report.Available
+		if !activated {
+			m.set(r, "starting", pid, false)
+			if report.Phase == standby && available {
+				activated = p.send(active) == nil
+			}
+			return
 		}
-		m.record(r, p, report, report.Ready && ready)
+		if report.Phase == active && available {
+			m.record(r, p, report, probeReady)
+			alerted = false
+			return
+		}
+		if report.Phase == standby {
+			return
+		}
+		// 与升级预留互斥，撤销就绪后再发命令，避免同时切换两次。
+		m.mu.Lock()
+		if r.reserved {
+			m.mu.Unlock()
+			return
+		}
+		r.setLocked("unavailable", pid, false)
+		r.state.HeartbeatAt = &report.At
+		r.state.Metrics = report.Metrics
+		m.mu.Unlock()
+		if !alerted {
+			fmt.Fprintln(roleWriter{m, r}, "依赖不可用，暂停领取，等待恢复")
+			alerted = true
+		}
+		if time.Now().Before(retryAt) {
+			return
+		}
+		phase := paused
+		if available {
+			phase = active
+		}
+		if report.Phase != phase {
+			if err := p.change(m.run, phase); err != nil {
+				retryAt = time.Now().Add(reportInterval)
+				fmt.Fprintf(roleWriter{m, r}, "切换失败: %v\n", err)
+				if phase == paused {
+					m.set(r, "pause_failed", pid, false)
+				}
+				return
+			}
+		}
+		if phase == paused {
+			m.set(r, paused, pid, false)
+		}
 	}
+
 	checkReady()
 	for {
 		select {
-		case err := <-p.done:
-			return "", err
+		case <-p.done:
+			return "", p.result
+		case ack := <-r.drainRequest:
+			if s.Handoff {
+				if err := p.change(m.run, paused); err != nil {
+					ack <- errors.Join(err, p.change(m.run, active))
+					continue
+				}
+			}
+			if err := p.send(draining); err != nil {
+				ack <- err
+				continue
+			}
+			m.set(r, draining, pid, false)
+			ack <- nil
+			return "drain", nil
 		case action := <-r.actions:
 			if action != "start" {
 				return action, nil

@@ -9,9 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/config"
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/release"
+	"github.com/zhuhanxin0308/thinkgo/v3/log"
+	"github.com/zhuhanxin0308/thinkgo/v3/log/driver"
 	"github.com/zhuhanxin0308/thinkgo/v3/process"
 	"github.com/zhuhanxin0308/thinkgo/v3/worker"
 )
@@ -35,12 +39,17 @@ func processConfiguration(root string) (process.Config, error) {
 	configuration := config.NewConfig()
 	err := configuration.Load(path, "process")
 	if errors.Is(err, os.ErrNotExist) {
-		return process.ParseConfig(nil)
+		cfg, err := process.ParseConfig(nil)
+		_, cfg.Production = os.LookupEnv(release.KeyEnv)
+		return cfg, err
 	}
 	if err != nil {
 		return process.Config{}, err
 	}
-	return process.ParseConfig(configuration.Get("process"))
+	cfg, err := process.ParseConfig(configuration.Get("process"))
+	_, pinned := os.LookupEnv(release.KeyEnv)
+	cfg.Production = cfg.Production || pinned
+	return cfg, err
 }
 
 func processPlan(ctx context.Context, root string, original, selected workerBuild, httpArgs []string, probe process.Probe) ([]process.Spec, error) {
@@ -87,6 +96,17 @@ func processPlan(ctx context.Context, root string, original, selected workerBuil
 			specs = append(specs, entry)
 		}
 	}
+	if cfg.Production != original.signed {
+		return nil, errors.New("变更部署模式必须重新启动管理器")
+	}
+	if original.signed {
+		for i := range specs {
+			s := &specs[i]
+			if s.Managed && len(s.Command) > 0 && (s.Command[0] == original.path || s.Command[0] == selected.path) {
+				s.Digest = s.BuildID
+			}
+		}
+	}
 	return cfg.Configure(specs)
 }
 
@@ -98,6 +118,16 @@ func supervise(ctx context.Context, root string, args []string, out *console.Out
 	original, err := identifyBuild(exe)
 	if err != nil {
 		return false, err
+	}
+	cfg, err := processConfiguration(root)
+	if err != nil {
+		return false, err
+	}
+	original.signed = cfg.Production
+	if original.signed {
+		if err := release.Verify(filepath.Join(root, "runtime", "thinkgo"), release.Current, original.id); err != nil {
+			return false, err
+		}
 	}
 	specs, err := processPlan(ctx, root, original, original, args, probe)
 	if err != nil {
@@ -111,6 +141,23 @@ func supervise(ctx context.Context, root string, args []string, out *console.Out
 		return false, err
 	}
 	defer installUpgrades(m, ctx, root, original, args, probe)()
+	audit := driver.NewFile(filepath.Join(root, "runtime", "log", "process"))
+	defer audit.Close()
+	m.RequireAudit = cfg.Production
+	m.Audit = func(action, name, result string) error {
+		versions := map[string]string{}
+		for _, s := range m.Status() {
+			if name == "" || s.Name == name {
+				versions[fmt.Sprintf("%s/%d", s.Name, s.PID)] = s.BuildID
+			}
+		}
+		now := time.Now().UTC()
+		record, err := json.Marshal(map[string]any{"at": now.UnixMilli(), "action": action, "target": name, "result": result, "versions": versions})
+		if err != nil {
+			return err
+		}
+		return audit.WriteEntry(&log.LogEntry{Time: now, Level: "info", Message: string(record)})
+	}
 	return true, m.Run(ctx)
 }
 
@@ -122,16 +169,17 @@ type ProcessControl struct {
 func (c *ProcessControl) Configure() {
 	c.Signature = "process:" + c.Action
 	c.Description = map[string]string{
-		"start":   "启动项目后台进程或恢复指定实例",
-		"status":  "查询本机进程状态",
-		"stop":    "停止指定实例或整组服务",
-		"restart": "重启指定实例",
-		"logs":    "读取指定实例最近的输出",
-		"reload":  "重新读取进程配置并应用差异",
-		"upgrade": "重新发现并编译可交接的后台进程",
-		"drain":   "停止接收新工作，等待在途工作完成后退出",
+		"start":    "启动项目后台进程或恢复指定实例",
+		"status":   "查询本机进程状态",
+		"stop":     "停止指定实例或整组服务",
+		"restart":  "重启指定实例",
+		"logs":     "读取指定实例最近的输出",
+		"reload":   "重新读取进程配置并应用差异",
+		"upgrade":  "升级可交接的后台进程，生产环境使用签名制品",
+		"rollback": "切换到部署方提供并验签的上一版本",
+		"drain":    "停止接收新工作，等待在途工作完成后退出",
 	}[c.Action]
-	if c.Action != "reload" && c.Action != "upgrade" {
+	if c.Action != "reload" && c.Action != "upgrade" && c.Action != "rollback" {
 		c.AddArgument("name", "进程实例名称", c.Action == "logs" || c.Action == "restart" || c.Action == "drain")
 	}
 	c.AddBoolOption("json", "", "以 JSON 输出")
@@ -157,11 +205,11 @@ func (c *ProcessControl) Execute(input *console.Input, out *console.Output) erro
 	switch c.Action {
 	case "logs":
 		out.WritelnEscaped(reply.Logs)
-	case "status", "upgrade":
+	case "status", "upgrade", "rollback":
 		out.Writeln("名称\tPID\t版本\t状态\t就绪\t在途\t完成\t失败\t超时\t重启次数\t最近退出")
 		for _, s := range reply.Processes {
 			out.Writeln(fmt.Sprintf("%s\t%d\t%s\t%s\t%t\t%d\t%d\t%d\t%d\t%d\t%q", s.Name, s.PID, s.BuildID, s.State, s.Ready, s.Active, s.Succeeded, s.Failed, s.TimedOut, s.Restarts, s.LastExit))
-			if c.Action == "upgrade" && !s.Handoff {
+			if (c.Action == "upgrade" || c.Action == "rollback") && !s.Handoff {
 				out.Warning(s.Name + " 已保留原版，HTTP 请由网关切流，其他进程需单独安排重启")
 			}
 		}

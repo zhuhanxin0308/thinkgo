@@ -33,6 +33,13 @@ type scopedJob struct {
 func InSchedule(name string, job schedule.Job) schedule.Job {
 	return scopedJob{&scope{name: name, target: job}, job}
 }
+func (j scopedJob) Configure() {
+	j.Job.Configure()
+	t := j.ScheduleSpec()
+	if authorize := t.Authorize; authorize != nil {
+		t.Authorize = func(ctx context.Context, ex schedule.Execution) (bool, error) { return authorize(j.withApp(ctx), ex) }
+	}
+}
 func (j scopedJob) Execute(ctx context.Context) error { return j.Job.Execute(j.withApp(ctx)) }
 
 type scopedConsumer struct {

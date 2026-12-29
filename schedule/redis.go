@@ -19,8 +19,8 @@ const (
 )
 
 type Cluster struct {
-	client        redis.UniversalClient
-	prefix, owner string
+	client                   redis.UniversalClient
+	prefix, owner, namespace string
 }
 
 func token() string {
@@ -34,7 +34,7 @@ func NewCluster(client redis.UniversalClient, namespace string) (*Cluster, error
 	if client == nil || !validName.MatchString(namespace) {
 		return nil, errors.New("调度集群需要 Redis 和独立命名空间")
 	}
-	return &Cluster{client: client, prefix: "thinkgo:schedule:{" + namespace + "}:", owner: token()}, nil
+	return &Cluster{client: client, prefix: "thinkgo:schedule:{" + namespace + "}:", owner: token(), namespace: namespace}, nil
 }
 
 var elect = redis.NewScript(`

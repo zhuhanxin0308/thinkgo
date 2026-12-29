@@ -146,7 +146,7 @@ func (m *Manager) serve(conn net.Conn, key string) {
 		reply.Logs, err = m.Logs(req.Name)
 	default:
 		err = m.Action(req.Action, req.Name)
-		if err == nil && req.Action == "upgrade" {
+		if err == nil && (req.Action == "upgrade" || req.Action == "rollback") {
 			reply.Processes = m.Status()
 		}
 	}
@@ -191,7 +191,7 @@ func ControlContext(ctx context.Context, root, action, name string) (Reply, erro
 	if err = json.NewEncoder(conn).Encode(request{string(raw), action, name}); err != nil {
 		return reply, err
 	}
-	if action == "reload" || action == "upgrade" {
+	if action == "reload" || action == "upgrade" || action == "rollback" || action == "drain" {
 		_ = conn.SetReadDeadline(time.Time{})
 	}
 	err = json.NewDecoder(conn).Decode(&reply)

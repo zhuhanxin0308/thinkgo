@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	defaultConcurrency = 32          // 单个调度器同时执行的任务数，满载跳过，不补跑。
+	SkipCapacity       = "capacity"  // 调度器容量不足。
+	SkipAdmission      = "admission" // 项目执行权校验未通过。
 	resolution         = time.Second // 触发精度为一秒，超过当前时间槽即丢弃。
 	maxIntervalSeconds = 9223372036  // time.Duration 能表示的最大完整秒数。
 )
@@ -23,6 +26,8 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
 
 // Task 由应用嵌入。Configure 仅声明计划，不执行任务。
 type Task struct {
+	// Authorize 可用稳定执行编号在项目持久化存储中申请执行权。
+	Authorize   func(context.Context, Execution) (bool, error)
 	Name        string
 	Cron        string
 	Timeout     time.Duration
@@ -44,6 +49,7 @@ type Job interface {
 }
 
 type Result struct {
+	Skipped     string
 	Started     bool // 已经进入任务执行阶段，区别于协调失败。
 	Name        string
 	ScheduledAt int64 // UTC Unix 毫秒。
@@ -60,13 +66,19 @@ type entry struct {
 }
 
 type Scheduler struct {
-	entries  []*entry
-	active   sync.WaitGroup
-	started  atomic.Bool
-	mu       sync.Mutex
-	stop     context.CancelFunc
-	stopped  chan struct{}
-	lastTick atomic.Int64
+	Concurrency int
+	inFlight    atomic.Int64
+	cursor      int
+	leadCtx     context.Context
+	loseLead    context.CancelFunc
+	expiry      *time.Timer
+	entries     []*entry
+	active      sync.WaitGroup
+	started     atomic.Bool
+	mu          sync.Mutex
+	stop        context.CancelFunc
+	stopped     chan struct{}
+	lastTick    atomic.Int64
 	// Lock 仅用于单机多代调度器之间的互斥，集群使用 Redis 租约。
 	Lock    func(string) (func(), error)
 	Started func()
@@ -154,7 +166,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 func (s *Scheduler) Resume(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx == nil || ctx.Err() != nil || s.stop != nil {
+	if ctx == nil || ctx.Err() != nil || s.stop != nil || s.Concurrency < 0 {
 		return errors.New("调度器已运行或上下文无效")
 	}
 	intake, stop := context.WithCancel(ctx)
@@ -195,6 +207,13 @@ func (s *Scheduler) Pause() error {
 		<-s.stopped
 		s.stop = nil
 		if s.Cluster != nil {
+			// 主动交接只释放调度权，已领取的任务保有各自的运行租约。
+			if s.expiry != nil {
+				s.expiry.Stop()
+				s.expiry = nil
+				s.leadCtx = nil
+				s.loseLead = nil
+			}
 			c := s.Cluster
 			if _, err := c.eval(context.Background(), renew, []string{c.prefix + "leader"}, c.owner, 0); err != nil {
 				// 领取循环已退出。协调不可用时租约自然到期，不允许无锁调度。
@@ -229,12 +248,30 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 	if s.Cluster != nil {
 		var err error
 		leader, err = s.Cluster.lead(ctx)
+		if leader && err == nil {
+			if s.expiry == nil || !s.expiry.Stop() || s.leadCtx.Err() != nil {
+				s.leadCtx, s.loseLead = context.WithCancel(ctx)
+			}
+			s.expiry = time.AfterFunc(leaderTTL-redisTimeout, s.loseLead)
+			ctx = s.leadCtx
+		} else if s.loseLead != nil {
+			s.loseLead()
+			s.expiry.Stop()
+			s.expiry = nil
+		}
 		if err != nil {
 			s.report(Result{Err: err})
 			leader = false
 		}
 	}
-	for _, e := range s.entries {
+	limit := s.Concurrency
+	if limit == 0 {
+		limit = defaultConcurrency
+	}
+	first := s.cursor
+	for offset := range len(s.entries) {
+		i := (first + offset) % len(s.entries)
+		e := s.entries[i]
 		if ctx.Err() != nil {
 			return
 		}
@@ -246,10 +283,16 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		if !leader || now.Sub(slot) >= resolution {
 			continue
 		}
+		if s.inFlight.Load() >= int64(limit) {
+			s.report(Result{Name: e.task.Name, ScheduledAt: slot.UnixMilli(), Skipped: SkipCapacity})
+			continue
+		}
 		if e.task.exclusive && !e.running.CompareAndSwap(false, true) {
 			continue
 		}
-		s.active.Go(func() { s.execute(ctx, e, slot) })
+		s.cursor = (i + 1) % len(s.entries)
+		s.inFlight.Add(1)
+		s.active.Go(func() { defer s.inFlight.Add(-1); s.execute(ctx, e, slot) })
 	}
 }
 
@@ -298,6 +341,27 @@ func (s *Scheduler) execute(parent context.Context, e *entry, slot time.Time) {
 		}
 		defer release()
 	}
+	ex := Execution{Name: e.task.Name, ScheduledAt: slot.UnixMilli()}
+	if s.Cluster != nil {
+		ex.Namespace = s.Cluster.namespace
+	}
+	ex.ID = fmt.Sprintf("%s/%s/%d", ex.Namespace, ex.Name, ex.ScheduledAt)
+	ctx = context.WithValue(ctx, executionKey{}, ex)
+	if e.task.Authorize != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		ok, err := e.task.Authorize(ctx, ex)
+		if err != nil {
+			result.Err = err
+			return
+		}
+		if !ok {
+			result.Skipped = SkipAdmission
+			s.report(result)
+			return
+		}
+	}
 	claimed = true
 	result.Started = true
 	if s.Started != nil {
@@ -309,4 +373,16 @@ func (s *Scheduler) execute(parent context.Context, e *entry, slot time.Time) {
 	if result.Err == nil {
 		result.Err = ctx.Err()
 	}
+}
+
+// Execution 在不同进程和同一集群的相同时间槽内拥有相同 ID。
+type Execution struct {
+	ID, Namespace, Name string
+	ScheduledAt         int64 // 计划时间，UTC Unix 毫秒。
+}
+type executionKey struct{}
+
+func ExecutionFrom(ctx context.Context) (Execution, bool) {
+	v, ok := ctx.Value(executionKey{}).(Execution)
+	return v, ok
 }

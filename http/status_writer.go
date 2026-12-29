@@ -57,6 +57,7 @@ func isNilHTTPResponseWriter(writer http.ResponseWriter) bool {
 // ResponseWriter 与 net/http 一样只允许在单个 Handler 调用链内使用，不额外承诺并发写安全。
 type statusTrackingResponseWriter struct {
 	http.ResponseWriter
+	drain           *drainGroup
 	status          int
 	state           responseCommitState
 	hooks           []beforeCommitHook
@@ -338,7 +339,7 @@ func (w *statusTrackingResponseWriter) hijackResponse() (net.Conn, *bufio.ReadWr
 		w.commitFailure(err)
 		return nil, nil, err
 	}
-	connection, readWriter, err := hijacker.Hijack()
+	connection, readWriter, err := w.drain.hijack(hijacker)
 	if err != nil {
 		return nil, nil, err
 	}

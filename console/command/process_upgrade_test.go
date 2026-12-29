@@ -3,6 +3,10 @@ package command
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -11,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/release"
 	"github.com/zhuhanxin0308/thinkgo/v3/process"
 	"github.com/zhuhanxin0308/thinkgo/v3/worker"
 )
@@ -140,5 +145,32 @@ func TestRejectInvalidWorkerBuild(t *testing.T) {
 	}
 	if _, err := supervise(t.Context(), t.TempDir(), nil, nil, process.Probe{}); err == nil {
 		t.Fatal("空组件集合不应启动独立后台管理器")
+	}
+}
+
+func TestSignedOnlyRuntime(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoveryFixture(t, root, "config/process.json", `{"production":true}`)
+	t.Setenv(release.KeyEnv, "")
+	if _, err := StageProduction(root, t.TempDir(), release.Current); err == nil {
+		t.Fatal("缺少签名不应编译本地源码")
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(release.KeyEnv, base64.StdEncoding.EncodeToString(pub))
+	for _, slot := range []string{release.Current, release.Previous} {
+		file := filepath.Join("runtime", "thinkgo", slot, release.Filename())
+		writeDiscoveryFixture(t, root, file, slot)
+		digest := sha256.Sum256([]byte(slot))
+		writeDiscoveryFixture(t, root, file+".sig", string(ed25519.Sign(key, digest[:])))
+		path, err := StageProduction(root, t.TempDir(), slot)
+		if err != nil || path == "" {
+			t.Fatal(path, err)
+		}
+		if data, e := os.ReadFile(path); e != nil || string(data) != slot {
+			t.Fatal(e)
+		}
 	}
 }

@@ -94,6 +94,7 @@ func BuiltinCommands(cli *console.Console) []console.ICommand {
 		&ProcessControl{Action: "logs"},
 		&ProcessControl{Action: "reload"},
 		&ProcessControl{Action: "upgrade"},
+		&ProcessControl{Action: "rollback"},
 		&ProcessControl{Action: "drain"},
 		&MakeController{},
 		&MakeModel{},

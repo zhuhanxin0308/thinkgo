@@ -16,6 +16,16 @@ func TestLifecycleChild(t *testing.T) {
 	ctx, cancel := ChildContext(context.Background())
 	defer cancel()
 	mode := os.Getenv("ROLE")
+	if key := os.Getenv("THINKGO_TEST_LEASE"); key != "" {
+		release, err := TryLock(".", key)
+		if err != nil || release == nil {
+			t.Fatal("实例锁不可用", err)
+		}
+		defer release()
+		if err := os.WriteFile(key, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if mode == "crash" {
 		os.Exit(17)
 	}
@@ -28,13 +38,34 @@ func TestLifecycleChild(t *testing.T) {
 			return nil
 		},
 		Activate: func() error {
+			switch mode {
+			case "slow-start":
+				time.Sleep(650 * time.Millisecond)
+			case "brief":
+				time.AfterFunc(250*time.Millisecond, cancel)
+			}
 			if mode == "fail-start" {
 				return errors.New("启动失败")
 			}
 			running = true
+			if mode == "open-after-activate" {
+				return os.WriteFile("listening", nil, 0600)
+			}
 			return nil
 		},
-		Pause: func() error { running = false; return nil },
+		Pause: func() error {
+			if mode == "transient" || mode == "dependent" {
+				_ = os.WriteFile(mode+".paused", nil, 0600)
+			}
+			if mode == "refuse" && missing("permit") {
+				return errors.New("暂停失败")
+			}
+			if mode == "early" {
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+			running = false
+			return nil
+		},
 		Drain: func() error {
 			for mode == "long" && missing("finish") {
 				time.Sleep(time.Millisecond * 10)
@@ -43,6 +74,9 @@ func TestLifecycleChild(t *testing.T) {
 		},
 		Stats: func() Metrics {
 			if running {
+				if !missing(mode + ".pending") {
+					_ = os.Rename(mode+".pending", mode+".handled")
+				}
 				return Metrics{Active: 1}
 			}
 			return Metrics{}

@@ -281,6 +281,10 @@ func runHTTPServersContext(
 	defer stopSignals()
 
 	tcpServer := newConfiguredHTTPServer(handler, serverConfig, logHTTPError)
+	group := &drainGroup{signal: make(chan struct{})}
+	tcpServer.BaseContext = func(net.Listener) stdcontext.Context {
+		return stdcontext.WithValue(stdcontext.Background(), drainKey{}, group)
+	}
 	tcpListener, http3PacketConn, err := listenConfiguredServerSockets(tcpServer.Addr, serverConfig)
 	if err != nil {
 		return err
@@ -289,7 +293,9 @@ func runHTTPServersContext(
 	tcpServer.Addr = tcpListener.Addr().String()
 	var http3Server *boundedHTTP3Server
 	if http3PacketConn != nil {
-		protocolServer := newConfiguredHTTP3Server(handler, serverConfig, tcpServer.Addr)
+		protocolServer := newConfiguredHTTP3Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler.ServeHTTP(w, r.WithContext(stdcontext.WithValue(r.Context(), drainKey{}, group)))
+		}), serverConfig, tcpServer.Addr)
 		certificate, err := tls.LoadX509KeyPair(serverConfig.CertFile, serverConfig.KeyFile)
 		if err != nil {
 			return errors.Join(fmt.Errorf("HTTP/3 TLS 证书加载失败: %w", err), tcpListener.Close(), http3PacketConn.Close())
@@ -336,6 +342,7 @@ func runHTTPServersContext(
 	}
 
 	// 先关闭底层监听器，避免 Serve 尚未完成内部注册时 Shutdown 遗留监听句柄。
+	group.begin()
 	if err := tcpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		runErr = errors.Join(runErr, fmt.Errorf("关闭 TCP 监听器失败: %w", err))
 	}
@@ -344,6 +351,9 @@ func runHTTPServersContext(
 		timeout = 0
 	}
 	shutdownErr := shutdownConfiguredServers(tcpServer, http3Server, timeout)
+	if timeout == 0 {
+		group.active.Wait()
+	}
 	// UDP 承载已有 QUIC 会话，只能在排空完成或强制关闭后释放。
 	if http3PacketConn != nil {
 		if err := http3PacketConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

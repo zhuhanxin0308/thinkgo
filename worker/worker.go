@@ -135,7 +135,7 @@ func (c *Command) Process(cfg process.Config, exe string) (process.Spec, error) 
 	case process.Schedule:
 		spec.Handoff = true
 		spec.Disabled = c.scheduler.Count() == 0 || cfg.Schedule.Enabled == "false"
-		spec.Revision = fmt.Sprintf("%s/%s/%s", cfg.Schedule.Mode, cfg.Schedule.Namespace, cfg.RedisEnv)
+		spec.Revision = fmt.Sprintf("%s/%s/%s/%d", cfg.Schedule.Mode, cfg.Schedule.Namespace, cfg.RedisEnv, cfg.Schedule.Concurrency)
 	case process.Queue:
 		spec.Handoff = true
 		spec.Disabled = len(c.queues) == 0 || cfg.Queue.Enabled == "false"
@@ -224,8 +224,13 @@ func (c *Command) Execute(input *console.Input, output *console.Output) error {
 			return process.TryLock(c.App.GetRootPath(), name)
 		}
 	}
+	c.scheduler.Concurrency = cfg.Schedule.Concurrency
 	c.scheduler.Started = c.stats.start
 	c.scheduler.Report = func(result schedule.Result) {
+		if result.Skipped != "" {
+			output.Warning(fmt.Sprintf("定时任务 %s 已跳过，时间槽 %d，原因 %s", result.Name, result.ScheduledAt, result.Skipped))
+			return
+		}
 		if result.Started {
 			c.stats.finish(result.Err)
 		}

@@ -38,6 +38,7 @@ func TestBuiltInCommandDefinitions(t *testing.T) {
 		{command: &ProcessControl{Action: "logs"}, signature: "process:logs", argumentName: "name", required: true, optionNames: []string{"json"}},
 		{command: &ProcessControl{Action: "reload"}, signature: "process:reload", optionNames: []string{"json"}},
 		{command: &ProcessControl{Action: "upgrade"}, signature: "process:upgrade", optionNames: []string{"json"}},
+		{command: &ProcessControl{Action: "rollback"}, signature: "process:rollback", optionNames: []string{"json"}},
 		{command: &ProcessControl{Action: "drain"}, signature: "process:drain", argumentName: "name", required: true, optionNames: []string{"json"}},
 		{command: &MakeBackground{Kind: "schedule"}, signature: "make:schedule", argumentName: "name", required: true, optionNames: []string{"app"}},
 		{command: &MakeBackground{Kind: "worker"}, signature: "make:worker", argumentName: "name", required: true, optionNames: []string{"app"}},

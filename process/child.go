@@ -9,11 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/operational"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/release"
 )
 
 const (
@@ -72,7 +72,8 @@ func Heartbeat() error {
 type child struct {
 	spec      Spec
 	cmd       *exec.Cmd
-	done      chan error
+	done      chan struct{}
+	result    error // 关闭 done 前写入一次，监控、回滚和排空共享结果。
 	input     io.WriteCloser
 	directory string
 	sequence  uint64
@@ -80,13 +81,16 @@ type child struct {
 }
 
 func start(spec Spec, out io.Writer) (*child, error) {
+	if spec.Digest != "" {
+		got, err := release.Digest(spec.Command[0])
+		if err != nil || got != spec.Digest {
+			return nil, errors.New("已验签的进程制品发生变化，拒绝启动")
+		}
+	}
 	// #nosec G204 -- 命令由项目定义，已在 Plan 中校验并解析为可执行路径。
 	cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = spec.Directory, out, out, outputDrain
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
-		key, _, _ := strings.Cut(v, "=")
-		return reservedEnv(key)
-	})
+	cmd.Env = spec.Environment()
 	for k, v := range spec.Env {
 		if !reservedEnv(k) {
 			cmd.Env = append(cmd.Env, k+"="+v)
@@ -109,7 +113,7 @@ func start(spec Spec, out io.Writer) (*child, error) {
 			_ = os.Chtimes(heartbeat, time.Unix(0, 0), time.Unix(0, 0))
 		}
 	}
-	p := &child{spec: spec, cmd: cmd, done: make(chan error, 1), exited: make(chan struct{})}
+	p := &child{spec: spec, cmd: cmd, done: make(chan struct{}), exited: make(chan struct{})}
 	cleanup := func() {
 		if p.input != nil {
 			_ = p.input.Close()
@@ -149,17 +153,23 @@ func start(spec Spec, out io.Writer) (*child, error) {
 		close(p.exited)
 		release()
 		cleanup()
-		p.done <- err
+		p.result = err
+		close(p.done)
 	}()
 	return p, nil
 }
 
 func reservedEnv(key string) bool {
 	switch strings.ToUpper(key) {
-	case managedKey, heartbeatKey, lifecycleKey:
+	case managedKey, heartbeatKey, lifecycleKey, "THINKGO_SIGNING_KEY", "THINKGO_SIGNING_KEY_FILE":
 		return true
 	}
 	return false
+}
+
+func (p *child) wait() error {
+	<-p.done
+	return p.result
 }
 
 func (p *child) stop() {
