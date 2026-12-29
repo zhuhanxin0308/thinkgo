@@ -294,7 +294,8 @@ jobs:
   windows:
     name: Windows framework gate
     runs-on: windows-2025
-    timeout-minutes: 40
+    # 常规和竞态测试串行运行，给后续独立进程争用和 CLI 验证留出时间。
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
