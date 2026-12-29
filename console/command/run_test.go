@@ -37,14 +37,14 @@ func TestIsValidPort(t *testing.T) {
 }
 
 // TestRunDeclaresThinkPHPServerOptions 验证 run 命令的选项名称、短名和默认值
-// 与 ThinkPHP 开发服务器保持一致。
+// 与 ThinkPHP 开发服务器保持一致，同时约束新增的两个无参数开关。
 func TestRunDeclaresThinkPHPServerOptions(t *testing.T) {
 	cmd := &Run{}
 	cmd.Configure()
 
 	defs := cmd.GetOptionDefinitions()
-	if len(defs) != 3 {
-		t.Fatalf("run 应声明 3 个选项，得到 %d", len(defs))
+	if len(defs) != 5 {
+		t.Fatalf("run 应声明 5 个选项，得到 %d", len(defs))
 	}
 	if defs[0].Name != "host" || defs[0].Short != "H" || defs[0].Default != defaultRunHost {
 		t.Fatalf("run host 选项错误: %#v", defs[0])
@@ -54,6 +54,11 @@ func TestRunDeclaresThinkPHPServerOptions(t *testing.T) {
 	}
 	if defs[2].Name != "root" || defs[2].Short != "r" || defs[2].Default != "" {
 		t.Fatalf("run root 选项错误: %#v", defs[2])
+	}
+	for i, name := range []string{"http-only", "no-reload"} {
+		if def := defs[3+i]; def.Name != name || !def.Bool || def.Short != "" || def.Default != "" {
+			t.Fatalf("进程选项错误: %#v", def)
+		}
 	}
 }
 

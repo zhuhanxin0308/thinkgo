@@ -18,6 +18,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/console/command"
 	"github.com/zhuhanxin0308/thinkgo/v3/db/connector"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/gotool"
+	"github.com/zhuhanxin0308/thinkgo/v3/process"
 	_ "time/tzdata" // 内置时区数据，保证 Windows CLI 制品可加载配置中的时区。
 )
 
@@ -44,6 +45,8 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ctx, stopChild := process.ChildContext(ctx)
+	defer stopChild()
 	if stdout == nil || stderr == nil {
 		return console.ErrInvalidOutput
 	}
@@ -97,7 +100,7 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 	if err != nil {
 		return err
 	}
-	return cli.RunContext(ctx, args...)
+	return cli.RunContext(command.WithProcesses(ctx, projectCommands), args...)
 }
 
 // BuildApplication 构造并初始化与 HTTP 入口相同的项目 App。
@@ -157,7 +160,8 @@ func NeedsOnlySource(args []string) bool {
 		return true
 	}
 	switch args[0] {
-	case "build", "create", "service:discover", command.OpenAPIGenerateSignature, "version", "help", "list":
+	case "build", "create", "service:discover", command.OpenAPIGenerateSignature, "version", "help", "list",
+		"process:status", "process:stop", "process:restart", "process:logs", "process:reload":
 		return true
 	default:
 		return false
@@ -170,7 +174,7 @@ func NeedsBusiness(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "run", "migrate", "migrate:rollback", "migrate:status", "deploy:check", "route:list", "route:export", "schema:validate", "config:dump", "optimize", "optimize:config", "optimize:route", "optimize:schema", "clear":
+	case "run", "process:start", "migrate", "migrate:rollback", "migrate:status", "deploy:check", "route:list", "route:export", "schema:validate", "config:dump", "optimize", "optimize:config", "optimize:route", "optimize:schema", "clear":
 		return true
 	default:
 		return false
@@ -182,6 +186,13 @@ func RunRuntime(ctx context.Context, basePath string, args []string, stdout, std
 	base, err := filepath.Abs(basePath)
 	if err != nil {
 		return err
+	}
+	supervised := len(args) > 0 && (args[0] == "run" || args[0] == "process:start")
+	// 先刷新静态清单，确保未安装 Air 时新组件也能参与本轮编译。
+	if supervised {
+		if err := command.RefreshControllerDiscovery(&framework.App{BasePath: base, ApplicationPath: filepath.Join(base, "app")}); err != nil {
+			return err
+		}
 	}
 	directory, err := os.MkdirTemp("", "thinkgo-cli-*")
 	if err != nil {
@@ -200,9 +211,14 @@ func RunRuntime(ctx context.Context, basePath string, args []string, stdout, std
 		return errors.Join(fmt.Errorf("编译业务命令宿主失败: %w", err), ctx.Err())
 	}
 	// #nosec G204 G702 -- 只启动本次构建的独占宿主，用户参数按 argv 原样传递，不拼接命令或执行 shell。
-	process := exec.CommandContext(ctx, executable, args...)
-	process.Dir, process.Stdin, process.Stdout, process.Stderr = base, os.Stdin, stdout, stderr
-	return errors.Join(process.Run(), ctx.Err())
+	child := exec.CommandContext(ctx, executable, args...)
+	child.Dir, child.Stdin, child.Stdout, child.Stderr = base, os.Stdin, stdout, stderr
+	if supervised {
+		if err := process.BindParent(child); err != nil {
+			return err
+		}
+	}
+	return errors.Join(child.Run(), ctx.Err())
 }
 
 // RemoveRuntimeDirectory 等待 Windows 已退出进程的映像句柄释放，并保留最终清理错误。
