@@ -89,8 +89,8 @@ func TestClusterRunAndCancel(t *testing.T) {
 	if group[0].Run(ctx) == nil {
 		t.Fatal("调度器不能重复启动")
 	}
-	if len(srv.Keys()) != 2 {
-		t.Fatal("任务结束后运行租约应当释放", srv.Keys())
+	if keys := srv.Keys(); len(keys) != 1 || keys[0] != "thinkgo:schedule:{live}:last:same" {
+		t.Fatal("停机应释放主调度和任务租约，仅保留防重时间槽", keys)
 	}
 }
 

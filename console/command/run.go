@@ -11,10 +11,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/console"
 	"github.com/zhuhanxin0308/thinkgo/v3/http"
+	"github.com/zhuhanxin0308/thinkgo/v3/process"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 	applicationPublicPathEnvironment = "APP_PUBLIC_PATH"
 	defaultRunHost                   = framework.DefaultServerHost
 	defaultRunPort                   = "8000"
+	httpProbeInterval                = time.Second // 本机监听和应用就绪的检查间隔。
 )
 
 // Run 启动 HTTP 服务或热重载进程。
@@ -130,7 +133,23 @@ func (c *Run) executeWithOperations(input *console.Input, output *console.Output
 	// HTTP 作为同级子进程启动，热重载只替换 HTTP 实例，不会递归创建管理器。
 	if input.GetOption("http-only") != "true" && input.Context().Value(providerKey{}) != nil {
 		args := append([]string{}, input.Args...)
-		managed, err := supervise(input.Context(), c.App.GetRootPath(), args, output)
+		address := strings.Trim(host, "[]")
+		if ip := net.ParseIP(address); ip != nil && ip.IsUnspecified() {
+			address = "127.0.0.1"
+			if ip.To4() == nil {
+				address = "::1"
+			}
+		}
+		target := net.JoinHostPort(address, port)
+		probe := process.Probe{Type: "tcp", Target: target, Interval: httpProbeInterval}
+		if c.App.IsOperationalPath(framework.OperationalReadinessPath) {
+			scheme := "http"
+			if c.App.Config().GetBool("app.server.tls.enable") {
+				scheme = "https"
+			}
+			probe.Type, probe.Target = "http", scheme+"://"+target+framework.OperationalReadinessPath
+		}
+		managed, err := supervise(input.Context(), c.App.GetRootPath(), args, output, probe)
 		if managed || err != nil {
 			return err
 		}

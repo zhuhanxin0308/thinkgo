@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/http/internal/serversocket"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/operational"
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -338,7 +339,11 @@ func runHTTPServersContext(
 	if err := tcpListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		runErr = errors.Join(runErr, fmt.Errorf("关闭 TCP 监听器失败: %w", err))
 	}
-	shutdownErr := shutdownConfiguredServers(tcpServer, http3Server, serverConfig.ShutdownTimeout)
+	timeout := serverConfig.ShutdownTimeout
+	if errors.Is(stdcontext.Cause(ctx), operational.ErrDrain) {
+		timeout = 0
+	}
+	shutdownErr := shutdownConfiguredServers(tcpServer, http3Server, timeout)
 	// UDP 承载已有 QUIC 会话，只能在排空完成或强制关闭后释放。
 	if http3PacketConn != nil {
 		if err := http3PacketConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -450,7 +455,14 @@ func shutdownConfiguredServers(tcpServer *http.Server, http3Server http3Shutdown
 			http3Server = nil
 		}
 	}
-	shutdownContext, cancel := stdcontext.WithTimeout(stdcontext.Background(), timeout)
+	// 显式排空不受普通停机的超时约束，已有连接仍遵守请求本身的期限。
+	shutdownContext := stdcontext.Background()
+	var cancel stdcontext.CancelFunc
+	if timeout == 0 {
+		shutdownContext, cancel = stdcontext.WithCancel(shutdownContext)
+	} else {
+		shutdownContext, cancel = stdcontext.WithTimeout(shutdownContext, timeout)
+	}
 	defer cancel()
 	results := make(chan error, 2)
 	serverCount := 0

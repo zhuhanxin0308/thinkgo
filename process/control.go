@@ -1,6 +1,7 @@
 package process
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -48,6 +49,30 @@ func controlPath(root string) (string, error) {
 	}
 	digest := sha256.Sum256([]byte(abs))
 	return filepath.Join(dir, "thinkgo", "process", fmt.Sprintf("%x", digest[:controlIDBytes])), nil
+}
+
+// TryLock 用于同一项目不同进程间的非阻塞互斥。锁忙返回空释放函数，进程退出自动释放。
+func TryLock(root, name string) (func(), error) {
+	path, err := controlPath(root)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256([]byte(name))
+	file, err := os.OpenFile(fmt.Sprintf("%s-%x.lock", path, digest[:controlIDBytes]), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = lockFile(file); err != nil {
+		file.Close()
+		if lockBusy(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return func() { _ = file.Close() }, nil
 }
 
 // 本机套接字与一次性凭证只保存在当前用户的缓存目录。进程退出后操作系统释放锁。
@@ -104,6 +129,7 @@ func (m *Manager) serve(conn net.Conn, key string) {
 	if json.NewDecoder(io.LimitReader(conn, controlRequestLimit)).Decode(&req) != nil || subtle.ConstantTimeCompare([]byte(req.Key), []byte(key)) != 1 {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	var reply Reply
 	var err error
 	switch req.Action {
@@ -113,18 +139,22 @@ func (m *Manager) serve(conn net.Conn, key string) {
 				reply.Processes = append(reply.Processes, s)
 			}
 		}
-		if len(reply.Processes) == 0 {
+		if len(reply.Processes) == 0 && req.Name != "" {
 			err = errors.New("未找到进程")
 		}
 	case "logs":
 		reply.Logs, err = m.Logs(req.Name)
 	default:
 		err = m.Action(req.Action, req.Name)
+		if err == nil && req.Action == "upgrade" {
+			reply.Processes = m.Status()
+		}
 	}
 	if err != nil {
 		reply.Error = err.Error()
 	}
 	// Windows 上写完立即关闭本地套接字可能丢失最后一帧。等客户端读完并主动关闭连接。
+	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
 	if json.NewEncoder(conn).Encode(reply) == nil {
 		_, _ = io.CopyN(io.Discard, conn, 1)
 	}
@@ -132,6 +162,11 @@ func (m *Manager) serve(conn net.Conn, key string) {
 
 // Control 只允许管理现有进程，协议没有命令行或环境变量参数。
 func Control(root, action, name string) (Reply, error) {
+	return ControlContext(context.Background(), root, action, name)
+}
+
+// ControlContext 可中断本地等待，已进入交接的管理器仍负责完成切换或恢复。
+func ControlContext(ctx context.Context, root, action, name string) (Reply, error) {
 	var reply Reply
 	path, err := controlPath(root)
 	if err != nil {
@@ -144,16 +179,25 @@ func Control(root, action, name string) (Reply, error) {
 	if len(raw) == 0 {
 		return reply, errors.New("本机管理信息无效")
 	}
-	conn, err := net.DialTimeout("unix", path+".sock", controlTimeout)
+	dialer := net.Dialer{Timeout: controlTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", path+".sock")
 	if err != nil {
 		return reply, err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
 	if err = json.NewEncoder(conn).Encode(request{string(raw), action, name}); err != nil {
 		return reply, err
 	}
+	if action == "reload" || action == "upgrade" {
+		_ = conn.SetReadDeadline(time.Time{})
+	}
 	err = json.NewDecoder(conn).Decode(&reply)
+	if ctx.Err() != nil {
+		return reply, ctx.Err()
+	}
 	if reply.Error != "" {
 		err = errors.New(reply.Error)
 	}

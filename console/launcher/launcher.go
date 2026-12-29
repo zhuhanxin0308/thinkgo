@@ -50,6 +50,9 @@ func RunWithCommands(ctx context.Context, basePath string, args []string, stdout
 	if stdout == nil || stderr == nil {
 		return console.ErrInvalidOutput
 	}
+	if register != nil && len(args) == 1 && args[0] == command.WorkerCatalogArgument {
+		return command.WriteWorkerCatalog(projectCommandBasePath(basePath), projectCommands, stdout)
+	}
 	args = console.NormalizeInformationalArguments(args)
 	preflight, err := projectCommandConsole(nil, io.Discard, io.Discard, nil)
 	if err != nil {
@@ -161,7 +164,7 @@ func NeedsOnlySource(args []string) bool {
 	}
 	switch args[0] {
 	case "build", "create", "service:discover", command.OpenAPIGenerateSignature, "version", "help", "list",
-		"process:status", "process:stop", "process:restart", "process:logs", "process:reload":
+		"process:status", "process:stop", "process:restart", "process:logs", "process:reload", "process:upgrade", "process:drain":
 		return true
 	default:
 		return false

@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -11,10 +12,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/operational"
 )
 
 const (
-	parentGrace  = 2 * time.Minute         // 外层 CLI 被取消后，给进程管理器预留的关闭时间上限。
 	managedKey   = "THINKGO_MANAGED_CHILD" // 子命令标准输入用于父进程关闭通知。
 	heartbeatKey = "THINKGO_HEARTBEAT"     // 进程专属的心跳文件路径。
 	outputDrain  = time.Second             // 子进程退出后等待日志管道关闭的最长时间。
@@ -29,16 +31,30 @@ func BindParent(cmd *exec.Cmd) error {
 	}
 	cmd.Env = append(cmd.Environ(), managedKey+"=1")
 	cmd.Cancel = in.Close
-	cmd.WaitDelay = parentGrace
 	return nil
 }
 
 // ChildContext 只在被托管的命令入口调用，防止 CLI 递归拉起整组进程。
 func ChildContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cause := context.WithCancelCause(parent)
+	cancel := func() { cause(context.Canceled) }
 	if os.Getenv(managedKey) == "1" {
 		os.Unsetenv(managedKey)
-		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+		if directory := os.Getenv(lifecycleKey); directory != "" {
+			os.Unsetenv(lifecycleKey)
+			b := &mailbox{directory: directory, commands: make(chan instruction, commandBuffer)}
+			ctx = context.WithValue(ctx, mailboxKey{}, b)
+			go b.read(os.Stdin, cancel)
+		} else {
+			go func() {
+				var cmd instruction
+				if json.NewDecoder(os.Stdin).Decode(&cmd) == nil && cmd.Phase == draining {
+					cause(operational.ErrDrain)
+					return
+				}
+				cancel()
+			}()
+		}
 	}
 	return ctx, cancel
 }
@@ -54,10 +70,13 @@ func Heartbeat() error {
 }
 
 type child struct {
-	spec  Spec
-	cmd   *exec.Cmd
-	done  chan error
-	input io.WriteCloser
+	spec      Spec
+	cmd       *exec.Cmd
+	done      chan error
+	input     io.WriteCloser
+	directory string
+	sequence  uint64
+	exited    chan struct{}
 }
 
 func start(spec Spec, out io.Writer) (*child, error) {
@@ -66,10 +85,10 @@ func start(spec Spec, out io.Writer) (*child, error) {
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = spec.Directory, out, out, outputDrain
 	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool {
 		key, _, _ := strings.Cut(v, "=")
-		return key == managedKey || key == heartbeatKey
+		return reservedEnv(key)
 	})
 	for k, v := range spec.Env {
-		if k != managedKey && k != heartbeatKey {
+		if !reservedEnv(k) {
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
@@ -90,7 +109,7 @@ func start(spec Spec, out io.Writer) (*child, error) {
 			_ = os.Chtimes(heartbeat, time.Unix(0, 0), time.Unix(0, 0))
 		}
 	}
-	p := &child{spec: spec, cmd: cmd, done: make(chan error, 1)}
+	p := &child{spec: spec, cmd: cmd, done: make(chan error, 1), exited: make(chan struct{})}
 	cleanup := func() {
 		if p.input != nil {
 			_ = p.input.Close()
@@ -98,6 +117,18 @@ func start(spec Spec, out io.Writer) (*child, error) {
 		if heartbeat != "" {
 			_ = os.Remove(heartbeat)
 		}
+		if p.directory != "" {
+			_ = os.RemoveAll(p.directory)
+		}
+	}
+	if spec.Handoff {
+		dir, err := os.MkdirTemp("", "thinkgo-worker-*")
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		p.directory = dir
+		cmd.Env = append(cmd.Env, lifecycleKey+"="+dir)
 	}
 	if spec.Managed {
 		cmd.Env = append(cmd.Env, managedKey+"=1")
@@ -115,11 +146,20 @@ func start(spec Spec, out io.Writer) (*child, error) {
 	}
 	go func() {
 		err := cmd.Wait()
+		close(p.exited)
 		release()
 		cleanup()
 		p.done <- err
 	}()
 	return p, nil
+}
+
+func reservedEnv(key string) bool {
+	switch strings.ToUpper(key) {
+	case managedKey, heartbeatKey, lifecycleKey:
+		return true
+	}
+	return false
 }
 
 func (p *child) stop() {

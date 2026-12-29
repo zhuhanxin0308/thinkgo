@@ -19,6 +19,7 @@ type ProjectCommandType struct {
 	ImportPath string
 	TypeName   string
 	adapter    string
+	owner      string
 }
 
 type componentContract struct {
@@ -91,6 +92,11 @@ func discoverProjectCommandsWithContext(semantic *applicationSemanticContext) ([
 			commands, err := inspectProjectCommandDirectory(root, semantic, directory, contract)
 			if err != nil {
 				return nil, err
+			}
+			for i := range commands {
+				if contract.adapter != "" && contract.adapter != "External" {
+					commands[i].owner = entry.Name()
+				}
 			}
 			result = append(result, commands...)
 		}
@@ -190,6 +196,10 @@ func ProjectCommandImportsAndValues(commands []ProjectCommandType) (string, stri
 		if command.adapter != "" && !workerImported {
 			fmt.Fprintf(&imports, "\tworker %q\n", frameworkImportPath+"/worker")
 			workerImported = true
+		}
+		if command.owner != "" {
+			binding := strings.TrimSuffix(command.adapter, "s")
+			item = fmt.Sprintf("worker.In%s(%q, %s)", binding, command.owner, item)
 		}
 		switch command.adapter {
 		case "":

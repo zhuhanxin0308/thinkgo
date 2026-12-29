@@ -55,7 +55,10 @@ type Spec struct {
 	Readiness                           Probe
 	Revision                            string // 副本使用的非敏感配置标记，用于识别需要重启的进程。
 	Disabled                            bool
-	Managed                             bool // 框架子命令以标准输入关闭作为取消信号。
+	Managed                             bool   // 框架子命令以标准输入关闭作为取消信号。
+	Handoff                             bool   // 通过 Serve 完成待命、接管、暂停与排空。
+	Drain                               bool   // 能响应独立排空通知，流量切换由外部网关负责。
+	BuildID                             string // 构建标识，不含命令参数和配置。
 }
 
 // External 允许项目声明任意语言实现的常驻服务。
@@ -145,6 +148,9 @@ func (p Probe) check(parent context.Context) error {
 }
 
 func (s *Spec) resolve(base string) error {
+	if (s.Handoff || s.Drain) && !s.Managed {
+		return errors.New("交接协议需要托管的子进程")
+	}
 	if !namePattern.MatchString(s.Name) || len(s.Command) == 0 || strings.TrimSpace(s.Command[0]) == "" {
 		return errors.New("进程名称或命令为空或非法")
 	}

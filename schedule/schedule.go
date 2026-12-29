@@ -44,6 +44,7 @@ type Job interface {
 }
 
 type Result struct {
+	Started     bool // 已经进入任务执行阶段，区别于协调失败。
 	Name        string
 	ScheduledAt int64 // UTC Unix 毫秒。
 	Duration    time.Duration
@@ -59,9 +60,16 @@ type entry struct {
 }
 
 type Scheduler struct {
-	entries []*entry
-	active  sync.WaitGroup
-	started atomic.Bool
+	entries  []*entry
+	active   sync.WaitGroup
+	started  atomic.Bool
+	mu       sync.Mutex
+	stop     context.CancelFunc
+	stopped  chan struct{}
+	lastTick atomic.Int64
+	// Lock 仅用于单机多代调度器之间的互斥，集群使用 Redis 租约。
+	Lock    func(string) (func(), error)
+	Started func()
 	Cluster *Cluster
 	Report  func(Result) // 可能由多个任务并发调用。
 }
@@ -135,20 +143,85 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if s.Count() == 0 {
 		return nil
 	}
-	defer s.active.Wait()
+	if err := s.Resume(ctx); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return errors.Join(s.Pause(), s.Wait())
+}
+
+// Resume 只安排恢复以后的时间槽，不回放暂停或故障期间的计划。
+func (s *Scheduler) Resume(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx == nil || ctx.Err() != nil || s.stop != nil {
+		return errors.New("调度器已运行或上下文无效")
+	}
+	intake, stop := context.WithCancel(ctx)
+	s.stop = stop
+	s.stopped = make(chan struct{})
 	s.reset(time.Now())
+	s.lastTick.Store(time.Now().UnixMilli())
+	go s.loop(intake, ctx)
+	return nil
+}
+
+func (s *Scheduler) loop(intake, ctx context.Context) {
+	defer close(s.stopped)
 	timer := time.NewTimer(time.Until(time.Now().Truncate(resolution).Add(resolution)))
 	defer timer.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			return nil
+		case <-intake.Done():
+			return
 		case <-timer.C:
+			if intake.Err() != nil {
+				return
+			}
 			now := time.Now().UTC()
 			s.tick(ctx, now)
+			s.lastTick.Store(time.Now().UnixMilli())
 			timer.Reset(time.Until(time.Now().Truncate(resolution).Add(resolution)))
 		}
 	}
+}
+
+// Pause 等待最后一次领取结束，任务继续使用原来的上下文。
+func (s *Scheduler) Pause() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil {
+		s.stop()
+		<-s.stopped
+		s.stop = nil
+		if s.Cluster != nil {
+			c := s.Cluster
+			if _, err := c.eval(context.Background(), renew, []string{c.prefix + "leader"}, c.owner, 0); err != nil {
+				// 领取循环已退出。协调不可用时租约自然到期，不允许无锁调度。
+				s.report(Result{Err: err})
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) Wait() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil {
+		return errors.New("排空前必须先暂停调度")
+	}
+	s.active.Wait()
+	return nil
+}
+
+func (s *Scheduler) Check() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil && time.Since(time.UnixMilli(s.lastTick.Load())) > resolution+redisTimeout+resolution {
+		return errors.New("调度循环未按期推进")
+	}
+	return nil
 }
 
 func (s *Scheduler) tick(ctx context.Context, now time.Time) {
@@ -196,7 +269,7 @@ func (s *Scheduler) execute(parent context.Context, e *entry, slot time.Time) {
 	}
 	result := Result{Name: e.task.Name, ScheduledAt: slot.UnixMilli()}
 	start := time.Now()
-	claimed := s.Cluster == nil
+	claimed := false
 	defer func() {
 		if recover() != nil {
 			result.Err = errors.New("定时任务发生 panic")
@@ -217,7 +290,18 @@ func (s *Scheduler) execute(parent context.Context, e *entry, slot time.Time) {
 		if time.Since(slot) >= resolution {
 			return
 		}
-		claimed = true
+	} else if e.task.exclusive && s.Lock != nil {
+		release, err := s.Lock(e.task.Name)
+		if err != nil || release == nil {
+			result.Err = err
+			return
+		}
+		defer release()
+	}
+	claimed = true
+	result.Started = true
+	if s.Started != nil {
+		s.Started()
 	}
 	if ctx.Err() == nil {
 		result.Err = e.job.Execute(ctx)

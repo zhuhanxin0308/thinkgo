@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type WorkerConfig struct {
 	StrictPriority    bool
 	ShutdownTimeout   time.Duration
 	TaskCheckInterval time.Duration
+	DrainOnShutdown   bool // 交接时让已领取任务按自身期限结束，不提前退回队列。
 }
 
 // Worker 从 Redis 拉取任务并委托给框架 Handler。
@@ -117,6 +119,15 @@ func (worker *Worker) Start(handler queue.Handler) error {
 	return nil
 }
 
+// Pause 停止拉取，保留任务续租和执行。再次接收需构造新的 Worker。
+func (worker *Worker) Pause() {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if worker.state == lifecycleRunning {
+		worker.server.Stop()
+	}
+}
+
 // Shutdown 幂等等待进行中的任务完成并停止拉取。
 func (worker *Worker) Shutdown() error {
 	if worker == nil || worker.server == nil {
@@ -171,6 +182,10 @@ func validateWorkerConfig(config WorkerConfig) (backend.Config, error) {
 		return backend.Config{}, fmt.Errorf("%w: Worker 拉取间隔非法", queue.ErrBackendUnavailable)
 	}
 	delayedInterval := min(config.TaskCheckInterval, 5*time.Second)
+	if config.DrainOnShutdown {
+		// Asynq 的零值会启用默认超时，最长可表示时长让任务自身截止时间优先。
+		config.ShutdownTimeout = time.Duration(math.MaxInt64)
+	}
 	inProgressRetryDelay := max(config.TaskCheckInterval, 50*time.Millisecond)
 	return backend.Config{
 		Concurrency:              config.Concurrency,

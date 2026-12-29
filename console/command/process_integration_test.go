@@ -33,6 +33,15 @@ func TestProcessApplication(t *testing.T) {
 		writeDiscoveryFixture(t, base, path, string(data))
 	}
 	writeDiscoveryModuleFixture(t, base, module)
+	for path, src := range nativeApplicationBuildSources("admin") {
+		writeDiscoveryFixture(t, base, path, src)
+	}
+	writeDiscoveryFixture(t, base, "app/admin/schedule/owner.go", `package schedule
+import("context";"os";"github.com/zhuhanxin0308/thinkgo/v3/schedule";"github.com/zhuhanxin0308/thinkgo/v3/worker")
+type Owner struct{schedule.Task}
+func(j *Owner)Configure(){j.Name="admin.owner";j.EverySeconds(1)}
+func(j *Owner)Execute(ctx context.Context)error{return os.WriteFile("owner",[]byte(worker.App(ctx).CurrentApplicationName()),0600)}
+`)
 	writeDiscoveryFixture(t, base, "app/index/schedule/once.go", `package schedule
 import("context";"os";"github.com/zhuhanxin0308/thinkgo/v3/schedule")
 type Once struct{schedule.Task}
@@ -101,7 +110,7 @@ func(c *Ordinary)Execute(*console.Input,*console.Output)error{return os.WriteFil
 			resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%s/", port))
 			if err == nil {
 				resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
+				if _, e := os.Stat(filepath.Join(base, "owner")); resp.StatusCode == http.StatusOK && e == nil {
 					break
 				}
 			}
@@ -111,12 +120,53 @@ func(c *Ordinary)Execute(*console.Input,*console.Output)error{return os.WriteFil
 	if _, err := os.Stat(filepath.Join(base, "unwanted")); !os.IsNotExist(err) {
 		t.Fatal("普通命令被意外执行")
 	}
+	if name, err := os.ReadFile(filepath.Join(base, "owner")); err != nil || string(name) != "admin" {
+		t.Fatalf("任务使用了错误的应用 %q %v", name, err)
+	}
 	reply, err := process.Control(base, "status", "")
 	if err != nil || len(reply.Processes) != 2 || reply.Processes[1].Name != process.Schedule {
 		t.Fatal(reply, err)
 	}
 	// 先模拟无效策略，验证旧进程不变。随后关闭再启用调度，确认 HTTP 未受影响。
 	httpPID := reply.Processes[0].PID
+	oldPID := reply.Processes[1].PID
+	const newFile = "app/admin/schedule/added.go" // 升级时首次加入的调度任务。
+	writeDiscoveryFixture(t, base, newFile, "package schedule\nfunc invalid(")
+	if _, err := process.Control(base, "upgrade", ""); err == nil {
+		t.Fatal("编译错误不应切换版本")
+	}
+	if snapshot, err := process.Control(base, "status", process.Schedule); err != nil || snapshot.Processes[0].PID != oldPID || !snapshot.Processes[0].Ready {
+		t.Fatal("编译失败后旧版中断", snapshot, err)
+	}
+	writeDiscoveryFixture(t, base, newFile, `package schedule
+import("context";"os";"github.com/zhuhanxin0308/thinkgo/v3/schedule")
+type Added struct{schedule.Task}
+func(j *Added)Configure(){j.Name="admin.added";j.EverySeconds(1)}
+func(j *Added)Execute(ctx context.Context)error{return os.WriteFile("added",nil,0600)}
+`)
+	if out, err := cmd(exe, "process:upgrade").CombinedOutput(); err != nil || !strings.Contains(string(out), "http") {
+		t.Fatalf("未提示保留 HTTP %v %s", err, out)
+	}
+	until := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(base, "added")); err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("新版未执行新增任务")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	upgraded, err := process.Control(base, "status", "")
+	if err != nil || len(upgraded.Processes) != 2 || upgraded.Processes[0].PID != httpPID || !upgraded.Processes[0].Ready || upgraded.Processes[1].PID == oldPID || upgraded.Processes[1].BuildID == "" || upgraded.Processes[1].BuildID == reply.Processes[1].BuildID {
+		t.Fatal("升级状态错误", upgraded, err)
+	}
+	if _, err := process.Control(base, "reload", ""); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot, err := process.Control(base, "status", process.Schedule); err != nil || snapshot.Processes[0].PID != upgraded.Processes[1].PID {
+		t.Fatal("读取配置时意外退回旧程序", snapshot, err)
+	}
 	writeDiscoveryFixture(t, base, "config/process.json", `{"schedule":{"mode":"cluster"}}`)
 	if _, err := process.Control(base, "reload", ""); err == nil {
 		t.Fatal("接受了缺少协调命名空间的配置")
@@ -147,6 +197,23 @@ func(c *Ordinary)Execute(*console.Input,*console.Output)error{return os.WriteFil
 		}
 		if time.Now().After(limit) {
 			t.Fatal("重新启用后调度器未就绪")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if out, err := cmd(exe, "process:drain", "http").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		status, err := process.Control(base, "status", "http")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Processes[0].State == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("HTTP 排空后未停机", status)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
