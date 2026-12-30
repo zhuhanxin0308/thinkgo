@@ -18,6 +18,21 @@ const projectCommandDiscoveryPath = "cmd/think/commandautoload/autoload_generate
 type ProjectCommandType struct {
 	ImportPath string
 	TypeName   string
+	adapter    string
+	owner      string
+}
+
+type componentContract struct {
+	directory, pkg, name, adapter string
+}
+
+// 组件目录只限定搜索范围。是否注册由 Go 接口实现关系决定，普通命令永不自动运行。
+var componentContracts = []componentContract{
+	{"command", "console", "ICommand", ""},
+	{"schedule", "schedule", "Job", "Schedules"},
+	{"queue", "queue", "ConsumerHandler", "Consumers"},
+	{"process", "process", "Definition", "External"},
+	{"worker", "worker", "Worker", "Service"},
 }
 
 // DiscoverProjectCommands 从各应用的 command 包及其子包发现真实 ICommand 实现。
@@ -72,12 +87,19 @@ func discoverProjectCommandsWithContext(semantic *applicationSemanticContext) ([
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || entry.Name() == "internal" || entry.Name() == "testdata" {
 			continue
 		}
-		directory := filepath.Join("app", entry.Name(), "command")
-		commands, err := inspectProjectCommandDirectory(root, semantic, directory)
-		if err != nil {
-			return nil, err
+		for _, contract := range componentContracts {
+			directory := filepath.Join("app", entry.Name(), contract.directory)
+			commands, err := inspectProjectCommandDirectory(root, semantic, directory, contract)
+			if err != nil {
+				return nil, err
+			}
+			for i := range commands {
+				if contract.adapter != "" && contract.adapter != "External" {
+					commands[i].owner = entry.Name()
+				}
+			}
+			result = append(result, commands...)
 		}
-		result = append(result, commands...)
 	}
 	sort.Slice(result, func(left, right int) bool {
 		if result[left].ImportPath != result[right].ImportPath {
@@ -107,7 +129,7 @@ func readProjectCommandDirectory(root *os.Root, directory string) ([]os.DirEntry
 	return entries, errors.Join(readErr, opened.Close())
 }
 
-func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemanticContext, directory string) ([]ProjectCommandType, error) {
+func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemanticContext, directory string, kind componentContract) ([]ProjectCommandType, error) {
 	entries, err := readProjectCommandDirectory(root, directory)
 	if err != nil || len(entries) == 0 {
 		return nil, err
@@ -118,13 +140,13 @@ func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemantic
 	}
 	var result []ProjectCommandType
 	if inspected.hasSource {
-		commandType, err := semantic.frameworkType(frameworkImportPath+"/console", "ICommand")
+		commandType, err := semantic.frameworkType(frameworkImportPath+"/"+kind.pkg, kind.name)
 		if err != nil {
 			return nil, err
 		}
 		contract, ok := commandType.Underlying().(*types.Interface)
 		if !ok {
-			return nil, fmt.Errorf("console.ICommand 不是接口")
+			return nil, fmt.Errorf("%s.%s 不是接口", kind.pkg, kind.name)
 		}
 		for _, name := range inspected.packageGo.Scope().Names() {
 			object, ok := inspected.packageGo.Scope().Lookup(name).(*types.TypeName)
@@ -138,7 +160,7 @@ func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemantic
 			if !types.Implements(types.NewPointer(current), contract) {
 				continue
 			}
-			result = append(result, ProjectCommandType{ImportPath: semantic.packagePath(directory), TypeName: name})
+			result = append(result, ProjectCommandType{ImportPath: semantic.packagePath(directory), TypeName: name, adapter: kind.adapter})
 		}
 	}
 	for _, entry := range entries {
@@ -148,7 +170,7 @@ func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemantic
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || entry.Name() == "testdata" || entry.Name() == "internal" {
 			continue
 		}
-		nested, err := inspectProjectCommandDirectory(root, semantic, filepath.Join(directory, entry.Name()))
+		nested, err := inspectProjectCommandDirectory(root, semantic, filepath.Join(directory, entry.Name()), kind)
 		if err != nil {
 			return nil, err
 		}
@@ -161,6 +183,8 @@ func inspectProjectCommandDirectory(root *os.Root, semantic *applicationSemantic
 func ProjectCommandImportsAndValues(commands []ProjectCommandType) (string, string) {
 	var imports, values strings.Builder
 	aliases := make(map[string]string)
+	groups := make(map[string][]string)
+	workerImported := false
 	for _, command := range commands {
 		alias, exists := aliases[command.ImportPath]
 		if !exists {
@@ -168,7 +192,28 @@ func ProjectCommandImportsAndValues(commands []ProjectCommandType) (string, stri
 			aliases[command.ImportPath] = alias
 			fmt.Fprintf(&imports, "\t%s %q\n", alias, command.ImportPath)
 		}
-		fmt.Fprintf(&values, "\t\t&%s.%s{},\n", alias, command.TypeName)
+		item := fmt.Sprintf("&%s.%s{}", alias, command.TypeName)
+		if command.adapter != "" && !workerImported {
+			fmt.Fprintf(&imports, "\tworker %q\n", frameworkImportPath+"/worker")
+			workerImported = true
+		}
+		if command.owner != "" {
+			binding := strings.TrimSuffix(command.adapter, "s")
+			item = fmt.Sprintf("worker.In%s(%q, %s)", binding, command.owner, item)
+		}
+		switch command.adapter {
+		case "":
+			fmt.Fprintf(&values, "\t\t%s,\n", item)
+		case "Schedules", "Consumers":
+			groups[command.adapter] = append(groups[command.adapter], item)
+		default:
+			fmt.Fprintf(&values, "\t\tworker.%s(%s),\n", command.adapter, item)
+		}
+	}
+	for _, kind := range []string{"Schedules", "Consumers"} {
+		if group := groups[kind]; len(group) > 0 {
+			fmt.Fprintf(&values, "\t\tworker.%s(\n%s,\n),\n", kind, strings.Join(group, ",\n"))
+		}
 	}
 	return imports.String(), values.String()
 }

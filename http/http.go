@@ -285,6 +285,9 @@ func (h *Http) serveHTTP(originalWriter http.ResponseWriter, raw *http.Request, 
 		}
 	}
 	statusWriter := newStatusTrackingResponseWriter(originalWriter)
+	if raw != nil {
+		statusWriter.drain, _ = raw.Context().Value(drainKey{}).(*drainGroup)
+	}
 	if raw != nil && raw.Method == http.MethodHead {
 		statusWriter.SuppressBody(true)
 	}

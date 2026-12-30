@@ -96,6 +96,15 @@ func TestDeploymentTLSMatchesEffectiveHTTPListener(t *testing.T) {
 					if publicTLS != actual {
 						t.Fatalf("public host for %s escaped the project listener: %#v, want %#v", name, publicTLS, actual)
 					}
+					const address = "127.0.0.1:8443" // 同一项目的各应用共用此监听地址。
+					scheme := "http"
+					if actual.Enable {
+						scheme = "https"
+					}
+					probe, err := LocalReadinessURL(current, address)
+					if err != nil || probe != scheme+"://"+address+framework.OperationalReadinessPath {
+						t.Fatalf("应用 %s 的就绪探针偏离项目监听配置 %q %v", name, probe, err)
+					}
 					applicationHandler, err := newHttp(current, false)
 					if err != nil {
 						t.Fatalf("application handler for %s: %v", name, err)

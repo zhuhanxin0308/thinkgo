@@ -24,6 +24,7 @@ const defaultMaxOutstandingBodyBytes int64 = 256 << 20
 
 type serverConf struct {
 	Host                    string
+	Domain                  string
 	Port                    int
 	EnableTLS               bool
 	CertFile                string
@@ -152,6 +153,7 @@ func parseServerConfig(values map[string]interface{}) (serverConf, error) {
 	if config.Host, err = configString(values, "host", config.Host); err != nil {
 		return serverConf{}, err
 	}
+	config.Domain, _ = values["domain"].(string)
 	normalizedHost, validHost := normalizeBindHost(config.Host)
 	if !validHost {
 		return serverConf{}, invalidHTTPConfig("app.server.host %q 非法", config.Host)
@@ -546,14 +548,17 @@ func isValidHostname(host string) bool {
 
 // isAllowedHost 在配置白名单时校验 Host，防止 Host 伪造影响域名路由和绝对 URL。
 func (h *Http) isAllowedHost(rawHost string) bool {
-	host := normalizeHTTPHost(rawHost)
+	return h.srvConf.allowsHost(normalizeHTTPHost(rawHost))
+}
+
+func (s *serverConf) allowsHost(host string) bool {
 	if host == "" {
 		return false
 	}
-	if len(h.srvConf.AllowedHosts) == 0 {
+	if len(s.AllowedHosts) == 0 {
 		return true
 	}
-	for _, allowed := range h.srvConf.AllowedHosts {
+	for _, allowed := range s.AllowedHosts {
 		switch {
 		case allowed == "*":
 			return true

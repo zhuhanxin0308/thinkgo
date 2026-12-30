@@ -15,6 +15,37 @@ import (
 	fwhttp "github.com/zhuhanxin0308/thinkgo/v3/http"
 )
 
+// 托管探针只能拨本地监听地址，证书域名只用于 HTTPS 校验和 Host。
+func TestRunLocalReadinessProbe(t *testing.T) {
+	const port = "8443" // 临时应用的监听端口，不启动开发服务器。
+	for _, tc := range []struct {
+		name, config, bind, address, target string
+	}{
+		{"未注册端点", `{"app_env":"test"}`, "0.0.0.0", "", "127.0.0.1:" + port},
+		{"证书域名", `{"app_env":"test","operational_routes_enable":true,"server":{"domain":"https://api.example.test:443/path","tls":{"enable":true}}}`, "0.0.0.0", "127.0.0.1:" + port, "https://api.example.test:" + port + framework.OperationalReadinessPath},
+		{"IPv6白名单", `{"app_env":"test","operational_routes_enable":true,"server":{"domain":"https://other.example.test","allowed_hosts":["app.example.test"],"tls":{"enable":true}}}`, "[::]", "[::1]:" + port, "https://app.example.test:" + port + framework.OperationalReadinessPath},
+		{"普通监听", `{"app_env":"test","operational_routes_enable":true}`, "127.0.0.1", "127.0.0.1:" + port, "http://127.0.0.1:" + port + framework.OperationalReadinessPath},
+		{"命令行覆盖旧地址", `{"app_env":"test","operational_routes_enable":true,"server":{"host":"bad host","port":0,"domain":"https://cli.example.test","tls":{"enable":true}}}`, "0.0.0.0", "127.0.0.1:" + port, "https://cli.example.test:" + port + framework.OperationalReadinessPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			writeDiscoveryFixture(t, base, "config/app.json", tc.config)
+			probe, err := runHTTPProbe(buildConsoleTestApp(t, base), tc.bind, port)
+			if err != nil || probe.Target != tc.target || probe.DialAddress != tc.address || probe.Interval != httpProbeInterval {
+				t.Fatalf("探针未匹配本地监听与请求身份 %+v %v", probe, err)
+			}
+		})
+	}
+	app := buildConsoleTestApp(t, t.TempDir())
+	if _, err := runHTTPProbe(app, "192.0.2.1", port); err == nil {
+		t.Fatal("不应把其他机器的监听当作本机就绪")
+	}
+	probe, err := runHTTPProbe(app, "localhost", port)
+	if err != nil || (probe.Target != "127.0.0.1:"+port && probe.Target != "[::1]:"+port) {
+		t.Fatal("本地主机名未固定到回环地址", probe, err)
+	}
+}
+
 // TestIsValidPort 校验端口校验逻辑：仅接受 1-65535 的整数。
 func TestIsValidPort(t *testing.T) {
 	cases := map[string]bool{
@@ -37,14 +68,14 @@ func TestIsValidPort(t *testing.T) {
 }
 
 // TestRunDeclaresThinkPHPServerOptions 验证 run 命令的选项名称、短名和默认值
-// 与 ThinkPHP 开发服务器保持一致。
+// 与 ThinkPHP 开发服务器保持一致，同时约束新增的两个无参数开关。
 func TestRunDeclaresThinkPHPServerOptions(t *testing.T) {
 	cmd := &Run{}
 	cmd.Configure()
 
 	defs := cmd.GetOptionDefinitions()
-	if len(defs) != 3 {
-		t.Fatalf("run 应声明 3 个选项，得到 %d", len(defs))
+	if len(defs) != 5 {
+		t.Fatalf("run 应声明 5 个选项，得到 %d", len(defs))
 	}
 	if defs[0].Name != "host" || defs[0].Short != "H" || defs[0].Default != defaultRunHost {
 		t.Fatalf("run host 选项错误: %#v", defs[0])
@@ -54,6 +85,11 @@ func TestRunDeclaresThinkPHPServerOptions(t *testing.T) {
 	}
 	if defs[2].Name != "root" || defs[2].Short != "r" || defs[2].Default != "" {
 		t.Fatalf("run root 选项错误: %#v", defs[2])
+	}
+	for i, name := range []string{"http-only", "no-reload"} {
+		if def := defs[3+i]; def.Name != name || !def.Bool || def.Short != "" || def.Default != "" {
+			t.Fatalf("进程选项错误: %#v", def)
+		}
 	}
 }
 

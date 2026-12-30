@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -14,6 +13,7 @@ import (
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/env"
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/dotenvtest"
 )
 
 func TestServeHTTPOwnsCleanupLocallyWhileWritingBody(t *testing.T) {
@@ -143,7 +143,7 @@ func TestNativeManualAdmissionPreservesSelectedEnvAndRejectedEndOrigin(t *testin
 	child.srvConf.MaxOutstandingRequests = 1
 	for name, owner := range map[string]*framework.App{"root": app, "child": child.app} {
 		file := filepath.Join(base, "fixture-"+name+".env")
-		if err := os.WriteFile(file, []byte("RUNTIME_ORIGIN="+name+"\n"), 0o600); err != nil {
+		if err := dotenvtest.WriteFile(file, []byte("RUNTIME_ORIGIN="+name+"\n")); err != nil {
 			t.Fatal(err)
 		}
 		environment := env.NewEnv()

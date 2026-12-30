@@ -6,10 +6,10 @@
 
 ## 安装与创建项目
 
-当前主分支需要 Go 1.27.5 或更新版本。升级后请重新构建并部署已有二进制，以使用修复后的 HTTP 和 JSON 实现。将 Go 的可执行文件安装目录加入 PATH。
+当前主分支需要 Go 1.27.5 或更新版本。将 Go 的可执行文件安装目录加入 PATH。升级已有项目时，请同时更新 CLI 与模块依赖，再执行 `thinkgo service:discover` 并重新构建。
 
 ```bash
-go install github.com/zhuhanxin0308/thinkgo/v3/cmd/thinkgo@v3.1.2
+go install github.com/zhuhanxin0308/thinkgo/v3/cmd/thinkgo@v3.2.0
 thinkgo create my-project
 cd my-project
 go test ./...
@@ -19,7 +19,9 @@ thinkgo build linux/amd64
 
 `create` 在当前目录下生成指定项目目录，包含 HTTP 和 CLI 入口、默认 index 应用、配置 JSON、语言包、模板、静态资源及测试。目标必须不存在或为空；隐藏文件和子目录也会使创建被拒绝。进入项目后可用 `thinkgo run` 启动服务，或用 `thinkgo make:app admin` 添加应用。
 
-`go get github.com/zhuhanxin0308/thinkgo/v3@v3.1.2` 用于已有 Go 项目添加依赖；安装 CLI 使用上面的 `go install`。下游项目直接依赖公开版本，不需要克隆框架或添加本地 `replace`。
+`go get github.com/zhuhanxin0308/thinkgo/v3@v3.2.0` 用于已有 Go 项目更新依赖。下游项目直接依赖公开版本，无需克隆框架或添加本地 `replace`。
+
+从 v3.2.0 起，`thinkgo run` 会托管项目声明的后台组件。已有独立进程管理器的项目使用 `thinkgo run --http-only`，避免同一角色重复启动。组件目录、停领与升级条件见[启动服务](docs/命令行/启动服务.md)。
 
 `build` 将二进制、配置 JSON、语言包、模板和静态资源写入 `dist/<平台>`，再次构建同一平台会覆盖该平台产物。Linux 产物还包含 `Dockerfile` 和 `docker-compose.yml`，可进入产物目录执行 `docker compose up -d --build`。发布包不包含 `.env` 和运行数据，数据库、端口等部署配置应在部署环境核对。
 
