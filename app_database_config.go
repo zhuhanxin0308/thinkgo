@@ -1,14 +1,12 @@
 package framework
 
 import (
-	"encoding/json"
 	"fmt"
-	"math"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 )
 
 func readDatabaseConfig(connConfig map[string]interface{}) (db.Config, error) {
@@ -97,7 +95,7 @@ func readDatabaseConfig(connConfig map[string]interface{}) (db.Config, error) {
 		if !exists {
 			continue
 		}
-		parsed, err := readConfigIntValue(value)
+		parsed, err := configjson.NonNegativeInt(value)
 		if err != nil {
 			return db.Config{}, fmt.Errorf("%w: %s: %w", db.ErrInvalidDatabaseConfig, field.name, err)
 		}
@@ -140,13 +138,13 @@ func validateThinkPHPConnectionOptions(config map[string]interface{}) error {
 		}
 	}
 	if raw, exists := config["deploy"]; exists {
-		value, err := readConfigIntValue(raw)
+		value, err := configjson.NonNegativeInt(raw)
 		if err != nil || value != 0 {
 			return fmt.Errorf("%w: deploy 当前仅支持 ThinkPHP 默认值 0", db.ErrInvalidDatabaseConfig)
 		}
 	}
 	if raw, exists := config["master_num"]; exists {
-		value, err := readConfigIntValue(raw)
+		value, err := configjson.NonNegativeInt(raw)
 		if err != nil || value != 1 {
 			return fmt.Errorf("%w: master_num 当前仅支持集中式默认值 1", db.ErrInvalidDatabaseConfig)
 		}
@@ -264,43 +262,4 @@ func applyDatabaseFallbacks(dbConfig *db.Config) {
 	if dbConfig.TimestampValueType == "" {
 		dbConfig.TimestampValueType = db.TimestampValueTypeUnix
 	}
-}
-
-// readConfigIntValue 读取 JSON 非负整数；浮点表示超出精确范围时拒绝。
-func readConfigIntValue(raw interface{}) (int, error) {
-	var value uint64
-	switch typed := raw.(type) {
-	case int:
-		if typed < 0 {
-			return 0, fmt.Errorf("不能为负数")
-		}
-		value = uint64(typed)
-	case int64:
-		if typed < 0 {
-			return 0, fmt.Errorf("不能为负数")
-		}
-		value = uint64(typed)
-	case uint:
-		value = uint64(typed)
-	case uint64:
-		value = typed
-	case float64:
-		if math.IsNaN(typed) || math.IsInf(typed, 0) || typed < 0 || math.Trunc(typed) != typed || typed > 1<<53 {
-			return 0, fmt.Errorf("必须是可精确表示的非负整数")
-		}
-		value = uint64(typed)
-	case json.Number:
-		parsed, err := strconv.ParseUint(string(typed), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("必须是非负整数: %w", err)
-		}
-		value = parsed
-	default:
-		return 0, fmt.Errorf("类型 %T 非法", raw)
-	}
-	converted, err := strconv.Atoi(strconv.FormatUint(value, 10))
-	if err != nil {
-		return 0, fmt.Errorf("超出当前平台 int 范围")
-	}
-	return converted, nil
 }

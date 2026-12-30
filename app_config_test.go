@@ -1,9 +1,7 @@
 package framework
 
 import (
-	"encoding/json"
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,38 +52,6 @@ func TestInitializeOnlyLoadsRootConfigDirectory(t *testing.T) {
 	}
 	if got := app.config.GetString("app.app_name"); got != "root" {
 		t.Fatalf("单应用应保留根 config 值: got %q, want root", got)
-	}
-}
-
-// TestReadConfigIntValueUsesStrictNonnegativeIntegerSemantics 验证连接池配置不截断小数或溢出整数。
-func TestReadConfigIntValueUsesStrictNonnegativeIntegerSemantics(t *testing.T) {
-	validCases := map[interface{}]int{
-		int(0):             0,
-		int(8):             8,
-		int64(16):          16,
-		float64(32):        32,
-		json.Number("128"): 128,
-		uint64(256):        256,
-	}
-	for raw, expected := range validCases {
-		got, err := readConfigIntValue(raw)
-		if err != nil || got != expected {
-			t.Fatalf("合法整数 %#v 解析错误，期望 %d，实际 %d，错误 %v", raw, expected, got, err)
-		}
-	}
-	invalidCases := []interface{}{
-		-1,
-		int64(-1),
-		1.5,
-		"64",
-		true,
-		json.Number("1.5"),
-		uint64(math.MaxInt) + 1,
-	}
-	for _, raw := range invalidCases {
-		if got, err := readConfigIntValue(raw); err == nil {
-			t.Fatalf("非法连接池整数 %#v 应返回错误，实际值为 %d", raw, got)
-		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	cacheDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver"
 	redisDriver "github.com/zhuhanxin0308/thinkgo/v3/cache/driver/redis"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/apppath"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 )
 
 const (
@@ -201,13 +202,13 @@ func parseAppCacheStore(resolvePath func(string) (string, error), name string, s
 	spec := appCacheStoreSpec{name: name, driverType: driverType, tagPrefix: "tag:"}
 	if rawPrefix, exists := storeConfig["prefix"]; exists {
 		prefix, ok := rawPrefix.(string)
-		if !ok || !utf8.ValidString(prefix) || containsAppStoragePathControl(prefix) || len(prefix) > 1024 {
+		if !ok || !utf8.ValidString(prefix) || apppath.ContainsControl(prefix) || len(prefix) > 1024 {
 			return appCacheStoreSpec{}, fmt.Errorf("缓存 store %q 的 prefix 必须是安全字符串", name)
 		}
 		spec.prefix = prefix
 	}
 	if rawExpire, exists := storeConfig["expire"]; exists {
-		expire, err := readConfigIntValue(rawExpire)
+		expire, err := configjson.NonNegativeInt(rawExpire)
 		if err != nil {
 			return appCacheStoreSpec{}, fmt.Errorf("缓存 store %q 的 expire 必须是非负整数秒: %w", name, err)
 		}
@@ -218,7 +219,7 @@ func parseAppCacheStore(resolvePath func(string) (string, error), name string, s
 	}
 	if rawTagPrefix, exists := storeConfig["tag_prefix"]; exists {
 		tagPrefix, ok := rawTagPrefix.(string)
-		if !ok || tagPrefix == "" || !utf8.ValidString(tagPrefix) || containsAppStoragePathControl(tagPrefix) || len(tagPrefix) > 128 {
+		if !ok || tagPrefix == "" || !utf8.ValidString(tagPrefix) || apppath.ContainsControl(tagPrefix) || len(tagPrefix) > 128 {
 			return appCacheStoreSpec{}, fmt.Errorf("缓存 store %q 的 tag_prefix 必须是安全的非空字符串", name)
 		}
 		spec.tagPrefix = tagPrefix
@@ -235,7 +236,7 @@ func parseAppCacheStore(resolvePath func(string) (string, error), name string, s
 			return appCacheStoreSpec{}, err
 		}
 		if rawMaxEntries, exists := storeConfig["max_entries"]; exists {
-			maxEntries, err := readConfigIntValue(rawMaxEntries)
+			maxEntries, err := configjson.NonNegativeInt(rawMaxEntries)
 			if err != nil {
 				return appCacheStoreSpec{}, fmt.Errorf("内存缓存 store %q 的 max_entries 必须是非负整数: %w", name, err)
 			}
@@ -247,7 +248,7 @@ func parseAppCacheStore(resolvePath func(string) (string, error), name string, s
 		if valueBudget || totalBudget || lockBudget {
 			budget := cacheDriver.MemoryBudget{MaxEntries: spec.maxMemoryEntries}
 			for _, field := range []string{"max_value_bytes", "max_bytes", "max_locks"} {
-				value, err := readConfigIntValue(storeConfig[field])
+				value, err := configjson.NonNegativeInt(storeConfig[field])
 				if err != nil || value <= 0 {
 					return appCacheStoreSpec{}, fmt.Errorf("%w: 内存缓存 store %q 的 %s 必须是正整数", cacheDriver.ErrInvalidMemoryBudget, name, field)
 				}
@@ -410,7 +411,7 @@ func redisCacheResourceIdentity(config map[string]interface{}) (string, bool) {
 	}
 	port := 6379
 	if raw, exists := config["port"]; exists {
-		value, err := readConfigIntValue(raw)
+		value, err := configjson.NonNegativeInt(raw)
 		if err != nil {
 			return "", false
 		}
@@ -418,7 +419,7 @@ func redisCacheResourceIdentity(config map[string]interface{}) (string, bool) {
 	}
 	selectedDB := 0
 	if raw, exists := config["select"]; exists {
-		value, err := readConfigIntValue(raw)
+		value, err := configjson.NonNegativeInt(raw)
 		if err != nil {
 			return "", false
 		}
