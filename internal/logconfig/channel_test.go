@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,6 +119,31 @@ func TestCreateAppLogChannelRejectsInvalidOverflowPolicy(t *testing.T) {
 	}
 	if !errors.Is(err, log.ErrInvalidOverflowPolicy) {
 		t.Fatalf("非法日志溢出策略应保留明确错误链，实际为 %v", err)
+	}
+}
+
+func TestChannelRequiresResolverOnlyForExplicitPath(t *testing.T) {
+	root := t.TempDir()
+	factory := Factory{DefaultPath: filepath.Join(root, "default")}
+	for _, values := range []map[string]any{nil, {"path": ""}, {"path": "  "}} {
+		logger, err := factory.Channel(values, false)
+		if err != nil {
+			t.Fatalf("使用默认日志目录不需要解析器，实际错误 %v", err)
+		}
+		if err := logger.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requested := filepath.Join(root, "audit")
+	logger, err := factory.Channel(map[string]any{"path": requested}, false)
+	if logger != nil {
+		_ = logger.Close()
+	}
+	if logger != nil || err == nil || !strings.Contains(err.Error(), "路径解析器") {
+		t.Fatalf("显式路径缺少解析器时应返回配置错误，得到 %v", err)
+	}
+	if _, err := os.Stat(requested); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("不得绕过解析器创建指定的目录，实际错误 %v", err)
 	}
 }
 

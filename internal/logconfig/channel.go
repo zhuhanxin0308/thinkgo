@@ -14,7 +14,7 @@ import (
 // Factory 提供当前应用的路径、时区与通道默认级别。
 type Factory struct {
 	DefaultPath  string
-	ResolvePath  func(string) (string, error)
+	ResolvePath  func(string) (string, error) // 显式指定非空日志目录时必需。
 	Location     *time.Location
 	GlobalLevels []string
 }
@@ -68,8 +68,11 @@ func (factory Factory) Channel(channelConfig map[string]interface{}, addConsole 
 		if !ok {
 			return nil, invalidLogConfigValueError("path", value)
 		}
-		if strings.TrimSpace(typed) != "" {
-			path, err = factory.ResolvePath(strings.TrimSpace(typed))
+		if configured := strings.TrimSpace(typed); configured != "" {
+			if factory.ResolvePath == nil {
+				return nil, fmt.Errorf("日志通道指定了 path 但缺少路径解析器")
+			}
+			path, err = factory.ResolvePath(configured)
 			if err != nil {
 				return nil, fmt.Errorf("解析日志路径失败: %w", err)
 			}
