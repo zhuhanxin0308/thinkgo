@@ -19,6 +19,48 @@ func newTestCache(basePath string, config map[string]any) (*cache.Cache, error) 
 	return New(basePath, filepath.Join(basePath, "runtime"), config)
 }
 
+func TestCacheDefaultAliasConflictPrecedesDriverCreation(t *testing.T) {
+	base := t.TempDir()
+	manager, err := newTestCache(base, map[string]any{
+		"default": "primary",
+		"stores": map[string]any{
+			"primary": map[string]any{"type": "memory"},
+			"default": map[string]any{"type": "file", "path": "conflict"},
+			"other":   map[string]any{"type": "file", "path": "other"},
+		},
+	})
+	if manager != nil {
+		_ = manager.Close()
+	}
+	if manager != nil || !errors.Is(err, cache.ErrCacheStoreExists) {
+		t.Fatalf("应在构造前拒绝占用默认别名的存储，实际错误 %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "runtime")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("检测到别名冲突时不应创建运行目录，实际错误 %v", err)
+	}
+}
+
+func TestCacheDefaultStoreMayUseItsOwnAlias(t *testing.T) {
+	manager, err := newTestCache(t.TempDir(), map[string]any{
+		"default": "default",
+		"stores":  map[string]any{"default": map[string]any{"type": "memory"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	store, err := manager.Store("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := manager.Get("key"); err != nil || !found || value != "value" {
+		t.Fatalf("同名默认存储未共享数据，得到 %v，错误 %v", value, err)
+	}
+}
+
 // TestCreateAppCacheRegistersDefaultAliasAndNamedStores 验证默认驱动同时可通过配置名称访问，且不同 store 相互隔离。
 func TestCreateAppCacheRegistersDefaultAliasAndNamedStores(t *testing.T) {
 	basePath := t.TempDir()

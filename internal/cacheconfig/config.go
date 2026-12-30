@@ -17,7 +17,10 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 )
 
-const maxConfiguredCacheStores = 64 // 单应用可配置的缓存存储数量上限。
+const (
+	maxConfiguredCacheStores = 64        // 单应用可配置的缓存存储数量上限。
+	defaultStoreAlias        = "default" // 缓存管理器为默认存储保留的别名。
+)
 
 var storeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
@@ -57,6 +60,10 @@ func parseConfig(basePath, runtimePath string, rawConfig map[string]interface{})
 	}
 	if _, exists = rawStores[defaultStore]; !exists {
 		return "", nil, fmt.Errorf("默认缓存 store %q 不存在", defaultStore)
+	}
+	// 默认存储本身允许使用同名别名，其他存储不能占用它。
+	if _, exists := rawStores[defaultStoreAlias]; exists && defaultStore != defaultStoreAlias {
+		return "", nil, fmt.Errorf("注册缓存 store %q 失败: %w: %s", defaultStoreAlias, cache.ErrCacheStoreExists, defaultStoreAlias)
 	}
 
 	names := make([]string, 0, len(rawStores))

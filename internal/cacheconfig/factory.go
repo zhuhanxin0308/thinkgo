@@ -43,25 +43,33 @@ func New(basePath, runtimePath string, rawConfig map[string]interface{}) (*cache
 				closeDrivers(drivers),
 			)
 		}
+		drivers[spec.name] = driver
 		if spec.driverType == "file" && spec.confineToRuntime {
 			if pathErr := validateDriverPathWithinRuntime(runtimePath, driver); pathErr != nil {
 				return nil, errors.Join(
 					fmt.Errorf("创建缓存 store %q 失败: %w", spec.name, pathErr),
 					closeDrivers(drivers),
-					closeDriver(driver),
 				)
 			}
 		}
-		drivers[spec.name] = driver
 	}
+	return registerStores(defaultStore, specs, drivers)
+}
 
-	manager := cache.NewCache(nil, drivers[defaultStore])
+func registerStores(defaultStore string, specs []storeSpec, drivers map[string]cache.Driver) (manager *cache.Cache, err error) {
+	// 全部注册成功后才移交所有权。失败时按创建清单回收，既覆盖未注册项，也避免重复关闭默认别名。
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, closeDrivers(drivers))
+		}
+	}()
+	manager = cache.NewCache(nil, drivers[defaultStore])
 	optionsByName := make(map[string]cache.StoreOptions, len(specs))
 	for _, spec := range specs {
 		optionsByName[spec.name] = cache.StoreOptions{Expire: spec.expire}
 	}
-	if err = manager.ConfigureStore("default", optionsByName[defaultStore]); err != nil {
-		return nil, errors.Join(fmt.Errorf("配置默认缓存 store %q 失败: %w", defaultStore, err), manager.Close())
+	if err = manager.ConfigureStore(defaultStoreAlias, optionsByName[defaultStore]); err != nil {
+		return nil, fmt.Errorf("配置默认缓存 store %q 失败: %w", defaultStore, err)
 	}
 	names := make([]string, 0, len(drivers))
 	for name := range drivers {
@@ -70,16 +78,10 @@ func New(basePath, runtimePath string, rawConfig map[string]interface{}) (*cache
 	sort.Strings(names)
 	for _, name := range names {
 		if err = manager.RegisterStore(name, drivers[name]); err != nil {
-			return nil, errors.Join(
-				fmt.Errorf("注册缓存 store %q 失败: %w", name, err),
-				manager.Close(),
-			)
+			return nil, fmt.Errorf("注册缓存 store %q 失败: %w", name, err)
 		}
 		if err = manager.ConfigureStore(name, optionsByName[name]); err != nil {
-			return nil, errors.Join(
-				fmt.Errorf("配置缓存 store %q 失败: %w", name, err),
-				manager.Close(),
-			)
+			return nil, fmt.Errorf("配置缓存 store %q 失败: %w", name, err)
 		}
 	}
 	return manager, nil
@@ -124,16 +126,18 @@ func createDriver(spec storeSpec) (cache.Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cache.NewNamespaceDriver(driver, spec.prefix, spec.tagPrefix)
+	wrapped, err := cache.NewNamespaceDriver(driver, spec.prefix, spec.tagPrefix)
+	if err != nil {
+		return nil, errors.Join(err, closeDriver(driver))
+	}
+	return wrapped, nil
 }
 
 func closeDrivers(drivers map[string]cache.Driver) error {
 	var resultErr error
 	for name, driver := range drivers {
-		if closer, ok := driver.(interface{ Close() error }); ok {
-			if err := closer.Close(); err != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("关闭缓存 store %q 失败: %w", name, err))
-			}
+		if err := closeDriver(driver); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭缓存 store %q 失败: %w", name, err))
 		}
 	}
 	return resultErr

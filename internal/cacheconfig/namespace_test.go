@@ -462,3 +462,45 @@ func TestCacheRollbackClosesCreatedStores(t *testing.T) {
 		}
 	}
 }
+
+// 两个独立驱动在注册时才发现资源身份冲突，失败项和排在它后面的驱动都需要释放。
+func TestCacheRegistrationFailureClosesEveryDriver(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	drivers := make(map[string]cache.Driver)
+	t.Cleanup(func() { _ = closeDrivers(drivers) })
+	var specs []storeSpec
+	for _, name := range []string{"primary", "conflict", "remaining"} {
+		prefix := "shared"
+		if name == "remaining" {
+			prefix = "separate"
+		}
+		spec, err := parseStore("", name, map[string]any{
+			"type": "redis", "host": server.Host(), "port": port, "prefix": prefix,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		driver, err := createDriver(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drivers[name] = driver
+		specs = append(specs, spec)
+		if err := driver.Set("key", "before", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := registerStores("primary", specs, drivers)
+	if manager != nil || !errors.Is(err, cache.ErrCacheStoreExists) {
+		t.Fatalf("期望在注册时报告后端冲突，实际错误 %v", err)
+	}
+	for name, driver := range drivers {
+		if err := driver.Set("key", "after", 0); err == nil {
+			t.Errorf("注册失败后驱动 %q 仍能写入", name)
+		}
+	}
+}
