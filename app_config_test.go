@@ -3,6 +3,7 @@ package framework
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,7 +80,7 @@ func TestReadConfigIntValueUsesStrictNonnegativeIntegerSemantics(t *testing.T) {
 		"64",
 		true,
 		json.Number("1.5"),
-		uint64(maxIntValue()) + 1,
+		uint64(math.MaxInt) + 1,
 	}
 	for _, raw := range invalidCases {
 		if got, err := readConfigIntValue(raw); err == nil {

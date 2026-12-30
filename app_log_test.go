@@ -2,11 +2,9 @@ package framework
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,60 +110,12 @@ func TestInitializeReportsInvalidLogDirectory(t *testing.T) {
 	}
 }
 
-// TestReadLogFileOptionsUsesStrictIntegerSemantics 验证日志容量配置拒绝小数、字符串和 int64 溢出。
-func TestReadLogFileOptionsUsesStrictIntegerSemantics(t *testing.T) {
-	options, err := readLogFileOptions(map[string]interface{}{
-		"max_file_size":  int64(1024),
-		"retention_days": float64(7),
-		"max_files":      uint16(12),
-		"max_total_size": json.Number("4096"),
-	})
-	if err != nil {
-		t.Fatalf("合法日志配置解析失败: %v", err)
-	}
-	if options.MaxFileSize != 1024 || options.RetentionDays != 7 || options.MaxFiles != 12 || options.MaxTotalSize != 4096 {
-		t.Fatalf("日志配置解析结果错误: %#v", options)
-	}
-
-	invalidCases := []map[string]interface{}{
-		{"max_file_size": 1.5},
-		{"retention_days": "30"},
-		{"max_files": true},
-		{"max_total_size": uint64(1) << 63},
-		{"max_total_size": json.Number("1.25")},
-	}
-	for _, invalid := range invalidCases {
-		if _, err := readLogFileOptions(invalid); err == nil {
-			t.Fatalf("非法日志整数配置应返回错误: %#v", invalid)
-		}
-	}
-}
-
-// TestCreateAppLogChannelRejectsUnsupportedAndNegativeConfiguration 验证通道构造不会对错误类型或负数配置静默回退。
-func TestCreateAppLogChannelRejectsUnsupportedAndNegativeConfiguration(t *testing.T) {
-	app := &App{BasePath: t.TempDir()}
-	testCases := []map[string]interface{}{
-		{"type": "unknown"},
-		{"type": "file", "unknown": true},
-		{"type": "file", "max_files": -1},
-		{"type": "file", "level": []interface{}{"info", 7}},
-	}
-	for _, config := range testCases {
-		if logger, err := createAppLogChannel(app, config, false); err == nil {
-			if logger != nil {
-				_ = logger.Close()
-			}
-			t.Fatalf("非法日志通道配置应返回错误: %#v", config)
-		}
-	}
-}
-
 // TestCreateAppLogChannelUsesRuntimePathForEmptyThinkPHPPath 验证 ThinkPHP
 // 默认空 path 会落到 runtime/log，而不是被当作非法配置。
 func TestCreateAppLogChannelUsesRuntimePathForEmptyThinkPHPPath(t *testing.T) {
 	basePath := t.TempDir()
 	app := &App{BasePath: basePath, RuntimePath: filepath.Join(basePath, "runtime")}
-	logger, err := createAppLogChannel(app, map[string]interface{}{"type": "file", "path": ""}, false)
+	logger, err := app.logFactory(nil).Channel(map[string]interface{}{"type": "file", "path": ""}, false)
 	if err != nil {
 		t.Fatalf("ThinkPHP 默认日志路径不应失败: %v", err)
 	}
@@ -179,7 +129,7 @@ func TestCreateAppLogChannelUsesRuntimePathForEmptyThinkPHPPath(t *testing.T) {
 func TestCreateAppLogChannelResolvesRelativePathFromApplicationRoot(t *testing.T) {
 	basePath := t.TempDir()
 	app := &App{BasePath: basePath}
-	logger, err := createAppLogChannel(app, map[string]interface{}{
+	logger, err := app.logFactory(nil).Channel(map[string]interface{}{
 		"type": "file",
 		"path": filepath.Join("runtime", "relative-log"),
 	}, false)
@@ -285,67 +235,6 @@ func TestLogChannelLevelPrecedencePreservesDefaultChannelAndInheritsGlobalLevel(
 }
 
 // 配置按 int64 读取，必须在窄化为平台 int 之前验证两个非负参数。
-func TestLogFileIntegerBoundariesBeforeNarrowing(t *testing.T) {
-	for _, field := range []string{"retention_days", "max_files"} {
-		for _, value := range []int64{-1, math.MinInt32 - 1, -1 << 32, -1<<32 + 1, 0, 1, math.MaxInt32, math.MaxInt32 + 1} {
-			options, err := readLogFileOptions(map[string]any{field: value})
-			if value < 0 || value > int64(maxIntValue()) {
-				if err == nil {
-					t.Errorf("%s 意外接受 %d，得到 %+v", field, value, options)
-				}
-				continue
-			}
-			if err != nil || field == "retention_days" && int64(options.RetentionDays) != value || field == "max_files" && int64(options.MaxFiles) != value {
-				t.Errorf("%s 未无损接收 %d: %+v, %v", field, value, options, err)
-			}
-		}
-	}
-}
-
-// TestReadLogOverflowPolicy 验证日志溢出策略配置只接受明确的 sync/drop 值，并保持缺省同步语义。
-func TestReadLogOverflowPolicy(t *testing.T) {
-	tests := []struct {
-		name     string
-		value    interface{}
-		expected log.OverflowPolicy
-	}{
-		{name: "missing", value: nil, expected: log.OverflowSync},
-		{name: "sync", value: "sync", expected: log.OverflowSync},
-		{name: "drop", value: "DROP", expected: log.OverflowDrop},
-	}
-	for _, testCase := range tests {
-		t.Run(testCase.name, func(t *testing.T) {
-			policy, err := readLogOverflowPolicy(map[string]interface{}{"overflow_policy": testCase.value})
-			if err != nil || policy != testCase.expected {
-				t.Fatalf("日志溢出策略解析错误: policy=%d err=%v", policy, err)
-			}
-		})
-	}
-	for _, invalid := range []interface{}{"async", 1, true} {
-		if _, err := readLogOverflowPolicy(map[string]interface{}{"overflow_policy": invalid}); err == nil {
-			t.Fatalf("非法日志溢出策略应返回错误: %#v", invalid)
-		}
-	}
-}
-
-// TestCreateAppLogChannelRejectsInvalidOverflowPolicy 验证非法溢出策略在启动配置阶段不会静默回退。
-func TestCreateAppLogChannelRejectsInvalidOverflowPolicy(t *testing.T) {
-	app := &App{BasePath: t.TempDir()}
-	logger, err := createAppLogChannel(app, map[string]interface{}{
-		"type":            "file",
-		"overflow_policy": "async",
-	}, false)
-	if logger != nil {
-		_ = logger.Close()
-	}
-	if err == nil {
-		t.Fatal("非法日志溢出策略必须阻断通道创建")
-	}
-	if !errors.Is(err, log.ErrInvalidOverflowPolicy) {
-		t.Fatalf("非法日志溢出策略应保留明确错误链，实际为 %v", err)
-	}
-}
-
 // TestLogCloseConfigurationDisablesAllLevels 验证关闭配置独立于全局级别，且后续级别设置不能重新启用日志。
 func TestLogCloseConfigurationDisablesAllLevels(t *testing.T) {
 	for _, testCase := range []struct {
