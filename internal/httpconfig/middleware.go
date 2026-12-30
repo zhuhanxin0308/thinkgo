@@ -10,9 +10,14 @@ import (
 
 // ApplyMiddleware 将 middleware.json 的 alias 和 priority 接入全局管道。
 // Go 中间件不能从 JSON 反射构造，因此 alias 的值定义为已注册别名，并支持别名链。
-func ApplyMiddleware(values map[string]any, pipeline *middleware.Pipeline, report func(error)) {
+func ApplyMiddleware(values map[string]any, pipeline *middleware.Pipeline, onError func(error)) {
 	if len(values) == 0 || pipeline == nil {
 		return
+	}
+	valid := true
+	report := func(err error) {
+		valid = false
+		onError(err)
 	}
 	for key := range values {
 		if key != "alias" && key != "priority" {
@@ -20,15 +25,18 @@ func ApplyMiddleware(values map[string]any, pipeline *middleware.Pipeline, repor
 		}
 	}
 
+	var handlers map[string]middleware.Handler
 	if rawAliases, exists := values["alias"]; exists {
 		aliases, ok := rawAliases.(map[string]interface{})
 		if !ok {
 			report(fmt.Errorf("middleware.alias 必须是对象"))
 		} else {
-			applyAliases(pipeline, aliases, report)
+			handlers = resolveAliases(pipeline, aliases, report)
 		}
 	}
-	if rawPriority, exists := values["priority"]; exists {
+	var names []string
+	rawPriority, hasPriority := values["priority"]
+	if hasPriority {
 		var priority []interface{}
 		ok := true
 		switch typed := rawPriority.(type) {
@@ -46,7 +54,7 @@ func ApplyMiddleware(values map[string]any, pipeline *middleware.Pipeline, repor
 			report(fmt.Errorf("middleware.priority 必须是字符串数组"))
 			return
 		}
-		names := make([]string, 0, len(priority))
+		names = make([]string, 0, len(priority))
 		seen := make(map[string]struct{}, len(priority))
 		for index, rawName := range priority {
 			name, ok := rawName.(string)
@@ -59,20 +67,28 @@ func ApplyMiddleware(values map[string]any, pipeline *middleware.Pipeline, repor
 				report(fmt.Errorf("middleware.priority 包含重复别名 %q", name))
 				continue
 			}
-			if pipeline.ResolveAlias(name) == nil {
+			if handlers[name] == nil && pipeline.ResolveAlias(name) == nil {
 				report(fmt.Errorf("middleware.priority 引用了未注册别名 %q", name))
 				continue
 			}
 			seen[name] = struct{}{}
 			names = append(names, name)
 		}
+	}
+	// 别名和优先级属于同一份配置，任一校验失败时保留原管道。
+	if !valid {
+		return
+	}
+	for name, handler := range handlers {
+		pipeline.Alias(name, handler)
+	}
+	if hasPriority {
 		pipeline.SetPriority(names)
 	}
 }
 
-func applyAliases(pipeline *middleware.Pipeline, values map[string]any, report func(error)) {
-	pending := make(map[string]string, len(values))
-	keys := make([]string, 0, len(values))
+func resolveAliases(pipeline *middleware.Pipeline, values map[string]any, report func(error)) map[string]middleware.Handler {
+	targets := make(map[string]string, len(values))
 	rawKeys := make([]string, 0, len(values))
 	for key := range values {
 		rawKeys = append(rawKeys, key)
@@ -84,7 +100,7 @@ func applyAliases(pipeline *middleware.Pipeline, values map[string]any, report f
 		if previous, exists := originalNames[alias]; exists {
 			// 发布前拒绝歧义；相同目标也不允许多个原始键争用一个别名。
 			report(fmt.Errorf("middleware.alias 包含规范化后重复别名 %q（原始键 %q 与 %q）", alias, previous, original))
-			return
+			return nil
 		}
 		originalNames[alias] = original
 		rawTarget := values[original]
@@ -102,34 +118,41 @@ func applyAliases(pipeline *middleware.Pipeline, values map[string]any, report f
 			report(fmt.Errorf("middleware.alias %q 包含控制字符", alias))
 			continue
 		}
-		pending[alias] = target
-		keys = append(keys, alias)
+		targets[alias] = target
 	}
-	sort.Strings(keys)
 
-	for len(pending) > 0 {
-		progress := false
-		for _, alias := range keys {
-			target, exists := pending[alias]
-			if !exists {
-				continue
-			}
-			handler := pipeline.ResolveAlias(target)
-			if handler == nil {
-				continue
-			}
-			pipeline.Alias(alias, handler)
-			delete(pending, alias)
-			progress = true
-		}
-		if progress {
+	// 优先沿本批定义查找，只有链尾才读取已有处理器。用迭代遍历避免深链递归。
+	resolved := make(map[string]middleware.Handler, len(targets))
+	var chain []string
+	for _, key := range rawKeys {
+		alias := strings.TrimSpace(key)
+		if _, done := resolved[alias]; done {
 			continue
 		}
-		for _, alias := range keys {
-			if target, exists := pending[alias]; exists {
-				report(fmt.Errorf("middleware.alias %q 的目标 %q 未注册或存在循环引用", alias, target))
+		chain = chain[:0]
+		name := alias
+		var handler middleware.Handler
+		for {
+			target, defined := targets[name]
+			if !defined {
+				handler = pipeline.ResolveAlias(name)
+				break
+			}
+			if cached, seen := resolved[name]; seen {
+				handler = cached
+				break
+			}
+			// 当前链尚未解析完，重复遇到同一名称说明存在环。
+			resolved[name] = nil
+			chain = append(chain, name)
+			name = target
+		}
+		for _, member := range chain {
+			resolved[member] = handler
+			if handler == nil {
+				report(fmt.Errorf("middleware.alias %q 的目标 %q 未注册或存在循环引用", member, targets[member]))
 			}
 		}
-		return
 	}
+	return resolved
 }

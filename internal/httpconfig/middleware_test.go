@@ -138,3 +138,79 @@ func TestMiddlewareRejectsAmbiguousPriorityAndUnknownFields(t *testing.T) {
 		}
 	}
 }
+
+// 同一批配置中的重绑定优先于管道原有的处理器，别名的字典顺序不影响结果。
+func TestMiddlewareAliasesResolveAgainstFinalBindings(t *testing.T) {
+	for _, first := range []string{"alpha", "zulu"} {
+		t.Run(first, func(t *testing.T) {
+			pipeline := middleware.NewPipeline()
+			original, replacement := context.NewResponse(), context.NewResponse()
+			pipeline.Alias("middle", func(*context.Request, func(*context.Request) *context.Response) *context.Response {
+				return original
+			})
+			pipeline.Alias("final", func(*context.Request, func(*context.Request) *context.Response) *context.Response {
+				return replacement
+			})
+			ApplyMiddleware(map[string]any{
+				"alias":    map[string]any{first: "middle", "middle": "final", "another": first},
+				"priority": []string{first, "another"},
+			}, pipeline, func(err error) { t.Fatal(err) })
+			for _, name := range []string{first, "middle", "another"} {
+				handler := pipeline.ResolveAlias(name)
+				if handler == nil || handler(nil, nil) != replacement {
+					t.Errorf("别名 %q 未绑定到最终处理器", name)
+				}
+			}
+		})
+	}
+}
+
+// 无效配置不能改变原有别名、发布部分新别名或重置中间件执行顺序。
+func TestMiddlewareRejectsInvalidBatchBeforePublishing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		aliases  map[string]any
+		priority []string
+		want     string
+	}{
+		{"预注册目标参与循环", map[string]any{"existing": "second", "second": "existing"}, []string{"base"}, "循环引用"},
+		{"预注册目标自引用", map[string]any{"existing": "existing"}, []string{"base"}, "循环引用"},
+		{"未注册目标", map[string]any{"existing": "base", "second": "absent"}, []string{"base"}, "未注册"},
+		{"目标类型错误", map[string]any{"second": false}, []string{"base"}, "字符串"},
+		{"无效优先级", map[string]any{"existing": "base"}, []string{"base", "absent"}, "未注册"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline := middleware.NewPipeline()
+			base, existing := context.NewResponse(), context.NewResponse()
+			pipeline.Alias("base", func(*context.Request, func(*context.Request) *context.Response) *context.Response {
+				return base
+			})
+			pipeline.Alias("existing", func(*context.Request, func(*context.Request) *context.Response) *context.Response {
+				return existing
+			})
+			for _, name := range []string{"base", "existing"} {
+				if err := pipeline.PipeByNameStrict(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pipeline.SetPriority([]string{"existing"})
+			tc.aliases["new"] = "base"
+			var failures []error
+			ApplyMiddleware(map[string]any{"alias": tc.aliases, "priority": tc.priority}, pipeline, func(err error) {
+				failures = append(failures, err)
+			})
+			if err := errors.Join(failures...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("期望包含 %q 的错误，实际 %v", tc.want, err)
+			}
+			if pipeline.ResolveAlias("new") != nil || pipeline.ResolveAlias("second") != nil {
+				t.Error("错误配置不应发布部分别名")
+			}
+			if handler := pipeline.ResolveAlias("existing"); handler == nil || handler(nil, nil) != existing {
+				t.Error("错误配置覆盖了原处理器")
+			}
+			if got := pipeline.Then(nil, func(*context.Request) *context.Response { return nil }); got != existing {
+				t.Error("错误配置改变了原有执行顺序")
+			}
+		})
+	}
+}
