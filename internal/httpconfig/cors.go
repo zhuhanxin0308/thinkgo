@@ -1,17 +1,16 @@
-package framework
+// Package httpconfig 解析应用的 HTTP 配置，装配顺序由应用入口决定。
+package httpconfig
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 )
 
-// createAppCors 严格解析应用 CORS 配置；禁用全局管道时仍构造别名并校验完整策略。
-func createAppCors(values map[string]interface{}) (middleware.Handler, bool, error) {
+// CORS 严格解析应用 CORS 配置；禁用全局管道时仍构造别名并校验完整策略。
+func CORS(values map[string]interface{}) (middleware.Handler, bool, error) {
 	allowed := map[string]struct{}{
 		"enable": {}, "allow_origins": {}, "allow_methods": {}, "allow_headers": {},
 		"expose_headers": {}, "allow_credentials": {}, "max_age": {},
@@ -47,7 +46,7 @@ func createAppCors(values map[string]interface{}) (middleware.Handler, bool, err
 	if config.AllowCredentials, err = corsConfigBool(values, "allow_credentials", defaults.AllowCredentials); err != nil {
 		return nil, enabled, err
 	}
-	if config.MaxAge, err = corsConfigInt(values, "max_age", defaults.MaxAge); err != nil {
+	if config.MaxAge, err = integer("cors", values, "max_age", defaults.MaxAge); err != nil {
 		return nil, enabled, err
 	}
 	handler, err := middleware.NewCors(config)
@@ -89,31 +88,7 @@ func corsConfigStrings(values map[string]interface{}, key string, fallback []str
 	}
 }
 
-func corsConfigInt(values map[string]interface{}, key string, fallback int) (int, error) {
-	raw, exists := values[key]
-	if !exists {
-		return fallback, nil
-	}
-	switch value := raw.(type) {
-	case int:
-		return value, nil
-	case int64:
-		if strconv.IntSize == 32 && (value > int64(^uint(0)>>1) || value < -int64(^uint(0)>>1)-1) {
-			return 0, fmt.Errorf("cors.%s 超出整数范围", key)
-		}
-		return int(value), nil
-	case json.Number:
-		parsed, err := strconv.ParseInt(value.String(), 10, strconv.IntSize)
-		if err != nil {
-			return 0, fmt.Errorf("cors.%s 必须是整数", key)
-		}
-		return int(parsed), nil
-	default:
-		return 0, fmt.Errorf("cors.%s 必须是整数", key)
-	}
-}
-
-// unavailableCorsHandler 只用于保持别名非空，启动错误仍会阻止应用进入服务状态。
-func unavailableCorsHandler(*context.Request, func(*context.Request) *context.Response) *context.Response {
+// UnavailableCORS 只用于保持别名非空，启动错误仍会阻止应用进入服务状态。
+func UnavailableCORS(*context.Request, func(*context.Request) *context.Response) *context.Response {
 	return context.NewResponse().Code(http.StatusInternalServerError).Content(http.StatusText(http.StatusInternalServerError))
 }

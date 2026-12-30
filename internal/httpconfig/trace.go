@@ -1,8 +1,9 @@
-package framework
+package httpconfig
 
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -10,8 +11,8 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 )
 
-// createAppTrace 把 trace.php 的 type 和 channel 原样转换为 Trace 中间件配置。
-func createAppTrace(configuration map[string]interface{}, manager *debug.Debug, app *App) (*middleware.Trace, error) {
+// Trace 把 trace.php 的 type 和 channel 原样转换为 Trace 中间件配置。
+func Trace(configuration map[string]interface{}, manager *debug.Debug, location *time.Location) (*middleware.Trace, error) {
 	traceType := "Html"
 	channel := ""
 	if raw, exists := configuration["type"]; exists {
@@ -34,10 +35,6 @@ func createAppTrace(configuration map[string]interface{}, manager *debug.Debug, 
 			return nil, fmt.Errorf("trace.channel 必须是不含控制字符的字符串")
 		}
 		channel = value
-	}
-	location := defaultApplicationLocation()
-	if app != nil {
-		location = app.Location()
 	}
 	return &middleware.Trace{Debug: manager, Location: location, Type: traceType, Channel: channel}, nil
 }

@@ -1,21 +1,21 @@
-package framework
+package httpconfig
 
 import (
-	"encoding/json"
 	"fmt"
-	"math"
-	"strconv"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 )
 
 const productionBrowserHSTSMaxAgeSeconds = 365 * 24 * 60 * 60
 
-func createAppSecurityHeaders(values map[string]interface{}) (middleware.Handler, bool, error) {
-	return createAppSecurityHeadersForProfile(values, SecurityProfileStatelessAPI, false)
+// SecurityDefaults 指定应用未显式配置安全响应头时采用的策略。
+type SecurityDefaults struct {
+	BrowserCookie bool
+	Production    bool
 }
 
-func createAppSecurityHeadersForProfile(values map[string]interface{}, profile SecurityProfile, production bool) (middleware.Handler, bool, error) {
+// SecurityHeaders 解析基础与完整安全策略，显式开关优先于应用默认值。
+func SecurityHeaders(values map[string]interface{}, defaults SecurityDefaults) (middleware.Handler, bool, error) {
 	allowed := map[string]struct{}{
 		"enable": {}, "baseline": {}, "content_security_policy": {}, "referrer_policy": {}, "permissions_policy": {},
 		"cross_origin_opener_policy": {}, "cross_origin_resource_policy": {}, "frame_options": {},
@@ -26,7 +26,7 @@ func createAppSecurityHeadersForProfile(values map[string]interface{}, profile S
 			return nil, false, fmt.Errorf("security_headers 配置包含未知字段 %q", key)
 		}
 	}
-	full, err := securityHeaderBool(values, "enable", profile == SecurityProfileBrowserCookie)
+	full, err := securityHeaderBool(values, "enable", defaults.BrowserCookie)
 	if err != nil {
 		return nil, false, err
 	}
@@ -63,10 +63,10 @@ func createAppSecurityHeadersForProfile(values map[string]interface{}, profile S
 		return nil, true, err
 	}
 	hstsMaxAge := 0
-	if production && profile == SecurityProfileBrowserCookie {
+	if defaults.Production && defaults.BrowserCookie {
 		hstsMaxAge = productionBrowserHSTSMaxAgeSeconds
 	}
-	if config.HSTSMaxAgeSeconds, err = securityHeaderInt(values, "hsts_max_age_seconds", hstsMaxAge); err != nil {
+	if config.HSTSMaxAgeSeconds, err = integer("security_headers", values, "hsts_max_age_seconds", hstsMaxAge); err != nil {
 		return nil, true, err
 	}
 	if config.HSTSIncludeSubDomains, err = securityHeaderBool(values, "hsts_include_subdomains", false); err != nil {
@@ -101,28 +101,4 @@ func securityHeaderBool(values map[string]interface{}, key string, fallback bool
 		return false, fmt.Errorf("security_headers.%s 必须是布尔值", key)
 	}
 	return value, nil
-}
-
-func securityHeaderInt(values map[string]interface{}, key string, fallback int) (int, error) {
-	raw, exists := values[key]
-	if !exists {
-		return fallback, nil
-	}
-	switch value := raw.(type) {
-	case int:
-		return value, nil
-	case int64:
-		if value > int64(math.MaxInt) || value < int64(math.MinInt) {
-			return 0, fmt.Errorf("security_headers.%s 超出整数范围", key)
-		}
-		return int(value), nil
-	case json.Number:
-		parsed, err := strconv.ParseInt(value.String(), 10, strconv.IntSize)
-		if err != nil {
-			return 0, fmt.Errorf("security_headers.%s 必须是整数", key)
-		}
-		return int(parsed), nil
-	default:
-		return 0, fmt.Errorf("security_headers.%s 必须是整数", key)
-	}
 }

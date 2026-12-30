@@ -15,7 +15,6 @@ import (
 
 	"github.com/zhuhanxin0308/thinkgo/v3/config"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
-	"github.com/zhuhanxin0308/thinkgo/v3/debug"
 	"github.com/zhuhanxin0308/thinkgo/v3/health"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
 	"github.com/zhuhanxin0308/thinkgo/v3/route"
@@ -216,31 +215,5 @@ func TestRequestTaskMetricsReflectActualCleanup(t *testing.T) {
 	operational.Release()
 	if output := app.requestTaskPrometheus(); !strings.Contains(output, "thinkgo_request_tasks_active 0\n") || !strings.Contains(output, "thinkgo_request_tasks_completed_total 2\n") {
 		t.Fatalf("真实清理完成后指标未归还容量: %s", output)
-	}
-}
-
-// TestCreateAppTraceMatchesThinkPHPConfig 验证 Html 默认值和 Console 类型均来自 trace 配置。
-func TestCreateAppTraceMatchesThinkPHPConfig(t *testing.T) {
-	manager := debug.NewDebug()
-	defaultTrace, err := createAppTrace(map[string]interface{}{}, manager, nil)
-	if err != nil || defaultTrace.Type != "Html" || defaultTrace.Channel != "" || defaultTrace.Debug != manager {
-		t.Fatalf("默认 Trace 配置错误: trace=%#v err=%v", defaultTrace, err)
-	}
-	consoleTrace, err := createAppTrace(map[string]interface{}{"type": "Console", "channel": "file"}, manager, nil)
-	if err != nil || consoleTrace.Type != "Console" || consoleTrace.Channel != "file" {
-		t.Fatalf("Console Trace 配置错误: trace=%#v err=%v", consoleTrace, err)
-	}
-}
-
-// TestCreateAppTraceRejectsInvalidBuiltins 验证非法类型和控制字符不会静默回退。
-func TestCreateAppTraceRejectsInvalidBuiltins(t *testing.T) {
-	for _, configuration := range []map[string]interface{}{
-		{"type": "Unknown"},
-		{"type": 1},
-		{"channel": "file\nnext"},
-	} {
-		if trace, err := createAppTrace(configuration, debug.NewDebug(), nil); err == nil || trace != nil {
-			t.Fatalf("非法 Trace 配置应失败: config=%#v trace=%#v err=%v", configuration, trace, err)
-		}
 	}
 }

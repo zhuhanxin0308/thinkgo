@@ -11,6 +11,7 @@ import (
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/health"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/httpconfig"
 	"github.com/zhuhanxin0308/thinkgo/v3/lang"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 	"github.com/zhuhanxin0308/thinkgo/v3/metrics"
@@ -110,7 +111,10 @@ func (app *App) initializeControllerBindings() error {
 func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 	// 已校验的固定安全头包装恢复响应，也覆盖 CORS 预检与拒绝响应。
 	production := app.securityWarningEnvironment() == securityEnvironmentProduction
-	securityHandler, securityEnabled, securityErr := createAppSecurityHeadersForProfile(services.config.GetMap("security_headers"), app.securityProfile, production)
+	securityHandler, securityEnabled, securityErr := httpconfig.SecurityHeaders(services.config.GetMap("security_headers"), httpconfig.SecurityDefaults{
+		BrowserCookie: app.securityProfile == SecurityProfileBrowserCookie,
+		Production:    production,
+	})
 	if securityErr != nil {
 		app.recordStartupError(fmt.Errorf("初始化安全响应头失败: %w", securityErr))
 	} else if securityEnabled {
@@ -136,10 +140,10 @@ func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 	}
 
 	// CORS 位于所有可能短路请求的业务中间件之前，确保预检不被鉴权、限流或 Session 误拦截。
-	corsHandler, corsEnabled, corsErr := createAppCors(services.config.GetMap("cors"))
+	corsHandler, corsEnabled, corsErr := httpconfig.CORS(services.config.GetMap("cors"))
 	if corsErr != nil {
 		app.recordStartupError(fmt.Errorf("初始化 CORS 失败: %w", corsErr))
-		corsHandler = unavailableCorsHandler
+		corsHandler = httpconfig.UnavailableCORS
 	}
 	services.middleware.Alias("cors", corsHandler)
 	if corsEnabled {
@@ -148,7 +152,7 @@ func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 		}
 	}
 
-	rateLimiter, rateLimitEnabled, rateLimitErr := createAppRateLimit(services.config.GetMap("rate_limit"))
+	rateLimiter, rateLimitEnabled, rateLimitErr := httpconfig.RateLimit(services.config.GetMap("rate_limit"))
 	if rateLimitErr != nil {
 		app.recordStartupError(fmt.Errorf("初始化限流失败: %w", rateLimitErr))
 	} else if rateLimitEnabled {
@@ -167,7 +171,7 @@ func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 	}
 
 	if app.traceEnabled {
-		trace, traceErr := createAppTrace(services.config.GetMap("trace"), services.debug, app)
+		trace, traceErr := httpconfig.Trace(services.config.GetMap("trace"), services.debug, app.Location())
 		if traceErr != nil {
 			app.recordStartupError(fmt.Errorf("初始化 trace 中间件失败: %w", traceErr))
 		} else {
