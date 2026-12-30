@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,8 +79,7 @@ func (c *Run) Configure() {
 // Execute 校验端口并选择普通启动或热重载模式。
 func (c *Run) Execute(input *console.Input, output *console.Output) error {
 	ops := defaultRunOperations()
-	ctx := input.Context()
-	ops.runAir = func(path, base string) error { return runAirContext(ctx, path, base) }
+	ops.runAir = func(path, base string) error { return runAirContext(input.Context(), path, base) }
 	return c.executeWithOperations(input, output, ops)
 }
 
@@ -133,21 +133,9 @@ func (c *Run) executeWithOperations(input *console.Input, output *console.Output
 	// HTTP 作为同级子进程启动，热重载只替换 HTTP 实例，不会递归创建管理器。
 	if input.GetOption("http-only") != "true" && input.Context().Value(providerKey{}) != nil {
 		args := append([]string{}, input.Args...)
-		address := strings.Trim(host, "[]")
-		if ip := net.ParseIP(address); ip != nil && ip.IsUnspecified() {
-			address = "127.0.0.1"
-			if ip.To4() == nil {
-				address = "::1"
-			}
-		}
-		target := net.JoinHostPort(address, port)
-		probe := process.Probe{Type: "tcp", Target: target, Interval: httpProbeInterval}
-		if c.App.IsOperationalPath(framework.OperationalReadinessPath) {
-			scheme := "http"
-			if c.App.Config().GetBool("app.server.tls.enable") {
-				scheme = "https"
-			}
-			probe.Type, probe.Target = "http", scheme+"://"+target+framework.OperationalReadinessPath
+		probe, err := runHTTPProbe(c.App, host, port)
+		if err != nil {
+			return err
 		}
 		managed, err := supervise(input.Context(), c.App.GetRootPath(), args, output, probe)
 		if managed || err != nil {
@@ -192,6 +180,38 @@ func (c *Run) executeWithOperations(input *console.Input, output *console.Output
 		return fmt.Errorf("air exited with error: %w", err)
 	}
 	return nil
+}
+
+func runHTTPProbe(app *framework.App, host, port string) (process.Probe, error) {
+	address := strings.Trim(host, "[]")
+	// 与 net.Listen 使用相同的地址选择规则。主机名只解析一次，探针不能误连远端副本。
+	listener, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(address, port))
+	if err != nil {
+		return process.Probe{}, err
+	}
+	if listener.IP.IsUnspecified() {
+		address = "127.0.0.1"
+		if listener.IP.To4() == nil {
+			address = "::1"
+		}
+		listener.IP = net.ParseIP(address)
+	} else if !listener.IP.IsLoopback() {
+		locals, err := net.InterfaceAddrs()
+		if err != nil {
+			return process.Probe{}, err
+		}
+		if !slices.ContainsFunc(locals, func(addr net.Addr) bool {
+			ip, ok := addr.(*net.IPNet)
+			return ok && ip.IP.Equal(listener.IP)
+		}) {
+			return process.Probe{}, fmt.Errorf("HTTP 监听地址 %q 不属于本机", host)
+		}
+	}
+	if !app.IsOperationalPath(framework.OperationalReadinessPath) {
+		return process.Probe{Type: "tcp", Target: listener.String(), Interval: httpProbeInterval}, nil
+	}
+	identity, err := http.LocalReadinessURL(app, net.JoinHostPort(address, port))
+	return process.Probe{Type: "http", Target: identity, DialAddress: listener.String(), Interval: httpProbeInterval}, err
 }
 
 func applyRunConfiguration(app *framework.App, operations runOperations, host, port, root string) error {

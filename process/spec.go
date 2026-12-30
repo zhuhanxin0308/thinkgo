@@ -36,11 +36,12 @@ const (
 )
 
 type Probe struct {
-	Type       string        `json:"type"`
-	Target     string        `json:"target"`
-	Interval   time.Duration `json:"-"`
-	IntervalMS int64         `json:"interval_ms"`
-	Failures   int           `json:"failures"`
+	Type        string        `json:"type"`
+	Target      string        `json:"target"`
+	DialAddress string        `json:"-"` // 内置 HTTP 探针的实际监听地址，证书和 Host 仍按目标 URL 校验。
+	Interval    time.Duration `json:"-"`
+	IntervalMS  int64         `json:"interval_ms"`
+	Failures    int           `json:"failures"`
 }
 
 // Spec 由发现阶段构造，Command 始终是参数数组，不经 Shell 解析。
@@ -138,6 +139,16 @@ func (p Probe) check(parent context.Context) error {
 			return err
 		}
 		client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if p.DialAddress != "" {
+			// 直连当前监听器，不经环境代理或公共域名解析，避免把网关的响应当成本机就绪。
+			client.Transport = &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					dialer := net.Dialer{Timeout: checkTimeout}
+					return dialer.DialContext(ctx, network, p.DialAddress)
+				},
+			}
+		}
 		r, err := client.Do(req)
 		if err != nil {
 			return err
