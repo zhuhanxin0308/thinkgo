@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 type invoiceReader interface{ Number() string }
@@ -15,7 +17,7 @@ func (s *invoiceStore) Number() string { return s.number }
 
 // 同一个名称反复替换时，实例、工厂与显式接口声明必须同步更换索引。
 func TestServiceTypeIndexTracksMutation(t *testing.T) {
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	defer app.Close()
 	storeType := reflect.TypeFor[*invoiceStore]()
 	readerType := reflect.TypeFor[invoiceReader]()
@@ -31,29 +33,29 @@ func TestServiceTypeIndexTracksMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(storeType, key, nil)
-	check(readerType, "", ErrServiceNotBound)
-	typed, err := NewTypedServiceKey[invoiceReader](key)
+	check(readerType, "", framework.ErrServiceNotBound)
+	typed, err := framework.NewTypedServiceKey[invoiceReader](key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := InstanceTyped[invoiceReader](app, typed, &invoiceStore{}); err != nil {
+	if err := framework.InstanceTyped[invoiceReader](app, typed, &invoiceStore{}); err != nil {
 		t.Fatal(err)
 	}
-	check(storeType, "", ErrServiceNotBound)
+	check(storeType, "", framework.ErrServiceNotBound)
 	check(readerType, key, nil)
 	if err := app.BindFactory(key, reflect.TypeFor[invoiceStore]()); err != nil {
 		t.Fatal(err)
 	}
 	check(storeType, key, nil)
-	check(readerType, "", ErrServiceNotBound)
+	check(readerType, "", framework.ErrServiceNotBound)
 	if err := app.Bind(key, func() any { return &invoiceStore{} }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := app.Make(key); err != nil {
 		t.Fatal(err)
 	}
-	check(storeType, "", ErrServiceNotBound)
-	check(reflect.TypeFor[any](), "", ErrServiceNotBound)
+	check(storeType, "", framework.ErrServiceNotBound)
+	check(reflect.TypeFor[any](), "", framework.ErrServiceNotBound)
 	if err := app.Bind(key, &invoiceStore{}); err != nil {
 		t.Fatal(err)
 	}
@@ -61,8 +63,8 @@ func TestServiceTypeIndexTracksMutation(t *testing.T) {
 	if err := app.BindFactory(key, func() (*invoiceStore, bool) { return nil, false }); err != nil {
 		t.Fatal(err)
 	}
-	check(storeType, "", ErrServiceNotBound)
-	if _, err := app.Make(key); !errors.Is(err, ErrServiceUnavailable) {
+	check(storeType, "", framework.ErrServiceNotBound)
+	if _, err := app.Make(key); !errors.Is(err, framework.ErrServiceUnavailable) {
 		t.Fatalf("缺少合法返回签名的工厂应保留显式解析错误：%v", err)
 	}
 	if err := app.BindFactory(key, func() *invoiceStore { return &invoiceStore{} }); err != nil {
@@ -72,23 +74,23 @@ func TestServiceTypeIndexTracksMutation(t *testing.T) {
 	if err := app.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	check(storeType, "", ErrServiceNotBound)
+	check(storeType, "", framework.ErrServiceNotBound)
 }
 
 // 注册会话内尚未提交的类型不能覆盖应用的现有索引。
 type stagedInvoiceService struct {
-	app  *App
+	app  *framework.App
 	fail error
 }
 
-func (s *stagedInvoiceService) Register(registration *ServiceRegistration) error {
+func (s *stagedInvoiceService) Register(registration *framework.ServiceRegistration) error {
 	if err := registration.Instance("billing", &invoiceStore{}); err != nil {
 		return err
 	}
 	if err := registration.Bind("billing", func() invoiceReader { return &invoiceStore{} }); err != nil {
 		return err
 	}
-	if _, err := s.app.ServiceNameForType(reflect.TypeFor[invoiceReader]()); !errors.Is(err, ErrServiceNotBound) {
+	if _, err := s.app.ServiceNameForType(reflect.TypeFor[invoiceReader]()); !errors.Is(err, framework.ErrServiceNotBound) {
 		return errors.New("服务提交前已暴露新类型")
 	}
 	return s.fail
@@ -96,7 +98,7 @@ func (s *stagedInvoiceService) Register(registration *ServiceRegistration) error
 
 func TestServiceTypeIndexOnlyPublishesCommittedBindings(t *testing.T) {
 	for _, failure := range []error{nil, errors.New("拒绝变更")} {
-		app := NewAppUninitialized(t.TempDir())
+		app := framework.NewAppUninitialized(t.TempDir())
 		t.Cleanup(func() { _ = app.Close() })
 		if err := app.Instance("billing", &invoiceStore{}); err != nil {
 			t.Fatal(err)
@@ -111,7 +113,7 @@ func TestServiceTypeIndexOnlyPublishesCommittedBindings(t *testing.T) {
 		if name, err := app.ServiceNameForType(current); name != "billing" || err != nil {
 			t.Fatalf("提交后类型与绑定不一致：%v %s %v", current, name, err)
 		}
-		if _, err := app.ServiceNameForType(absent); !errors.Is(err, ErrServiceNotBound) {
+		if _, err := app.ServiceNameForType(absent); !errors.Is(err, framework.ErrServiceNotBound) {
 			t.Fatalf("遗留了未发布的类型：%v %v", absent, err)
 		}
 	}
@@ -119,48 +121,48 @@ func TestServiceTypeIndexOnlyPublishesCommittedBindings(t *testing.T) {
 
 func TestServiceTypeRespectsApplicationLifecycle(t *testing.T) {
 	typ := reflect.TypeFor[*invoiceStore]()
-	if _, err := (*App)(nil).ServiceNameForType(typ); !errors.Is(err, ErrNilApplication) {
+	if _, err := (*framework.App)(nil).ServiceNameForType(typ); !errors.Is(err, framework.ErrNilApplication) {
 		t.Fatal(err)
 	}
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	if err := app.Instance("billing", &invoiceStore{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.ServiceNameForType(typ); !errors.Is(err, ErrApplicationClosed) {
+	if _, err := app.ServiceNameForType(typ); !errors.Is(err, framework.ErrApplicationClosed) {
 		t.Fatalf("应用关闭后仍可解析服务名：%v", err)
 	}
 }
 
 func TestServiceTypeTypedRegistrationFailures(t *testing.T) {
-	key, err := NewTypedServiceKey[invoiceReader]("billing")
+	key, err := framework.NewTypedServiceKey[invoiceReader]("billing")
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory := func(*Container) (invoiceReader, error) { return &invoiceStore{}, nil }
+	factory := func(*framework.Container) (invoiceReader, error) { return &invoiceStore{}, nil }
 	for _, test := range []struct {
-		app  *App
+		app  *framework.App
 		want error
-	}{{nil, ErrNilApplication}, {&App{}, ErrServiceUnavailable}} {
-		if err := InstanceTyped[invoiceReader](test.app, key, &invoiceStore{}); !errors.Is(err, test.want) {
+	}{{nil, framework.ErrNilApplication}, {&framework.App{}, framework.ErrServiceUnavailable}} {
+		if err := framework.InstanceTyped[invoiceReader](test.app, key, &invoiceStore{}); !errors.Is(err, test.want) {
 			t.Fatalf("无法使用的应用接受了实例：%v", err)
 		}
-		if err := BindTyped(test.app, key, factory); !errors.Is(err, test.want) {
+		if err := framework.BindTyped(test.app, key, factory); !errors.Is(err, test.want) {
 			t.Fatalf("无法使用的应用接受了工厂：%v", err)
 		}
 	}
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	defer app.Close()
 	if err := app.Instance(key.Name(), &invoiceStore{}); err != nil {
 		t.Fatal(err)
 	}
 	var unavailable *invoiceStore
-	if err := InstanceTyped[invoiceReader](app, key, unavailable); !errors.Is(err, ErrServiceUnavailable) {
+	if err := framework.InstanceTyped[invoiceReader](app, key, unavailable); !errors.Is(err, framework.ErrServiceUnavailable) {
 		t.Fatalf("类型化空指针不能替换有效绑定：%v", err)
 	}
-	if err := BindTyped(app, key, nil); !errors.Is(err, ErrServiceUnavailable) {
+	if err := framework.BindTyped(app, key, nil); !errors.Is(err, framework.ErrServiceUnavailable) {
 		t.Fatalf("空工厂不能替换有效绑定：%v", err)
 	}
 	if name, err := app.ServiceNameForType(reflect.TypeFor[*invoiceStore]()); name != key.Name() || err != nil {
@@ -168,7 +170,7 @@ func TestServiceTypeTypedRegistrationFailures(t *testing.T) {
 	}
 	cause := errors.New("账单存储不可用")
 	for _, failure := range []error{cause, nil} {
-		if err := BindTyped(app, key, func(*Container) (invoiceReader, error) {
+		if err := framework.BindTyped(app, key, func(*framework.Container) (invoiceReader, error) {
 			return unavailable, failure
 		}); err != nil {
 			t.Fatal(err)
@@ -176,14 +178,14 @@ func TestServiceTypeTypedRegistrationFailures(t *testing.T) {
 		if name, err := app.ServiceNameForType(reflect.TypeFor[invoiceReader]()); name != key.Name() || err != nil {
 			t.Fatalf("工厂声明缺失：%s %v", name, err)
 		}
-		if _, err := ResolveTyped(app, key); !errors.Is(err, ErrServiceUnavailable) || (failure != nil && !errors.Is(err, cause)) {
+		if _, err := framework.ResolveTyped(app, key); !errors.Is(err, framework.ErrServiceUnavailable) || (failure != nil && !errors.Is(err, cause)) {
 			t.Fatalf("泛型工厂错误原因丢失：%v", err)
 		}
 	}
 }
 
 func TestServiceTypeAmbiguityDoesNotRunFactories(t *testing.T) {
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	defer app.Close()
 	target := reflect.TypeFor[invoiceReader]()
 	builds := 0
@@ -197,7 +199,7 @@ func TestServiceTypeAmbiguityDoesNotRunFactories(t *testing.T) {
 	if err := app.BindScoped("archive", factory); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.ServiceNameForType(target); !errors.Is(err, ErrAmbiguousServiceType) || builds != 0 {
+	if _, err := app.ServiceNameForType(target); !errors.Is(err, framework.ErrAmbiguousServiceType) || builds != 0 {
 		t.Fatalf("多实现不能隐式选择或执行工厂：%v，构造 %d 次", err, builds)
 	}
 	if current, err := app.Make("current"); err != nil || current.(invoiceReader).Number() != "current" {
@@ -212,7 +214,7 @@ func TestServiceTypeAmbiguityDoesNotRunFactories(t *testing.T) {
 }
 
 func TestServiceTypeConcurrentRebind(t *testing.T) {
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	defer app.Close()
 	target := reflect.TypeFor[*invoiceStore]()
 	const name = "billing"
@@ -242,7 +244,7 @@ func BenchmarkServiceNameForType(b *testing.B) {
 	const manyServices = 10000
 	for _, total := range []int{0, manyServices} {
 		b.Run(strconv.Itoa(total), func(b *testing.B) {
-			app := NewAppUninitialized(b.TempDir())
+			app := framework.NewAppUninitialized(b.TempDir())
 			defer app.Close()
 			for i := range total {
 				if err := app.Instance(strconv.Itoa(i), i); err != nil {

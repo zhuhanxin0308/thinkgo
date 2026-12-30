@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"testing"
 	"weak"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 type chainContextMarker struct{ tag [64]byte }
@@ -14,11 +16,11 @@ type chainContextKey struct{}
 // 连续显式重绑独立上下文，保留最后的工厂视图。祖先服务名仍用于循环检查，但祖先上下文应可回收。
 func TestIndependentReboundFactoryChainReleasesAncestorContexts(t *testing.T) {
 	const depth = 16
-	container := NewContainer()
+	container := framework.NewContainer()
 	for step := range depth {
-		container.BindFactory("step."+strconv.Itoa(step), func(injected *Container) interface{} { return injected })
+		container.BindFactory("step."+strconv.Itoa(step), func(injected *framework.Container) interface{} { return injected })
 	}
-	view, markers := func() (*Container, []weak.Pointer[chainContextMarker]) {
+	view, markers := func() (*framework.Container, []weak.Pointer[chainContextMarker]) {
 		current := container
 		var refs []weak.Pointer[chainContextMarker]
 		for step := range depth {
@@ -30,7 +32,7 @@ func TestIndependentReboundFactoryChainReleasesAncestorContexts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			current = value.(*Container)
+			current = value.(*framework.Container)
 		}
 		return current, refs
 	}()

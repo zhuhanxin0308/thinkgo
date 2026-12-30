@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	httpcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
@@ -53,7 +54,7 @@ func TestScopeAndRequestKeepIndependentCloseFailures(t *testing.T) {
 				var start func(context.Context) error
 				var finish func() error
 				if owner == "scope" {
-					container := NewContainer()
+					container := framework.NewContainer()
 					container.BindScoped("resource", func() *mixedCleanupService { return service })
 					scope := container.NewScope()
 					if _, err := scope.Make("resource"); err != nil {

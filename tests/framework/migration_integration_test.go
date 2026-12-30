@@ -1,16 +1,17 @@
-package framework
+package framework_test
 
 import (
 	"context"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/migration"
 )
 
 // TestApplicationMigrationRegistriesAreIsolated 验证独立 App 实例的迁移定义互不共享，并通过稳定服务边界解析。
 func TestApplicationMigrationRegistriesAreIsolated(t *testing.T) {
-	first := NewAppUninitialized(t.TempDir())
-	second := NewAppUninitialized(t.TempDir())
+	first := framework.NewAppUninitialized(t.TempDir())
+	second := framework.NewAppUninitialized(t.TempDir())
 	t.Cleanup(func() {
 		_ = first.Close()
 		_ = second.Close()
@@ -27,11 +28,11 @@ func TestApplicationMigrationRegistriesAreIsolated(t *testing.T) {
 	if err := first.RegisterMigration(current); err != nil {
 		t.Fatalf("注册第一个应用迁移失败: %v", err)
 	}
-	firstRegistry, err := ResolveServiceAs[*migration.Registry](first, ServiceMigration)
+	firstRegistry, err := framework.ResolveServiceAs[*migration.Registry](first, framework.ServiceMigration)
 	if err != nil {
 		t.Fatalf("解析第一个应用迁移注册表失败: %v", err)
 	}
-	secondRegistry, err := ResolveServiceAs[*migration.Registry](second, ServiceMigration)
+	secondRegistry, err := framework.ResolveServiceAs[*migration.Registry](second, framework.ServiceMigration)
 	if err != nil {
 		t.Fatalf("解析第二个应用迁移注册表失败: %v", err)
 	}

@@ -1,10 +1,11 @@
-package framework
+package framework_test
 
 import (
 	"errors"
 	"reflect"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/exception"
 	"github.com/zhuhanxin0308/thinkgo/v3/validate"
 )
@@ -12,7 +13,7 @@ import (
 // TestControllerOnlyExposesThinkPHPInitializeHook 验证基础控制器不会要求业务层
 // 了解 App、Request 的底层注入入口，业务初始化只使用 Initialize。
 func TestControllerOnlyExposesThinkPHPInitializeHook(t *testing.T) {
-	typeOfController := reflect.TypeOf(&Controller{})
+	typeOfController := reflect.TypeOf(&framework.Controller{})
 	if _, exists := typeOfController.MethodByName("Initialize"); !exists {
 		t.Fatal("基础控制器必须提供 ThinkPHP initialize 对应的 Initialize 钩子")
 	}
@@ -24,7 +25,7 @@ func TestControllerOnlyExposesThinkPHPInitializeHook(t *testing.T) {
 // TestControllerValidateMatchesThinkPHPBaseController 验证 BaseController.Validate
 // 对有效数据返回 true，对无效数据抛出 ValidateException，并支持消息和批量参数。
 func TestControllerValidateMatchesThinkPHPBaseController(t *testing.T) {
-	controller := &Controller{}
+	controller := &framework.Controller{}
 	rules := map[string]string{
 		"email": "required|email",
 		"name":  "required|min:2",
@@ -74,7 +75,7 @@ func TestControllerValidateMatchesThinkPHPBaseController(t *testing.T) {
 // TestControllerValidateResultKeepsExplicitResultAPI 验证需要自行组织响应的业务
 // 可以显式使用 ValidateResult，而不会改变 ThinkPHP Validate 的默认异常语义。
 func TestControllerValidateResultKeepsExplicitResultAPI(t *testing.T) {
-	controller := &Controller{}
+	controller := &framework.Controller{}
 	result, err := controller.ValidateResult(map[string]interface{}{}, map[string]string{"name": "required"})
 	if err != nil || result.Valid() || result.Violations()[0].Field != "name" {
 		t.Fatalf("数据违规应通过 Result 返回: result=%#v err=%v", result, err)

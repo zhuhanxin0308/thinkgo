@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -7,11 +7,12 @@ import (
 	"reflect"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/event"
 )
 
 type applicationLoaderService struct {
-	Service
+	framework.Service
 	order  *[]string
 	marker *string
 }
@@ -63,16 +64,16 @@ func TestApplicationLoaderMatchesThinkPHPLoadOrder(t *testing.T) {
 		t.Fatalf("写入缓存配置失败: %v", err)
 	}
 
-	application := NewConsoleAppUninitialized(basePath)
+	application := framework.NewConsoleAppUninitialized(basePath)
 	t.Cleanup(func() { _ = application.Close() })
 	order := make([]string, 0, 3)
 	marker := ""
 	initializedDuringLoad := false
 	service := &applicationLoaderService{order: &order, marker: &marker}
-	if err := application.RegisterApplicationLoader(func(current *App) error {
+	if err := application.RegisterApplicationLoader(func(current *framework.App) error {
 		initializedDuringLoad = current.Initialized()
 		order = append(order, "application_load")
-		if err := current.LoadEvent(EventDefinition{Listen: map[string][]event.Listener{
+		if err := current.LoadEvent(framework.EventDefinition{Listen: map[string][]event.Listener{
 			event.EventAppInit: {
 				&event.SimpleListener{Handler: func(event.Event) error {
 					order = append(order, "app_init")
@@ -105,13 +106,13 @@ func TestApplicationLoaderMatchesThinkPHPLoadOrder(t *testing.T) {
 // TestApplicationLoaderCanOnlyBeRegisteredOnce 验证兼容装配只有一个项目定义入口，
 // 重复调用生成的 Register 不会重复装配业务组件。
 func TestApplicationLoaderCanOnlyBeRegisteredOnce(t *testing.T) {
-	application := NewAppUninitialized(t.TempDir())
+	application := framework.NewAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = application.Close() })
-	loader := func(*App) error { return nil }
+	loader := func(*framework.App) error { return nil }
 	if err := application.RegisterApplicationLoader(loader); err != nil {
 		t.Fatalf("首次注册应用定义加载器失败: %v", err)
 	}
-	if err := application.RegisterApplicationLoader(loader); !errors.Is(err, ErrDuplicateRegistration) {
+	if err := application.RegisterApplicationLoader(loader); !errors.Is(err, framework.ErrDuplicateRegistration) {
 		t.Fatalf("重复应用定义加载器错误不正确: %v", err)
 	}
 }

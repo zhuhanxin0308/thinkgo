@@ -1,15 +1,17 @@
-package framework
+package framework_test
 
 import (
 	"errors"
 	"testing"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 type appCoreBoundaryService struct{ Value int }
 
 // TestAppServiceMutationAndScopeBoundaries 验证应用级绑定、工厂、作用域和删除都遵守同一容器契约。
 func TestAppServiceMutationAndScopeBoundaries(t *testing.T) {
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 
 	singleton := &appCoreBoundaryService{Value: 1}
@@ -49,7 +51,7 @@ func TestAppServiceMutationAndScopeBoundaries(t *testing.T) {
 	if err := scope.Close(); err != nil {
 		t.Fatalf("关闭应用作用域失败: %v", err)
 	}
-	if _, err := scope.Make("boundary.scoped"); !errors.Is(err, ErrContainerScopeClosed) {
+	if _, err := scope.Make("boundary.scoped"); !errors.Is(err, framework.ErrContainerScopeClosed) {
 		t.Fatalf("关闭作用域后仍允许解析服务: %v", err)
 	}
 

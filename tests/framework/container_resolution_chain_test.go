@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"context"
@@ -8,13 +8,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
-func newFactoryResolutionChain(depth int) *Container {
-	container := NewContainer()
+func newFactoryResolutionChain(depth int) *framework.Container {
+	container := framework.NewContainer()
 	for index := range depth {
 		next := "step." + strconv.Itoa(index+1)
-		container.BindFactory("step."+strconv.Itoa(index), func(injected *Container) (interface{}, error) {
+		container.BindFactory("step."+strconv.Itoa(index), func(injected *framework.Container) (interface{}, error) {
 			if index+1 == depth {
 				return struct{}{}, nil
 			}
@@ -59,11 +61,11 @@ func TestFactoryResolutionChainHasLinearAllocationBudget(t *testing.T) {
 // 外层构建已退役而内层仍在运行时，沿用内层上下文与循环保护，同时允许回指已发布外层。
 func TestResolutionChainRetiresOnlyCompletedAncestors(t *testing.T) {
 	type contextKey struct{}
-	container := NewContainer()
+	container := framework.NewContainer()
 	entered, proceed := make(chan struct{}), make(chan struct{})
 	finished := make(chan error, 1)
-	var retained *Container
-	container.BindFactory("bridge", func(injected *Container) (interface{}, error) {
+	var retained *framework.Container
+	container.BindFactory("bridge", func(injected *framework.Container) (interface{}, error) {
 		if injected.Context().Value(contextKey{}) != "active" {
 			return nil, fmt.Errorf("尚未完成的内层构建丢失上下文")
 		}
@@ -72,13 +74,13 @@ func TestResolutionChainRetiresOnlyCompletedAncestors(t *testing.T) {
 		}
 		return injected.Make("outer")
 	})
-	container.Bind("inner", func(injected *Container) (interface{}, error) {
+	container.Bind("inner", func(injected *framework.Container) (interface{}, error) {
 		retained = injected
 		close(entered)
 		<-proceed
 		return injected.Make("bridge")
 	})
-	container.Bind("outer", func(injected *Container) (interface{}, error) {
+	container.Bind("outer", func(injected *framework.Container) (interface{}, error) {
 		go func() {
 			value, err := injected.Make("inner")
 			if err == nil && value != "ready" {

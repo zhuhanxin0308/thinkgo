@@ -1,12 +1,14 @@
-package framework
+package framework_test
 
 import (
 	"sync"
 	"testing"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 func TestAppContainerReadWhileRefreshingItsOwnedBinding(t *testing.T) {
-	app := NewAppUninitialized(t.TempDir())
+	app := framework.NewAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 	container := app.Container()
 	if container == nil {
@@ -17,7 +19,7 @@ func TestAppContainerReadWhileRefreshingItsOwnedBinding(t *testing.T) {
 	workers.Go(func() {
 		<-start
 		for range 100 {
-			if err := app.Instance(string(ServiceContainer), container); err != nil {
+			if err := app.Instance(string(framework.ServiceContainer), container); err != nil {
 				t.Error(err)
 				return
 			}
@@ -30,7 +32,7 @@ func TestAppContainerReadWhileRefreshingItsOwnedBinding(t *testing.T) {
 				t.Error("app replaced its identity")
 				return
 			}
-			if got, err := app.ResolveService(ServiceContainer); err != nil || got != container {
+			if got, err := app.ResolveService(framework.ServiceContainer); err != nil || got != container {
 				t.Errorf("container identity changed in resolver: %v %v", got, err)
 				return
 			}

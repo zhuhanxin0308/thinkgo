@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 	"github.com/zhuhanxin0308/thinkgo/v3/middleware"
 	fwroute "github.com/zhuhanxin0308/thinkgo/v3/route"
@@ -14,15 +15,15 @@ import (
 
 func TestRouteFacadeGroupPostfixModifiersMatchPrefixSemantics(t *testing.T) {
 	newMarker := func(tag string, trace *[]string) middleware.Handler {
-		return func(req *Request, next func(*Request) *Response) *Response {
+		return func(req *framework.Request, next func(*framework.Request) *framework.Response) *framework.Response {
 			*trace = append(*trace, tag)
 			return next(req)
 		}
 	}
 
-	buildApp := func(t *testing.T, postfix bool, trace *[]string) *App {
+	buildApp := func(t *testing.T, postfix bool, trace *[]string) *framework.App {
 		t.Helper()
-		app := NewConsoleAppUninitialized(t.TempDir())
+		app := framework.NewConsoleAppUninitialized(t.TempDir())
 		t.Cleanup(func() { _ = app.Close() })
 
 		rootMw := newMarker("root", trace)
@@ -30,9 +31,9 @@ func TestRouteFacadeGroupPostfixModifiersMatchPrefixSemantics(t *testing.T) {
 		adminM2 := newMarker("admin_m2", trace)
 		v1Mw := newMarker("v1", trace)
 		routeMw := newMarker("route", trace)
-		handler := func(*Request) *Response {
+		handler := func(*framework.Request) *framework.Response {
 			*trace = append(*trace, "handler")
-			return NewResponse().Content("secret")
+			return framework.NewResponse().Content("secret")
 		}
 
 		routes := app.Route()
@@ -71,14 +72,14 @@ func TestRouteFacadeGroupPostfixModifiersMatchPrefixSemantics(t *testing.T) {
 		if err1 != nil || matched1 == nil || !matched1.HasMiddleware() {
 			t.Fatalf("后置链式分组匹配失败 path=%s: route=%#v err=%v", path, matched1, err1)
 		}
-		resp1 := matched1.ExecuteMiddleware(req1, matched1.Handler().(func(*Request) *Response))
+		resp1 := matched1.ExecuteMiddleware(req1, matched1.Handler().(func(*framework.Request) *framework.Response))
 
 		req2 := fwcontext.MustNewRequest(httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
 		matched2, params2, err2 := prefixApp.Route().Match(req2)
 		if err2 != nil || matched2 == nil || !matched2.HasMiddleware() {
 			t.Fatalf("前置链式分组匹配失败 path=%s: route=%#v err=%v", path, matched2, err2)
 		}
-		resp2 := matched2.ExecuteMiddleware(req2, matched2.Handler().(func(*Request) *Response))
+		resp2 := matched2.ExecuteMiddleware(req2, matched2.Handler().(func(*framework.Request) *framework.Response))
 
 		if !reflect.DeepEqual(params1, params2) {
 			t.Fatalf("参数不一致 path=%s: postfix=%#v prefix=%#v", path, params1, params2)
@@ -99,18 +100,18 @@ func TestRouteFacadeGroupPostfixModifiersMatchPrefixSemantics(t *testing.T) {
 }
 
 func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *testing.T) {
-	app := NewConsoleAppUninitialized(t.TempDir())
+	app := framework.NewConsoleAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 
 	var calls []string
-	authMw := middleware.Handler(func(req *Request, next func(*Request) *Response) *Response {
+	authMw := middleware.Handler(func(req *framework.Request, next func(*framework.Request) *framework.Response) *framework.Response {
 		calls = append(calls, "auth")
 		return next(req)
 	})
-	handler := func(label string) func(*Request) *Response {
-		return func(*Request) *Response {
+	handler := func(label string) func(*framework.Request) *framework.Response {
+		return func(*framework.Request) *framework.Response {
 			calls = append(calls, label)
-			return NewResponse().Content(label)
+			return framework.NewResponse().Content(label)
 		}
 	}
 
@@ -136,7 +137,7 @@ func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *tes
 	if err != nil || matched == nil || params["id"] != "7" {
 		t.Fatalf("匹配 /admin/users/7.json 失败: matched=%#v params=%#v err=%v", matched, params, err)
 	}
-	_ = matched.ExecuteMiddleware(reqUsers, matched.Handler().(func(*Request) *Response))
+	_ = matched.ExecuteMiddleware(reqUsers, matched.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(calls, []string{"auth", "users"}) {
 		t.Fatalf("组中间件未生效: %v", calls)
 	}
@@ -159,7 +160,7 @@ func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *tes
 	if err != nil || matchedCustom == nil {
 		t.Fatalf("显式覆盖 Domain/Ext 的路由未命中: matched=%#v err=%v", matchedCustom, err)
 	}
-	_ = matchedCustom.ExecuteMiddleware(reqCustom, matchedCustom.Handler().(func(*Request) *Response))
+	_ = matchedCustom.ExecuteMiddleware(reqCustom, matchedCustom.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(calls, []string{"auth", "custom"}) {
 		t.Fatalf("显式覆盖路由中间件顺序错误: %v", calls)
 	}
@@ -178,7 +179,7 @@ func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *tes
 	if err != nil || matchedLogs == nil || logParams["id"] != "12" {
 		t.Fatalf("后续派生子组匹配失败: matched=%#v params=%#v err=%v", matchedLogs, logParams, err)
 	}
-	_ = matchedLogs.ExecuteMiddleware(reqLogs, matchedLogs.Handler().(func(*Request) *Response))
+	_ = matchedLogs.ExecuteMiddleware(reqLogs, matchedLogs.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(calls, []string{"auth", "logs"}) {
 		t.Fatalf("后续派生子组中间件未继承: %v", calls)
 	}
@@ -193,7 +194,7 @@ func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *tes
 				t.Fatalf("非空 WithoutMiddleware 必须抛出 ErrInvalidRouteMiddleware，实际为 %#v", recovered)
 			}
 		}()
-		app2 := NewConsoleAppUninitialized(t.TempDir())
+		app2 := framework.NewConsoleAppUninitialized(t.TempDir())
 		defer app2.Close()
 		app2.Route().Group("/x", func() {
 			app2.Route().Get("/y", handler("y"))
@@ -202,18 +203,18 @@ func TestRouteFacadeGroupPostfixDomainExtWithoutMiddlewareAndContinuation(t *tes
 }
 
 func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing.T) {
-	app := NewConsoleAppUninitialized(t.TempDir())
+	app := framework.NewConsoleAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 
 	var trace []string
-	authMw := middleware.Handler(func(req *Request, next func(*Request) *Response) *Response {
+	authMw := middleware.Handler(func(req *framework.Request, next func(*framework.Request) *framework.Response) *framework.Response {
 		trace = append(trace, "admin_auth")
 		return next(req)
 	})
-	makeHandler := func(name string) func(*Request) *Response {
-		return func(*Request) *Response {
+	makeHandler := func(name string) func(*framework.Request) *framework.Response {
+		return func(*framework.Request) *framework.Response {
 			trace = append(trace, name)
-			return NewResponse().Content(name)
+			return framework.NewResponse().Content(name)
 		}
 	}
 
@@ -225,7 +226,7 @@ func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing
 		routes.Miss(makeHandler("admin_post_miss"), http.MethodPost)
 	}).NamedMiddleware("auth", authMw)
 
-	routes.Domain("ops.example.com", func(group *RuleGroup) {
+	routes.Domain("ops.example.com", func(group *framework.RuleGroup) {
 		group.Miss(makeHandler("ops_miss"))
 	})
 
@@ -236,7 +237,7 @@ func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing
 	if err != nil || matched == nil || !matched.HasMiddleware() {
 		t.Fatalf("/admin/missing 未命中分组 Miss 或丢失中间件: matched=%#v err=%v", matched, err)
 	}
-	_ = matched.ExecuteMiddleware(reqAdminMiss, matched.Handler().(func(*Request) *Response))
+	_ = matched.ExecuteMiddleware(reqAdminMiss, matched.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"admin_auth", "admin_miss"}) {
 		t.Fatalf("/admin/missing 执行链错误: %v", trace)
 	}
@@ -248,7 +249,7 @@ func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing
 	if err != nil || matchedPost == nil {
 		t.Fatalf("POST /admin/missing 匹配失败: %v", err)
 	}
-	_ = matchedPost.ExecuteMiddleware(reqAdminPost, matchedPost.Handler().(func(*Request) *Response))
+	_ = matchedPost.ExecuteMiddleware(reqAdminPost, matchedPost.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"admin_auth", "admin_post_miss"}) {
 		t.Fatalf("POST /admin/missing 执行链错误: %v", trace)
 	}
@@ -260,7 +261,7 @@ func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing
 	if err != nil || matchedPublic == nil || matchedPublic.HasMiddleware() {
 		t.Fatalf("/public/missing 应命中无鉴权的全局 Miss: matched=%#v err=%v", matchedPublic, err)
 	}
-	_ = matchedPublic.ExecuteMiddleware(reqPublicMiss, matchedPublic.Handler().(func(*Request) *Response))
+	_ = matchedPublic.ExecuteMiddleware(reqPublicMiss, matchedPublic.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"global_miss"}) {
 		t.Fatalf("/public/missing 执行链错误: %v", trace)
 	}
@@ -272,19 +273,19 @@ func TestRouteFacadeScopedMissPreservesGroupPrefixDomainAndMiddleware(t *testing
 	if err != nil || matchedOps == nil {
 		t.Fatalf("域名 Miss 匹配失败: %v", err)
 	}
-	_ = matchedOps.ExecuteMiddleware(reqOps, matchedOps.Handler().(func(*Request) *Response))
+	_ = matchedOps.ExecuteMiddleware(reqOps, matchedOps.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"ops_miss"}) {
 		t.Fatalf("域名 Miss 执行链错误: %v", trace)
 	}
 }
 
 func TestRouteFacadeNestedOverridesPreservedUnderOuterPostfixModifiers(t *testing.T) {
-	app := NewConsoleAppUninitialized(t.TempDir())
+	app := framework.NewConsoleAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 
-	makeHandler := func(name string) func(*Request) *Response {
-		return func(*Request) *Response {
-			return NewResponse().Content(name)
+	makeHandler := func(name string) func(*framework.Request) *framework.Response {
+		return func(*framework.Request) *framework.Response {
+			return framework.NewResponse().Content(name)
 		}
 	}
 
@@ -335,18 +336,18 @@ func TestRouteFacadeNestedOverridesPreservedUnderOuterPostfixModifiers(t *testin
 }
 
 func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing.T) {
-	app := NewConsoleAppUninitialized(t.TempDir())
+	app := framework.NewConsoleAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = app.Close() })
 
 	var trace []string
-	tenantMw := middleware.Handler(func(req *Request, next func(*Request) *Response) *Response {
+	tenantMw := middleware.Handler(func(req *framework.Request, next func(*framework.Request) *framework.Response) *framework.Response {
 		trace = append(trace, "tenant_mw")
 		return next(req)
 	})
-	makeHandler := func(name string) func(*Request) *Response {
-		return func(*Request) *Response {
+	makeHandler := func(name string) func(*framework.Request) *framework.Response {
+		return func(*framework.Request) *framework.Response {
 			trace = append(trace, name)
-			return NewResponse().Content(name)
+			return framework.NewResponse().Content(name)
 		}
 	}
 
@@ -371,7 +372,7 @@ func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing
 	if !reflect.DeepEqual(matched.ParameterNames(), []string{"tenant"}) {
 		t.Fatalf("参数化 Miss ParameterNames 异常: %v", matched.ParameterNames())
 	}
-	_ = matched.ExecuteMiddleware(reqTenantMiss, matched.Handler().(func(*Request) *Response))
+	_ = matched.ExecuteMiddleware(reqTenantMiss, matched.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"tenant_mw", "tenant_miss"}) {
 		t.Fatalf("参数化分组 Miss 中间件执行异常: %v", trace)
 	}
@@ -383,7 +384,7 @@ func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing
 	if err != nil || matchedFallback == nil || len(fallbackParams) != 0 {
 		t.Fatalf("不满足约束的参数化前缀应回退到全局 Miss: matched=%#v params=%#v err=%v", matchedFallback, fallbackParams, err)
 	}
-	_ = matchedFallback.ExecuteMiddleware(reqInvalidTenant, matchedFallback.Handler().(func(*Request) *Response))
+	_ = matchedFallback.ExecuteMiddleware(reqInvalidTenant, matchedFallback.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"global_miss"}) {
 		t.Fatalf("回退全局 Miss 执行异常: %v", trace)
 	}
@@ -395,31 +396,31 @@ func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing
 	if err != nil || matchedSystem == nil || len(sysParams) != 0 {
 		t.Fatalf("字面量分组 Miss 匹配失败: matched=%#v params=%#v err=%v", matchedSystem, sysParams, err)
 	}
-	_ = matchedSystem.ExecuteMiddleware(reqSystem, matchedSystem.Handler().(func(*Request) *Response))
+	_ = matchedSystem.ExecuteMiddleware(reqSystem, matchedSystem.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(trace, []string{"system_miss"}) {
 		t.Fatalf("字面量分组 Miss 优先级异常: %v", trace)
 	}
 
 	// 4. 分组 Miss 自身链式调用 .Pattern(...) 可覆盖分组默认变量约束，且完成分组的后续子组注册仍受祖先分组后置修饰覆盖
-	appSub := NewConsoleAppUninitialized(t.TempDir())
+	appSub := framework.NewConsoleAppUninitialized(t.TempDir())
 	t.Cleanup(func() { _ = appSub.Close() })
 	subRoutes := appSub.Route()
 	var subTrace []string
-	parentAuth := middleware.Handler(func(req *Request, next func(*Request) *Response) *Response {
+	parentAuth := middleware.Handler(func(req *framework.Request, next func(*framework.Request) *framework.Response) *framework.Response {
 		subTrace = append(subTrace, "parent_auth")
 		return next(req)
 	})
-	parent := subRoutes.Group("/orgs/:org", func(group *RuleGroup) {
-		group.Miss(func(*Request) *Response {
+	parent := subRoutes.Group("/orgs/:org", func(group *framework.RuleGroup) {
+		group.Miss(func(*framework.Request) *framework.Response {
 			subTrace = append(subTrace, "org_miss")
-			return NewResponse().Content("org_miss")
+			return framework.NewResponse().Content("org_miss")
 		}).Pattern(map[string]string{"org": `[a-z]{2,4}`})
 	}).Pattern(map[string]string{"org": `[a-z0-9]+`})
 
 	child := parent.Group("/v1", func() {})
-	child.Get("/secret", func(*Request) *Response {
+	child.Get("/secret", func(*framework.Request) *framework.Response {
 		subTrace = append(subTrace, "secret")
-		return NewResponse().Content("secret")
+		return framework.NewResponse().Content("secret")
 	})
 	parent.NamedMiddleware("auth", parentAuth)
 
@@ -430,7 +431,7 @@ func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing
 	if err != nil || matchedOrgMiss == nil || orgParams["org"] != "acme" {
 		t.Fatalf("Miss 显式 Pattern 匹配失败: matched=%#v params=%#v err=%v", matchedOrgMiss, orgParams, err)
 	}
-	_ = matchedOrgMiss.ExecuteMiddleware(reqOrgMiss, matchedOrgMiss.Handler().(func(*Request) *Response))
+	_ = matchedOrgMiss.ExecuteMiddleware(reqOrgMiss, matchedOrgMiss.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(subTrace, []string{"parent_auth", "org_miss"}) {
 		t.Fatalf("Miss 应同时继承祖先分组后置中间件: %v", subTrace)
 	}
@@ -446,7 +447,7 @@ func TestRouteFacadeParameterizedGroupMissExtractsParamsAndMiddleware(t *testing
 	if err != nil || matchedSecret == nil || secretParams["org"] != "team1" {
 		t.Fatalf("后续子组路由匹配失败: matched=%#v params=%#v err=%v", matchedSecret, secretParams, err)
 	}
-	_ = matchedSecret.ExecuteMiddleware(reqChildSecret, matchedSecret.Handler().(func(*Request) *Response))
+	_ = matchedSecret.ExecuteMiddleware(reqChildSecret, matchedSecret.Handler().(func(*framework.Request) *framework.Response))
 	if !reflect.DeepEqual(subTrace, []string{"parent_auth", "secret"}) {
 		t.Fatalf("后续子组路由未继承祖先分组后置中间件: %v", subTrace)
 	}

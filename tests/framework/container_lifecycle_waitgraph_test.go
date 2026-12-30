@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 // TestContainerInjectedSingletonLazyResolution 验证单例构建完成后，其保存的注入容器
@@ -13,19 +15,19 @@ import (
 func TestContainerInjectedSingletonLazyResolution(t *testing.T) {
 	type contextKey struct{}
 	type dispatcher struct {
-		container *Container
+		container *framework.Container
 		initTag   any
 	}
 
-	container := NewContainer()
+	container := framework.NewContainer()
 	container.BindScoped("req_only", func() interface{} { return &struct{ _ int }{} })
-	container.Bind("dispatcher", func(injected *Container) (*dispatcher, error) {
+	container.Bind("dispatcher", func(injected *framework.Container) (*dispatcher, error) {
 		return &dispatcher{
 			container: injected,
 			initTag:   injected.Context().Value(contextKey{}),
 		}, nil
 	})
-	container.BindFactory("job", func(injected *Container) (string, error) {
+	container.BindFactory("job", func(injected *framework.Container) (string, error) {
 		resolved, err := injected.Make("dispatcher")
 		if err != nil {
 			return "", err
@@ -59,7 +61,7 @@ func TestContainerInjectedSingletonLazyResolution(t *testing.T) {
 	if err != nil || result != "ok" {
 		t.Fatalf("运行期通过注入容器延迟解析回指自身的 Factory 失败: result=%v err=%v", result, err)
 	}
-	if _, err := d.container.Make("req_only"); !errors.Is(err, ErrScopedDependencyCaptured) {
+	if _, err := d.container.Make("req_only"); !errors.Is(err, framework.ErrScopedDependencyCaptured) {
 		t.Fatalf("已完成单例在运行期通过保留容器解析 Scoped 服务仍必须返回 ErrScopedDependencyCaptured，实际为 %v", err)
 	}
 }
@@ -67,13 +69,13 @@ func TestContainerInjectedSingletonLazyResolution(t *testing.T) {
 // TestContainerNestedSingletonRetainsOuterCycleGuardUntilOuterCompletes 验证内层单例先完成时，
 // 外层单例尚未返回的同步窗口内仍能通过内层保留容器捕获对外层的循环依赖而不发生自锁。
 func TestContainerNestedSingletonRetainsOuterCycleGuardUntilOuterCompletes(t *testing.T) {
-	type innerService struct{ container *Container }
-	container := NewContainer()
-	container.Bind("inner", func(injected *Container) *innerService {
+	type innerService struct{ container *framework.Container }
+	container := framework.NewContainer()
+	container.Bind("inner", func(injected *framework.Container) *innerService {
 		return &innerService{container: injected}
 	})
 	var syncCycleErr error
-	container.Bind("outer", func(injected *Container) (string, error) {
+	container.Bind("outer", func(injected *framework.Container) (string, error) {
 		raw, err := injected.Make("inner")
 		if err != nil {
 			return "", err
@@ -103,12 +105,12 @@ func TestContainerNestedSingletonRetainsOuterCycleGuardUntilOuterCompletes(t *te
 
 // TestContainerScopedInjectedLazyResolution 验证 Scoped 服务完成后保留容器可在同一作用域内延迟解析回指自身。
 func TestContainerScopedInjectedLazyResolution(t *testing.T) {
-	type sessionService struct{ container *Container }
-	container := NewContainer()
-	container.BindScoped("session_svc", func(injected *Container) *sessionService {
+	type sessionService struct{ container *framework.Container }
+	container := framework.NewContainer()
+	container.BindScoped("session_svc", func(injected *framework.Container) *sessionService {
 		return &sessionService{container: injected}
 	})
-	container.BindFactory("action_helper", func(injected *Container) (*sessionService, error) {
+	container.BindFactory("action_helper", func(injected *framework.Container) (*sessionService, error) {
 		raw, err := injected.Make("session_svc")
 		if err != nil {
 			return nil, err
@@ -132,20 +134,20 @@ func TestContainerScopedInjectedLazyResolution(t *testing.T) {
 
 // TestContainerCrossGoroutineNestedSingletonCycleDetected 验证跨 goroutine 嵌套构建单例时等待图完整记录祖先持有边，不发生死锁。
 func TestContainerCrossGoroutineNestedSingletonCycleDetected(t *testing.T) {
-	container := NewContainer()
+	container := framework.NewContainer()
 	zEntered := make(chan struct{})
 	yEntered := make(chan struct{})
 	proceed := make(chan struct{})
 
-	container.Bind("X", func(injected *Container) (interface{}, error) {
+	container.Bind("X", func(injected *framework.Container) (interface{}, error) {
 		return injected.Make("Z")
 	})
-	container.Bind("Z", func(injected *Container) (interface{}, error) {
+	container.Bind("Z", func(injected *framework.Container) (interface{}, error) {
 		close(zEntered)
 		<-proceed
 		return injected.Make("Y")
 	})
-	container.Bind("Y", func(injected *Container) (interface{}, error) {
+	container.Bind("Y", func(injected *framework.Container) (interface{}, error) {
 		close(yEntered)
 		<-proceed
 		return injected.Make("X")
@@ -180,23 +182,23 @@ func TestContainerCrossGoroutineNestedSingletonCycleDetected(t *testing.T) {
 
 // TestContainerCrossGoroutineFactoryBridgeSingletonCycleDetected 验证经由 Factory 中转的跨 goroutine 单例循环不会因空节点丢边死锁。
 func TestContainerCrossGoroutineFactoryBridgeSingletonCycleDetected(t *testing.T) {
-	container := NewContainer()
+	container := framework.NewContainer()
 	xEntered := make(chan struct{})
 	yEntered := make(chan struct{})
 	proceed := make(chan struct{})
 
-	container.BindFactory("bridgeToY", func(injected *Container) (interface{}, error) {
+	container.BindFactory("bridgeToY", func(injected *framework.Container) (interface{}, error) {
 		return injected.Make("Y")
 	})
-	container.BindFactory("bridgeToX", func(injected *Container) (interface{}, error) {
+	container.BindFactory("bridgeToX", func(injected *framework.Container) (interface{}, error) {
 		return injected.Make("X")
 	})
-	container.Bind("X", func(injected *Container) (interface{}, error) {
+	container.Bind("X", func(injected *framework.Container) (interface{}, error) {
 		close(xEntered)
 		<-proceed
 		return injected.Make("bridgeToY")
 	})
-	container.Bind("Y", func(injected *Container) (interface{}, error) {
+	container.Bind("Y", func(injected *framework.Container) (interface{}, error) {
 		close(yEntered)
 		<-proceed
 		return injected.Make("bridgeToX")
@@ -231,23 +233,23 @@ func TestContainerCrossGoroutineFactoryBridgeSingletonCycleDetected(t *testing.T
 
 // TestContainerScopeCrossGoroutineNestedAndFactoryCycleDetected 验证同一 ContainerScope 并发构建也具备完整多节点等待图检测。
 func TestContainerScopeCrossGoroutineNestedAndFactoryCycleDetected(t *testing.T) {
-	container := NewContainer()
+	container := framework.NewContainer()
 	s2Entered := make(chan struct{})
 	s3Entered := make(chan struct{})
 	proceed := make(chan struct{})
 
-	container.BindScoped("S1", func(injected *Container) (interface{}, error) {
+	container.BindScoped("S1", func(injected *framework.Container) (interface{}, error) {
 		return injected.Make("S2")
 	})
-	container.BindScoped("S2", func(injected *Container) (interface{}, error) {
+	container.BindScoped("S2", func(injected *framework.Container) (interface{}, error) {
 		close(s2Entered)
 		<-proceed
 		return injected.Make("bridgeToS3")
 	})
-	container.BindFactory("bridgeToS3", func(injected *Container) (interface{}, error) {
+	container.BindFactory("bridgeToS3", func(injected *framework.Container) (interface{}, error) {
 		return injected.Make("S3")
 	})
-	container.BindScoped("S3", func(injected *Container) (interface{}, error) {
+	container.BindScoped("S3", func(injected *framework.Container) (interface{}, error) {
 		close(s3Entered)
 		<-proceed
 		return injected.Make("S1")

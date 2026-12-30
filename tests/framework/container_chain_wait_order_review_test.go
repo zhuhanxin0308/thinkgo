@@ -1,16 +1,18 @@
-package framework
+package framework_test
 
 import (
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 func TestIndependentFactoryBridgeWaitDiagnosticOrder(t *testing.T) {
 	for _, lifetime := range []string{"singleton", "scoped"} {
 		t.Run(lifetime, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				container := NewContainer()
+				container := framework.NewContainer()
 				bind, makeService := container.Bind, container.Make
 				if lifetime == "scoped" {
 					scope := container.NewScope()
@@ -19,14 +21,14 @@ func TestIndependentFactoryBridgeWaitDiagnosticOrder(t *testing.T) {
 				}
 				xReady, yReady := make(chan struct{}), make(chan struct{})
 				allowX, allowY := make(chan struct{}), make(chan struct{})
-				container.BindFactory("bridgeY", func(c *Container) (any, error) { return c.Make("Y") })
-				container.BindFactory("bridgeX", func(c *Container) (any, error) { return c.Make("X") })
-				bind("X", func(c *Container) (any, error) {
+				container.BindFactory("bridgeY", func(c *framework.Container) (any, error) { return c.Make("Y") })
+				container.BindFactory("bridgeX", func(c *framework.Container) (any, error) { return c.Make("X") })
+				bind("X", func(c *framework.Container) (any, error) {
 					close(xReady)
 					<-allowX
 					return c.Make("bridgeY")
 				})
-				bind("Y", func(c *Container) (any, error) {
+				bind("Y", func(c *framework.Container) (any, error) {
 					close(yReady)
 					<-allowY
 					return c.Make("bridgeX")

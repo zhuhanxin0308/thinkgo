@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -8,13 +8,14 @@ import (
 	"testing"
 	"testing/synctest"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
 )
 
 // 关闭器退出协程后仍须逆序处理其余资源，且不能越过正在阻塞的关闭器发布完成。
 func TestContainerScopeContinuesAfterGoexit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		container := NewContainer()
+		container := framework.NewContainer()
 		scope := container.NewScope()
 		var order []string
 		release := make(chan struct{})

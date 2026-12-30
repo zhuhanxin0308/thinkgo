@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 )
 
 type scopedFunctionCloser func() error
@@ -41,7 +43,7 @@ func TestContainerScopeResourceIdentity(t *testing.T) {
 	}
 	shared := &scopedValueCloser{name: "共享指针", order: &order}
 	value := scopedValueCloser{name: "值资源", order: &order}
-	container := NewContainer()
+	container := framework.NewContainer()
 	scope := container.NewScope()
 	for index, closer := range []io.Closer{first, second, value, value, shared, shared} {
 		name := fmt.Sprintf("resource.%d", index)
@@ -94,7 +96,7 @@ func TestContainerScopeZeroSizeStructPointerClosersAllClose(t *testing.T) {
 		scopedZeroSizeCloseOrderMu.Unlock()
 	})
 
-	container := NewContainer()
+	container := framework.NewContainer()
 	container.BindScoped("zero.a1", func() *scopedZeroSizeCloserA { return &scopedZeroSizeCloserA{} })
 	container.BindScoped("zero.a2", func() *scopedZeroSizeCloserA { return &scopedZeroSizeCloserA{} })
 	container.BindScoped("zero.b1", func() *scopedZeroSizeCloserB { return &scopedZeroSizeCloserB{} })
@@ -122,7 +124,7 @@ func TestContainerScopeZeroSizeStructPointerClosersAllClose(t *testing.T) {
 func TestContainerScopeFunctionErrorsAndPanic(t *testing.T) {
 	firstErr, secondErr := errors.New("第一项错误"), errors.New("第二项错误")
 	closed := 0
-	container := NewContainer()
+	container := framework.NewContainer()
 	scope := container.NewScope()
 	for index, closer := range []scopedFunctionCloser{
 		func() error { closed++; return firstErr },

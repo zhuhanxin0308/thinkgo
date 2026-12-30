@@ -1,4 +1,4 @@
-package framework
+package framework_test
 
 import (
 	"errors"
@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	framework "github.com/zhuhanxin0308/thinkgo/v3"
 	fwcontext "github.com/zhuhanxin0308/thinkgo/v3/context"
 )
 
@@ -32,7 +33,7 @@ func TestContainerFactoryRecoversBrokenErrorClassification(t *testing.T) {
 		{"Unwrap 方法异常", panicInUnwrapError{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			container := NewContainer()
+			container := framework.NewContainer()
 			container.BindFactory("broken", func() interface{} { panic(tc.cause) })
 			// fmt 对空指针及 Error 方法自身的 panic 都有既定的诊断格式。
 			want := fmt.Sprintf("build factory broken failed: 工厂执行 panic: %v", tc.cause)
@@ -45,7 +46,7 @@ func TestContainerFactoryRecoversBrokenErrorClassification(t *testing.T) {
 			if value != nil || err == nil || err.Error() != want {
 				t.Fatalf("工厂异常诊断错误：value=%v err=%v，期望 %q", value, err, want)
 			}
-			if errors.Is(err, ErrServiceNotBound) || errors.Is(err, fwcontext.ErrRequestServiceScopeUnavailable) {
+			if errors.Is(err, framework.ErrServiceNotBound) || errors.Is(err, fwcontext.ErrRequestServiceScopeUnavailable) {
 				t.Fatalf("分类失败不应暴露缺失绑定或作用域不可用错误：%v", err)
 			}
 		})
@@ -54,8 +55,8 @@ func TestContainerFactoryRecoversBrokenErrorClassification(t *testing.T) {
 
 // TestInvalidFactorySignatureDoesNotExecute 验证各生命周期都在工厂产生副作用前拒绝非法返回签名。
 func TestInvalidFactorySignatureDoesNotExecute(t *testing.T) {
-	for _, lifecycle := range []LifecycleType{Singleton, Factory, Scoped} {
-		container := NewContainer()
+	for _, lifecycle := range []framework.LifecycleType{framework.Singleton, framework.Factory, framework.Scoped} {
+		container := framework.NewContainer()
 		scope := container.NewScope()
 		t.Cleanup(func() { _ = scope.Close() })
 		calls := 0
@@ -65,11 +66,11 @@ func TestInvalidFactorySignatureDoesNotExecute(t *testing.T) {
 			func() (int, string) { calls++; return 1, "" },
 		} {
 			switch lifecycle {
-			case Singleton:
+			case framework.Singleton:
 				container.Bind("invalid", factory)
-			case Factory:
+			case framework.Factory:
 				container.BindFactory("invalid", factory)
-			case Scoped:
+			case framework.Scoped:
 				container.BindScoped("invalid", factory)
 			}
 			if _, err := scope.Make("invalid"); err == nil {
