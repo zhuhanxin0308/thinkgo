@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/zhuhanxin0308/thinkgo/v3/filesystem"
 )
 
 func TestSingleApplicationPathsMatchThinkPHPDirectories(t *testing.T) {
@@ -112,5 +114,115 @@ func TestNativeApplicationPathsMatchThinkPHPMultiApp(t *testing.T) {
 	}
 	if got := app.GetRuntimePath(); got != filepath.Join(basePath, "runtime", "index") {
 		t.Fatalf("原生应用运行目录错误: %q", got)
+	}
+}
+
+// TestAppFilesystemMatchesThinkPHPDefaults 验证应用无需业务装配代码即可使用
+// runtime/storage 默认磁盘和 public/storage 公共磁盘。
+func TestAppFilesystemMatchesThinkPHPDefaults(t *testing.T) {
+	basePath := t.TempDir()
+	writeTestAppConfigFiles(t, basePath)
+	app, err := BuildApp(basePath)
+	if err != nil {
+		t.Fatalf("构建测试应用失败: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	manager := app.Filesystem()
+	if manager == nil || manager.GetDefaultDriver() != "local" {
+		t.Fatalf("文件系统门面未安装默认磁盘: %#v", manager)
+	}
+	resolved, err := ResolveServiceAs[*filesystem.Filesystem](app, ServiceFilesystem)
+	if err != nil || resolved != manager {
+		t.Fatalf("容器文件系统与 App 门面不是同一实例: resolved=%p facade=%p err=%v", resolved, manager, err)
+	}
+	storagePath := filepath.Join(basePath, "runtime", "storage")
+	if _, statErr := os.Stat(storagePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("未调用 Disk 前不应提前创建磁盘根目录: %v", statErr)
+	}
+	localDisk, err := manager.Disk()
+	if err != nil {
+		t.Fatalf("解析默认磁盘失败: %v", err)
+	}
+	if err = localDisk.Write("reports/ready.txt", "ready"); err != nil {
+		t.Fatalf("默认磁盘写入失败: %v", err)
+	}
+	if content, readErr := localDisk.Read("reports/ready.txt"); readErr != nil || content != "ready" {
+		t.Fatalf("默认磁盘读取错误: content=%q err=%v", content, readErr)
+	}
+	publicDisk, err := manager.Disk("public")
+	if err != nil {
+		t.Fatalf("解析公共磁盘失败: %v", err)
+	}
+	if url, urlErr := publicDisk.URL("images/logo.png"); urlErr != nil || url != "/storage/images/logo.png" {
+		t.Fatalf("公共磁盘 URL 错误: url=%q err=%v", url, urlErr)
+	}
+}
+
+// TestAppThinkPHPPathsAndOverrides 验证 app、runtime、public、view 等路径
+// 按 ThinkPHP 单应用规则解析相对值、绝对值和默认值。
+func TestAppThinkPHPPathsAndOverrides(t *testing.T) {
+	basePath := t.TempDir()
+	app := NewAppUninitialized(basePath)
+	t.Cleanup(func() { _ = app.Close() })
+
+	if err := app.SetAppPath("domain"); err != nil {
+		t.Fatalf("设置相对 app 路径失败: %v", err)
+	}
+	if app.GetAppPath() != filepath.Join(basePath, "domain") || app.ApplicationLangPath() != filepath.Join(basePath, "domain", "lang") {
+		t.Fatalf("相对 app 路径解析错误: app=%q lang=%q", app.GetAppPath(), app.ApplicationLangPath())
+	}
+	if err := app.SetRuntimePath("var/runtime"); err != nil {
+		t.Fatalf("设置相对 runtime 路径失败: %v", err)
+	}
+	expectedRuntime := filepath.Join(basePath, "var", "runtime")
+	if app.GetRuntimePath() != expectedRuntime || app.RuntimeLogPath() != filepath.Join(expectedRuntime, "log") ||
+		app.RuntimeCachePath() != filepath.Join(expectedRuntime, "cache") || app.RuntimeSessionPath() != filepath.Join(expectedRuntime, "session") {
+		t.Fatalf("runtime 子目录错误: runtime=%q log=%q cache=%q session=%q", app.GetRuntimePath(), app.RuntimeLogPath(), app.RuntimeCachePath(), app.RuntimeSessionPath())
+	}
+	if app.ExceptionTemplatePath() != filepath.Join(basePath, "framework", "exception", "tpl") {
+		t.Fatalf("异常模板目录错误: %q", app.ExceptionTemplatePath())
+	}
+
+	t.Setenv("APP_PUBLIC_PATH", "assets/public")
+	if app.ProjectPublicPath() != filepath.Join(basePath, "assets", "public") {
+		t.Fatalf("相对 APP_PUBLIC_PATH 错误: %q", app.ProjectPublicPath())
+	}
+	absolutePublic := filepath.Join(t.TempDir(), "public")
+	t.Setenv("APP_PUBLIC_PATH", absolutePublic)
+	if app.ProjectPublicPath() != absolutePublic {
+		t.Fatalf("绝对 APP_PUBLIC_PATH 错误: %q", app.ProjectPublicPath())
+	}
+	t.Setenv("APP_PUBLIC_PATH", "")
+	if err := app.config.Set("app.public_path", "web"); err != nil {
+		t.Fatalf("设置 public_path 配置失败: %v", err)
+	}
+	if app.ProjectPublicPath() != filepath.Join(basePath, "web") {
+		t.Fatalf("配置 public_path 错误: %q", app.ProjectPublicPath())
+	}
+	if err := app.config.Set("app.public_path", absolutePublic); err != nil {
+		t.Fatalf("设置绝对 public_path 配置失败: %v", err)
+	}
+	if app.ProjectPublicPath() != absolutePublic {
+		t.Fatalf("绝对配置 public_path 错误: %q", app.ProjectPublicPath())
+	}
+
+	for _, invalid := range []string{"", " leading", "trailing ", "bad\npath"} {
+		if err := app.SetAppPath(invalid); err == nil {
+			t.Errorf("非法 app 路径 %q 必须拒绝", invalid)
+		}
+		if err := app.SetRuntimePath(invalid); err == nil {
+			t.Errorf("非法 runtime 路径 %q 必须拒绝", invalid)
+		}
+	}
+	var nilApp *App
+	if err := nilApp.SetAppPath("app"); err != ErrNilApplication {
+		t.Fatalf("nil App.SetAppPath 错误: %v", err)
+	}
+	if err := nilApp.SetRuntimePath("runtime"); err != ErrNilApplication {
+		t.Fatalf("nil App.SetRuntimePath 错误: %v", err)
+	}
+	if nilApp.GetRootPath() != "" || nilApp.GetAppPath() != "" || nilApp.ApplicationRuntimePath() != "" {
+		t.Fatal("nil App 路径读取必须返回空字符串")
 	}
 }
