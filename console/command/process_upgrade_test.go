@@ -128,7 +128,14 @@ func(j *Added)Execute(ctx context.Context)error{return ctx.Err()}
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanup := installUpgrades(m, t.Context(), root, workerBuild{path: original}, nil, process.Probe{})
+	// 同一项目可以从目录别名进入。Go 按工作目录加载包，父进程的 PWD 可能仍是原路径。
+	buildRoot := root
+	alias := filepath.Join(t.TempDir(), "project-alias")
+	if err := os.Symlink(root, alias); err == nil {
+		t.Setenv("PWD", root)
+		buildRoot = alias
+	}
+	cleanup := installUpgrades(m, t.Context(), buildRoot, workerBuild{path: original}, nil, process.Probe{})
 	defer cleanup()
 	specs, finish, err := m.Upgrade(t.Context())
 	if err != nil {

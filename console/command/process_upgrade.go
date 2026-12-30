@@ -118,26 +118,12 @@ func StageProduction(root, dir, slot string) (string, error) {
 // 发现结果只在本次编译的 Go overlay 中可见，失败时不改写项目清单或触发 HTTP 热重载。
 func compileWorkers(ctx context.Context, root, dir string) (workerBuild, error) {
 	app := &framework.App{BasePath: root, ApplicationPath: filepath.Join(root, "app")}
-	sources, err := nativeApplicationDiscoverySources(app)
-	if err != nil {
+	// 编译固定从模块根目录执行。相对键让 Go 自己处理 /var 与 /private/var 等目录别名。
+	overlay := filepath.Join(dir, "overlay")
+	if err := writeDiscoveryOverlay(app, overlay, ""); err != nil {
 		return workerBuild{}, err
 	}
-	overlay := struct{ Replace map[string]string }{map[string]string{}}
-	for i, src := range sources {
-		path := filepath.Join(dir, fmt.Sprintf("source-%d.go", i))
-		if err = os.WriteFile(path, src.source, 0600); err != nil {
-			return workerBuild{}, err
-		}
-		overlay.Replace[filepath.Join(root, src.relativePath)] = path
-	}
-	data, err := json.Marshal(overlay)
-	if err != nil {
-		return workerBuild{}, err
-	}
-	index := filepath.Join(dir, "overlay.json")
-	if err = os.WriteFile(index, data, 0600); err != nil {
-		return workerBuild{}, err
-	}
+	index := filepath.Join(overlay, discoveryOverlayFilename)
 	path := filepath.Join(dir, "think-runtime")
 	if runtime.GOOS == "windows" {
 		path += ".exe"
