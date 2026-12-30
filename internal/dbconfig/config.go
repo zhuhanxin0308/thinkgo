@@ -25,6 +25,10 @@ func Parse(global, connection map[string]any, production bool) (db.Config, error
 		}
 	}
 	applyDatabaseFallbacks(&cfg)
+	// 全局配置可能覆盖已校验的时间字段，建连与结构缓存都只能使用合法的最终配置。
+	if err := cfg.Validate(); err != nil {
+		return db.Config{}, err
+	}
 	return cfg, nil
 }
 

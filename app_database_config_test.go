@@ -354,6 +354,49 @@ func TestDatabaseConfigStructuralErrorStillBlocks(t *testing.T) {
 	}
 }
 
+// 全局时间字段会覆盖单连接的字段，延迟连接和结构缓存都应校验最终结果。
+func TestDatabaseMergedFieldsValidatedBeforeLazyRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   string
+	}{
+		{"bad field,updated_at", "create_time_field"},
+		{"created_at,bad field", "update_time_field"},
+		{" created_at , updated_at ", ""},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestAppConfigFiles(t, root)
+			setDatabaseStartupPolicyForTest(t, root, DatabaseStartupLazy)
+			content := fmt.Sprintf(`{
+				"default":"primary", "datetime_field":%q,
+				"connections":{"primary":{"type":"mysql","create_time_field":"created","update_time_field":"updated"}}
+			}`, tc.fields)
+			if err := os.WriteFile(filepath.Join(root, "config", "database.json"), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			app := NewAppUninitialized(root)
+			t.Cleanup(func() { _ = app.Close() })
+			startErr := app.Initialize()
+			identity, schemaErr := app.DatabaseSchemaIdentity("primary")
+			if tc.want == "" {
+				if startErr != nil || schemaErr != nil || identity == "" {
+					t.Fatalf("合法字段无法使用，启动错误 %v，结构缓存错误 %v", startErr, schemaErr)
+				}
+				return
+			}
+			for stage, err := range map[string]error{"初始化": startErr, "结构缓存": schemaErr} {
+				if !errors.Is(err, db.ErrInvalidDatabaseConfig) || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s 应拒绝非法的 %s，得到 %v", stage, tc.want, err)
+				}
+			}
+			if identity != "" {
+				t.Error("非法连接配置不能生成缓存身份")
+			}
+		})
+	}
+}
+
 func TestDatabasePoolBudgetBlocksLazyConnection(t *testing.T) {
 	base := t.TempDir()
 	writeTestAppConfigFiles(t, base)
