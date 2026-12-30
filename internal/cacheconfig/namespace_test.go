@@ -1,4 +1,4 @@
-package framework
+package cacheconfig
 
 import (
 	"errors"
@@ -43,10 +43,10 @@ func TestAppCachePhysicalDirectoryIsIndependentOfNamespace(t *testing.T) {
 			t.Fatalf("namespace %q did not retain an independent identity: %q", prefix, identity)
 		}
 		identities[identity] = true
-		if err := validateAppCacheDriverPathWithinRuntime(runtimePath, wrapped); err != nil {
+		if err := validateDriverPathWithinRuntime(runtimePath, wrapped); err != nil {
 			t.Fatalf("valid physical directory rejected for namespace %q: %v", prefix, err)
 		}
-		if err := validateAppCacheDriverPathWithinRuntime(filepath.Join(basePath, "other-runtime"), wrapped); err == nil {
+		if err := validateDriverPathWithinRuntime(filepath.Join(basePath, "other-runtime"), wrapped); err == nil {
 			t.Fatalf("namespace %q bypassed physical directory confinement", prefix)
 		}
 	}
@@ -65,7 +65,7 @@ func TestAppCachePhysicalDirectoryIsIndependentOfNamespace(t *testing.T) {
 		t.Fatal("memory cache must not report a directory")
 	}
 	for _, driver := range []cache.Driver{memory, wrapped} {
-		if err := validateAppCacheDriverPathWithinRuntime(runtimePath, driver); err == nil {
+		if err := validateDriverPathWithinRuntime(runtimePath, driver); err == nil {
 			t.Fatal("file directory validation accepted a driver without a directory")
 		}
 	}
@@ -76,7 +76,7 @@ func TestCreateAppCacheFileNamespaceStartup(t *testing.T) {
 	prefixes := []string{"", "tenant:|", "tenant:|nested:"}
 	managers := make([]*cache.Cache, 0, len(prefixes))
 	for _, prefix := range prefixes {
-		manager, err := createAppCache(&App{BasePath: basePath}, map[string]interface{}{
+		manager, err := newTestCache(basePath, map[string]interface{}{
 			"default": "file",
 			"stores": map[string]interface{}{
 				"file": map[string]interface{}{"type": "file", "path": "runtime/cache", "prefix": prefix},
@@ -127,7 +127,7 @@ func TestAppMemoryTagFlushSurvivesCapacityPressure(t *testing.T) {
 				store["prefix"] = test.prefix
 				store["tag_prefix"] = test.tagPrefix
 			}
-			manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]interface{}{
+			manager, err := newTestCache(t.TempDir(), map[string]interface{}{
 				"default": "memory",
 				"stores":  map[string]interface{}{"memory": store},
 			})
@@ -183,7 +183,7 @@ func TestAppCacheTagPrefixOwnsBothTagIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	const prefix, tagPrefix = "租户:", "标签:"
-	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+	manager, err := newTestCache(t.TempDir(), map[string]any{
 		"default": "primary",
 		"stores": map[string]any{
 			"primary": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": prefix, "tag_prefix": tagPrefix},
@@ -252,7 +252,7 @@ func TestAppRedisNamespacePrefixCannotEscapeFraming(t *testing.T) {
 			"second": storeConfig(secondPrefix),
 		},
 	}
-	manager, err := createAppCache(&App{BasePath: t.TempDir()}, configuration)
+	manager, err := newTestCache(t.TempDir(), configuration)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,18 +305,18 @@ func TestAppRedisNamespacePrefixCannotEscapeFraming(t *testing.T) {
 			"second": storeConfig(firstPrefix),
 		},
 	}
-	if duplicateManager, err := createAppCache(&App{BasePath: t.TempDir()}, duplicate); err == nil || duplicateManager != nil {
+	if duplicateManager, err := newTestCache(t.TempDir(), duplicate); err == nil || duplicateManager != nil {
 		t.Fatalf("duplicate configured Redis namespace accepted: manager=%v err=%v", duplicateManager, err)
 	}
-	spec, err := parseAppCacheStore(func(path string) (string, error) { return path, nil }, "copy", storeConfig(firstPrefix))
+	spec, err := parseStore("", "copy", storeConfig(firstPrefix))
 	if err != nil {
 		t.Fatal(err)
 	}
-	copyDriver, err := createAppCacheDriver(spec)
+	copyDriver, err := createDriver(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = closeCacheDriver(copyDriver) })
+	t.Cleanup(func() { _ = closeDriver(copyDriver) })
 	if err := manager.RegisterStore("copy", copyDriver); !errors.Is(err, cache.ErrCacheStoreExists) {
 		t.Fatalf("duplicate runtime Redis namespace accepted: %v", err)
 	}
@@ -338,7 +338,7 @@ func TestAppRedisNamespaceValidatesPrefixBeforeConstruction(t *testing.T) {
 		{prefix: "tenant:__thinkgo_lock__:"},
 		{prefix: "tenant:__thinkgo_cache_fence__:"},
 	} {
-		spec, err := parseAppCacheStore(func(path string) (string, error) { return path, nil }, "redis", map[string]interface{}{
+		spec, err := parseStore("", "redis", map[string]interface{}{
 			"type": "redis", "prefix": test.prefix,
 		})
 		if test.valid {
@@ -350,18 +350,18 @@ func TestAppRedisNamespaceValidatesPrefixBeforeConstruction(t *testing.T) {
 				t.Fatalf("invalid prefix accepted during parsing: %v", err)
 			}
 			// Direct internal construction must enforce the same restriction.
-			spec = appCacheStoreSpec{
+			spec = storeSpec{
 				driverType:  "redis",
 				prefix:      test.prefix,
 				redisConfig: map[string]interface{}{"prefix": test.prefix},
 			}
 		}
-		driver, err := createAppCacheDriver(spec)
+		driver, err := createDriver(spec)
 		if test.valid {
 			if err != nil {
 				t.Fatalf("valid %d-byte prefix rejected: %v", len(test.prefix), err)
 			}
-			if err := closeCacheDriver(driver); err != nil {
+			if err := closeDriver(driver); err != nil {
 				t.Fatal(err)
 			}
 		} else if driver != nil || !errors.Is(err, redisDriver.ErrInvalidRedisConfig) {
@@ -376,7 +376,7 @@ func TestAppCacheRedisIsolatedLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+	manager, err := newTestCache(t.TempDir(), map[string]any{
 		"default": "primary",
 		"stores":  map[string]any{"primary": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "购物车", "key_layout": "isolated-v1"}},
 	})
@@ -402,7 +402,7 @@ func TestAppCacheRedisEpochLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := createAppCache(&App{BasePath: t.TempDir()}, map[string]any{
+	manager, err := newTestCache(t.TempDir(), map[string]any{
 		"default": "shop",
 		"stores":  map[string]any{"shop": map[string]any{"type": "redis", "host": server.Host(), "port": port, "prefix": "cart", "key_layout": "isolated-v2"}},
 	})
@@ -425,5 +425,40 @@ func TestAppCacheRedisEpochLayout(t *testing.T) {
 	}
 	if value, found, err := manager.Get("sku"); err != nil || found {
 		t.Fatal(value, found, err)
+	}
+}
+
+// 构造后续存储失败时，已经建好的 Redis 存储也必须关闭。
+func TestCacheRollbackClosesCreatedStores(t *testing.T) {
+	server := miniredis.RunT(t)
+	port, err := strconv.Atoi(server.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores := make(map[string]cache.Driver)
+	t.Cleanup(func() { _ = closeDrivers(stores) })
+	for _, name := range []string{"first", "second"} {
+		spec, err := parseStore("", name, map[string]any{
+			"type": "redis", "host": server.Host(), "port": port, "prefix": name,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := createDriver(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores[name] = store
+		if err := store.Set("key", "before", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := closeDrivers(stores); err != nil {
+		t.Fatal(err)
+	}
+	for name, store := range stores {
+		if err := store.Set("key", "after", 0); err == nil {
+			t.Errorf("回收后缓存 %q 仍能写入", name)
+		}
 	}
 }
