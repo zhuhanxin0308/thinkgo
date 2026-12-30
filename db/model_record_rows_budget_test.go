@@ -105,3 +105,21 @@ func TestModelRecordRowsBudgetIncludesMapKeys(t *testing.T) {
 		t.Fatalf("%d 个标准字段超过原始映射的快照预算，必须走完整校验", fields)
 	}
 }
+
+// 相同字段的覆盖不增加映射大小，只有新键才占用额外节点。
+func TestReusableModelRowWithMapKeysBudget(t *testing.T) {
+	const nodesPerField = 3                                       // 每个非空标量字段分别占用键、接口和值三个节点。
+	const maxFields = (maxDatabaseValueNodes - 1) / nodesPerField // 扣除映射自身后可容纳的字段数。
+	row := make(map[string]any, maxFields)
+	for i := range maxFields {
+		row[strconv.Itoa(i)] = "value"
+	}
+	row["0"] = "updated"
+	if !reusableModelRow(row) {
+		t.Fatal("覆盖已有字段不应让刚好达到预算的行失去复用资格")
+	}
+	row["extra"] = "value"
+	if reusableModelRow(row) {
+		t.Fatal("新增字段超过节点预算后仍在复用模型行")
+	}
+}
