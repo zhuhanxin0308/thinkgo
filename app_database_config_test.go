@@ -17,73 +17,6 @@ import (
 	frameworkLog "github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
-// TestReadDatabaseConfigReadsTimestampValueType 验证数据库配置文件中的时间戳值类型能正确读入。
-func TestReadDatabaseConfigReadsTimestampValueType(t *testing.T) {
-	config, err := readDatabaseConfig(map[string]interface{}{
-		"type":                 "mysql",
-		"auto_timestamp":       true,
-		"timestamp_value_type": "unix",
-	})
-	if err != nil {
-		t.Fatalf("读取数据库配置失败: %v", err)
-	}
-
-	if config.TimestampValueType != db.TimestampValueTypeUnix {
-		t.Fatalf("时间戳值类型读取错误，实际为 %q", config.TimestampValueType)
-	}
-}
-
-// TestReadDatabaseConfigReadsConnectionParams 验证数据库连接参数会从配置文件进入连接器。
-func TestReadDatabaseConfigReadsConnectionParams(t *testing.T) {
-	config, err := readDatabaseConfig(map[string]interface{}{
-		"type": "pgsql",
-		"params": map[string]interface{}{
-			"sslmode":         "verify-full",
-			"connect_timeout": "10",
-			"encrypt":         "true",
-		},
-	})
-	if err != nil {
-		t.Fatalf("读取数据库参数失败: %v", err)
-	}
-
-	if config.Params["sslmode"] != "verify-full" {
-		t.Fatalf("数据库连接参数 sslmode 读取错误，实际为 %q", config.Params["sslmode"])
-	}
-	if config.Params["connect_timeout"] != "10" || config.Params["encrypt"] != "true" {
-		t.Fatalf("数据库连接参数类型转换错误，实际为 %#v", config.Params)
-	}
-}
-
-// TestApplyDatabaseFallbacksUsesUnixTimestampValueTypeByDefault 验证数据库配置缺省时仍回退到 Unix 秒模式，
-// 避免运行环境漏配后重新写入 datetime 字符串。
-func TestApplyDatabaseFallbacksUsesUnixTimestampValueTypeByDefault(t *testing.T) {
-	config := db.Config{}
-	applyDatabaseFallbacks(&config)
-
-	if config.TimestampValueType != db.TimestampValueTypeUnix {
-		t.Fatalf("默认时间戳值类型应为 unix，实际为 %q", config.TimestampValueType)
-	}
-}
-
-// TestReadDatabaseConfigKeepsDiagnosticFlagsIndependent 验证两个数据库诊断开关不会互相覆盖。
-func TestReadDatabaseConfigKeepsDiagnosticFlagsIndependent(t *testing.T) {
-	config, err := readDatabaseConfig(map[string]interface{}{
-		"type":        "mysql",
-		"debug":       false,
-		"trigger_sql": true,
-	})
-	if err != nil {
-		t.Fatalf("读取数据库诊断配置失败: %v", err)
-	}
-	if config.Debug {
-		t.Fatal("debug=false 不应被 trigger_sql=true 覆盖")
-	}
-	if !config.TriggerSQL {
-		t.Fatal("trigger_sql=true 应独立保留")
-	}
-}
-
 // TestAppStartsWithoutDatabaseConfiguration 验证数据库配置完全缺失时，
 // 应用仍可启动并真实使用非数据库模块。
 func TestAppStartsWithoutDatabaseConfiguration(t *testing.T) {
@@ -281,23 +214,6 @@ func readDatabaseHardeningLogs(t *testing.T, directory string) string {
 	return content.String()
 }
 
-// TestReadDatabaseConfigRejectsUnknownAndWrongTypedFields 验证配置拼写和类型错误不会被吞掉。
-func TestReadDatabaseConfigRejectsUnknownAndWrongTypedFields(t *testing.T) {
-	cases := []map[string]interface{}{
-		{"type": 1},
-		{"type": "mysql", "debug": "true"},
-		{"type": "mysql", "max_open_conns": 1.5},
-		{"type": "mysql", "max_idle_conns": -1},
-		{"type": "mysql", "unknown_option": true},
-		{"type": "mysql", "params": map[string]interface{}{"timeout": 10}},
-	}
-	for index, config := range cases {
-		if _, err := readDatabaseConfig(config); !errors.Is(err, db.ErrInvalidDatabaseConfig) {
-			t.Fatalf("第 %d 个非法配置应返回 ErrInvalidDatabaseConfig，实际为 %v", index, err)
-		}
-	}
-}
-
 // TestAppDoesNotPromoteNonDefaultConnection 验证默认连接缺失时不会选择第一个成功连接。
 func TestAppDoesNotPromoteNonDefaultConnection(t *testing.T) {
 	basePath := t.TempDir()
@@ -438,35 +354,6 @@ func TestDatabaseConfigStructuralErrorStillBlocks(t *testing.T) {
 	}
 }
 
-func TestDatabasePoolBudgetConfigParsing(t *testing.T) {
-	for _, value := range []interface{}{0, 80, int64(80), json.Number("80")} {
-		raw := map[string]interface{}{"type": "mysql", "max_open_conns": 60, "max_open_conns_limit": value}
-		got, err := readDatabaseConfig(raw)
-		if err != nil {
-			t.Fatalf("value=%v: %v", value, err)
-		}
-		if got.MaxOpenConns != 60 || (value != 0 && got.MaxOpenConnsLimit != 80) {
-			t.Fatalf("parsed config=%+v", got)
-		}
-		raw["max_open_conns_limit"] = 1
-		if got.MaxOpenConnsLimit == 1 {
-			t.Fatal("parsed config aliases input")
-		}
-	}
-	for _, value := range []interface{}{-1, 59, true, "80", nil, 80.5, json.Number("9223372036854775808")} {
-		_, err := readDatabaseConfig(map[string]interface{}{"type": "mysql", "max_open_conns": 60, "max_open_conns_limit": value})
-		if !errors.Is(err, db.ErrInvalidDatabaseConfig) {
-			t.Fatalf("accepted budget %v: %v", value, err)
-		}
-	}
-	for _, kind := range []string{"mongo", "neo4j"} {
-		_, err := readDatabaseConfig(map[string]interface{}{"type": kind, "max_open_conns_limit": 80})
-		if !errors.Is(err, db.ErrInvalidDatabaseConfig) {
-			t.Fatalf("unsupported backend %s silently accepted budget: %v", kind, err)
-		}
-	}
-}
-
 func TestDatabasePoolBudgetBlocksLazyConnection(t *testing.T) {
 	base := t.TempDir()
 	writeTestAppConfigFiles(t, base)
@@ -561,38 +448,6 @@ func TestDatabaseConnectionWarningsRedactCredentials(t *testing.T) {
 	}
 	if !strings.Contains(message, "[REDACTED]") {
 		t.Fatalf("连接警告应显示脱敏占位符，实际为 %q", message)
-	}
-}
-
-func TestIssue47MySQLDSNRedaction(t *testing.T) {
-	for _, message := range []string{
-		"connect alice:dsn-secret@tcp(db.internal:3306)/app failed",
-		"connect alice:dsn-secret@unix(/var/run/mysql.sock)/app failed",
-		"alice:p@ss/word:dsn-secret@tcp(localhost)/app",
-		"alice:line\ndsn-secret@tcp6([::1])/app",
-	} {
-		result := redactDatabaseConnectionError(errors.New(message))
-		if strings.Contains(result, "dsn-secret") || !strings.Contains(result, "[REDACTED]") {
-			t.Fatalf("DSN credential escaped redaction: %s", result)
-		}
-	}
-	ordinary := "dial tcp 127.0.0.1:3306: connection refused"
-	if got := redactDatabaseConnectionError(errors.New(ordinary)); got != ordinary {
-		t.Fatalf("diagnostic corrupted: %q", got)
-	}
-}
-
-func TestIssue47NativeDSNDoesNotDependOnASCIIUsername(t *testing.T) {
-	for _, username := range []string{"", "!!!", "用户", "δοκιμή", "user name", "a:b"} {
-		for _, network := range []string{"tcp(localhost:3306)", "tcp4(localhost:3306)", "tcp6([::1]:3306)", "unix(/tmp/mysql.sock)"} {
-			t.Run(username+"/"+network, func(t *testing.T) {
-				message := "connect " + username + ":test-only-password@" + network + "/app failed"
-				got := redactDatabaseConnectionError(errors.New(message))
-				if strings.Contains(got, "test-only-password") || !strings.Contains(got, "[REDACTED]") {
-					t.Fatalf("native DSN not redacted for %q: %s", username, got)
-				}
-			})
-		}
 	}
 }
 

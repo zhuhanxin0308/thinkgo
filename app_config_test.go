@@ -364,24 +364,6 @@ func TestApplicationRuntimeConfigRejectsInvalidPolicies(t *testing.T) {
 }
 
 // TestApplicationDatabaseTimezoneParametersRemainDeveloperControlled 验证框架不再
-// 覆盖 ThinkPHP 允许开发者通过数据库配置指定的时区参数。
-func TestApplicationDatabaseTimezoneParametersRemainDeveloperControlled(t *testing.T) {
-	configuration, err := readDatabaseConfig(map[string]interface{}{
-		"type": "mysql",
-		"params": map[string]interface{}{
-			"loc":       "Asia/Shanghai",
-			"time_zone": "'+08:00'",
-		},
-	})
-	if err != nil {
-		t.Fatalf("读取数据库配置失败: %v", err)
-	}
-	applyDatabaseFallbacks(&configuration)
-	if configuration.Params["loc"] != "Asia/Shanghai" || configuration.Params["time_zone"] != "'+08:00'" {
-		t.Fatalf("数据库时区参数不应被框架改写: %#v", configuration.Params)
-	}
-}
-
 // TestApplicationTimezoneDefaultsToThinkPHP 验证空应用使用 ThinkPHP 默认时区。
 func TestApplicationTimezoneDefaultsToThinkPHP(t *testing.T) {
 	var nilApp *App

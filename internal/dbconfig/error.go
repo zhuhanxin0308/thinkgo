@@ -1,4 +1,4 @@
-package framework
+package dbconfig
 
 import (
 	"regexp"
@@ -14,8 +14,8 @@ var (
 	databaseKeySecretPattern = regexp.MustCompile(`(?i)(\b(?:password|passwd|pwd|secret|token|authorization|api[_-]?key|refresh[_-]?token)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s;)&]+)`)
 )
 
-// redactDatabaseConnectionError 脱敏连接器错误文本，避免驱动把凭据带入应用日志。
-func redactDatabaseConnectionError(err error) string {
+// RedactConnectionError 脱敏连接器错误文本，避免驱动把凭据带入应用日志。
+func RedactConnectionError(err error) string {
 	if err == nil {
 		return "未知数据库连接错误"
 	}

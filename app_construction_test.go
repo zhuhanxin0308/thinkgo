@@ -152,26 +152,6 @@ func TestAppStructDecomposedByResponsibility(t *testing.T) {
 	if !app.RunningInConsole() || !app.skipDatabaseInit || app.State() != ApplicationStateInitialized {
 		t.Fatalf("App 元数据与生命周期组件状态异常: console=%t skipDB=%t state=%s", app.RunningInConsole(), app.skipDatabaseInit, app.State())
 	}
-
-	params, err := readDatabaseParams(map[string]string{"sslmode": "verify-full"})
-	if err != nil || params["sslmode"] != "verify-full" {
-		t.Fatalf("readDatabaseParams 未支持强类型 map[string]string: params=%v err=%v", params, err)
-	}
-	if _, err := readDatabaseParams(map[string]string{" ": "invalid"}); err == nil || !reflect.DeepEqual(err != nil, true) {
-		t.Fatalf("readDatabaseParams 应拒绝空白键: %v", err)
-	}
-	if empty, err := readDatabaseParams(map[string]string{}); err != nil || empty != nil {
-		t.Fatalf("readDatabaseParams 空 map[string]string 应返回 nil: %v %v", empty, err)
-	}
-	cfg, err := readDatabaseConfig(map[string]interface{}{
-		"type":     "pgsql",
-		"hostname": "127.0.0.1",
-		"database": "app",
-		"params":   map[string]string{"sslmode": "verify-full"},
-	})
-	if err != nil || cfg.Params["sslmode"] != "verify-full" || cfg.TimestampValueType != db.TimestampValueTypeUnix {
-		t.Fatalf("readDatabaseConfig 未正确处理 map[string]string params: cfg=%+v err=%v", cfg, err)
-	}
 }
 
 // TestApplicationAssemblyUsesContainerServices 验证应用装配阶段使用容器中的服务实例。
