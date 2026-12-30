@@ -230,9 +230,9 @@ func TestGetServiceByImportPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, expected := range map[string]any{
-			"*log.Logger":                        order[0],
-			"*" + projectPackage + ".Logger":     project,
-			"*" + applicationPackage + ".Logger": child,
+			"*log.Logger":                                                      order[0],
+			"*" + projectPackage + ".Logger":                                   project,
+			"*" + applicationPackage + ".Logger":                               child,
 			"*" + module + ".lookupService[" + projectPackage + ".Logger]":     left,
 			"*" + module + ".lookupService[" + applicationPackage + ".Logger]": right,
 		} {
