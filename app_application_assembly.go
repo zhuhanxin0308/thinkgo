@@ -203,7 +203,7 @@ func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 	for _, handler := range app.snapshotMiddlewareRegistry() {
 		services.middleware.Pipe(handler)
 	}
-	app.applyMiddlewareConfigTo(services.config, services.middleware)
+	httpconfig.ApplyMiddleware(services.config.GetMap("middleware"), services.middleware, app.recordStartupError)
 	for _, handler := range app.snapshotApplicationMiddlewareRegistry() {
 		app.applicationMiddleware.Pipe(handler)
 	}
@@ -212,7 +212,7 @@ func (app *App) initializeMiddleware(services applicationAssemblyServices) {
 // initializeRoutes 应用路由配置和框架内置路由。
 // 项目 route 目录对应的加载器由 HTTP 首次路由分发触发，与 ThinkPHP 保持一致。
 func (app *App) initializeRoutes(services applicationAssemblyServices) {
-	app.applyRouteConfigTo(services.config, services.route)
+	httpconfig.ApplyRoutes(services.config.GetMap("route"), services.route, app.recordStartupError)
 	if app.operationalRoutesEnabled {
 		app.registerOperationalRoutesTo(services.route, services.health, services.metrics)
 	}
