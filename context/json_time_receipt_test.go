@@ -191,23 +191,27 @@ func TestJSONTimeNativeReceiptNumberRegistration(t *testing.T) {
 // 公开编号可以按值随报表传入，也可以绑定到可寻址字段或独立指针，调用后状态须与原生相同。
 func TestJSONTimeReceiptNumberKeepsFieldAddressability(t *testing.T) {
 	type clock struct{ At time.Time }
-	type report[T any] struct {
+	type report struct {
 		*clock
-		Number T `json:"number,string,omitzero"`
+		Number issuedReceiptNumber `json:"number,string,omitzero"`
+	}
+	type pointerReport struct {
+		*clock
+		Number *issuedReceiptNumber `json:"number,string,omitzero"`
 	}
 	at := time.Date(2026, 7, 25, 0, 30, 0, 0, time.FixedZone("当地", 8*60*60))
 	for _, makeDoc := range []func(time.Time) (any, *issuedReceiptNumber){
 		func(at time.Time) (any, *issuedReceiptNumber) {
-			r := report[issuedReceiptNumber]{&clock{at}, 16}
+			r := report{&clock{at}, 16}
 			return r, &r.Number
 		},
 		func(at time.Time) (any, *issuedReceiptNumber) {
-			r := &report[issuedReceiptNumber]{&clock{at}, 16}
+			r := &report{&clock{at}, 16}
 			return r, &r.Number
 		},
 		func(at time.Time) (any, *issuedReceiptNumber) {
 			n := issuedReceiptNumber(16)
-			return report[*issuedReceiptNumber]{&clock{at}, &n}, &n
+			return pointerReport{&clock{at}, &n}, &n
 		},
 	} {
 		input, number := makeDoc(at)
