@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/configjson"
 	"github.com/zhuhanxin0308/thinkgo/v3/view"
 	"github.com/zhuhanxin0308/thinkgo/v3/view/driver"
 )
@@ -98,7 +99,7 @@ func (app *App) resolveViewDriverConfig(configuration map[string]interface{}) (m
 	}
 
 	if raw, exists := configuration["auto_rule"]; exists {
-		value, parseErr := readConfigIntValue(raw)
+		value, parseErr := configjson.NonNegativeInt(raw)
 		if parseErr != nil || value < 1 || value > 3 {
 			return nil, fmt.Errorf("view.auto_rule 必须是 1、2 或 3")
 		}

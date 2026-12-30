@@ -46,6 +46,12 @@ func TestFileTotalSizeReclaimsIdleSegmentAfterSameFileBatch(t *testing.T) {
 }
 
 func TestFileTotalSizeAccountsForPeerAppendsToAnotherDate(t *testing.T) {
+	t.Run("顺序追加", func(t *testing.T) { checkPeerAppends(t, false) })
+	t.Run("并发追加", func(t *testing.T) { checkPeerAppends(t, true) })
+}
+
+func checkPeerAppends(t *testing.T, concurrent bool) {
+	t.Helper()
 	dir := t.TempDir()
 	fresh := sharedLogWrite{Time: time.Now().UTC(), Message: "跨进程追加"}
 	old := fresh
@@ -62,13 +68,34 @@ func TestFileTotalSizeAccountsForPeerAppendsToAnotherDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	peer := startSharedLogPeer(t, dir, options)
-	for range 2 {
+	if concurrent {
 		if message := peer.write(t, old); message != "" {
 			t.Fatal(message)
 		}
-	}
-	if err := fresh.appendTo(file); err == nil || !strings.Contains(err.Error(), "无可清理文件") {
-		t.Fatalf("两个活动段合计超额时应报告清理失败: %v", err)
+		// 两个进程各追加一条。目录锁内先写的进程恰好达到上限，后写的进程必须报告容量错误。
+		localResult := make(chan error, 1)
+		go func() { localResult <- fresh.appendTo(file) }()
+		peerMessage := peer.write(t, old)
+		localErr := <-localResult
+		if (localErr == nil) == (peerMessage == "") {
+			t.Fatalf("应有且仅有一次写入报告超额，本进程 %v，子进程 %q", localErr, peerMessage)
+		}
+		message := peerMessage
+		if localErr != nil {
+			message = localErr.Error()
+		}
+		if !strings.Contains(message, "当前日志总容量") || !strings.Contains(message, "无可清理文件") {
+			t.Fatalf("两段均在使用时应明确报告容量错误: %s", message)
+		}
+	} else {
+		for range 2 {
+			if message := peer.write(t, old); message != "" {
+				t.Fatal(message)
+			}
+		}
+		if err := fresh.appendTo(file); err == nil || !strings.Contains(err.Error(), "无可清理文件") {
+			t.Fatalf("两个活动段合计超额时应报告清理失败: %v", err)
+		}
 	}
 	oldPath := filepath.Join(dir, old.Time.Format(time.DateOnly)+".log")
 	freshPath := filepath.Join(dir, fresh.Time.Format(time.DateOnly)+".log")
@@ -84,6 +111,10 @@ func TestFileTotalSizeAccountsForPeerAppendsToAnotherDate(t *testing.T) {
 	}
 	if _, err := os.Stat(oldPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("进程退出后应回收旧段: %v", err)
+	}
+	data, err := os.ReadFile(freshPath)
+	if err != nil || string(data) != strings.Repeat(line, linesAtLimit) {
+		t.Fatalf("恢复后应保留全部三条当前日志，实际 %q，错误 %v", data, err)
 	}
 }
 

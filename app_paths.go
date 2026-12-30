@@ -1,15 +1,14 @@
 package framework
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
-)
 
-var errInvalidApplicationStoragePath = errors.New("应用存储路径非法")
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/apppath"
+)
 
 // GetRootPath 返回项目根目录，对应 ThinkPHP App::getRootPath。
 func (app *App) GetRootPath() string {
@@ -246,29 +245,5 @@ func (app *App) resolveStoragePath(configuredPath string) (string, error) {
 	if app == nil {
 		return "", ErrNilApplication
 	}
-	if configuredPath == "" || strings.TrimSpace(configuredPath) != configuredPath ||
-		!utf8.ValidString(configuredPath) || containsAppStoragePathControl(configuredPath) {
-		return "", fmt.Errorf("%w: 路径必须是不含首尾空白和控制字符的有效字符串", errInvalidApplicationStoragePath)
-	}
-	if filepath.IsAbs(configuredPath) || filepath.VolumeName(configuredPath) != "" {
-		return normalizeAppStoragePath(app.ApplicationRuntimePath(), configuredPath)
-	}
-	for _, segment := range strings.FieldsFunc(configuredPath, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
-		if segment == ".." {
-			return "", fmt.Errorf("%w: 相对路径不能包含父级目录", errInvalidApplicationStoragePath)
-		}
-	}
-
-	cleaned := filepath.Clean(filepath.FromSlash(configuredPath))
-	cleanedSlash := filepath.ToSlash(cleaned)
-	if cleanedSlash == "runtime" {
-		return app.ApplicationRuntimePath(), nil
-	}
-	cleanedSlash = strings.TrimPrefix(cleanedSlash, "runtime/")
-	if cleanedSlash == "" || cleanedSlash == "." {
-		return app.ApplicationRuntimePath(), nil
-	}
-	return normalizeAppStoragePath(app.ApplicationRuntimePath(), cleanedSlash)
+	return apppath.Storage(app.ApplicationRuntimePath(), configuredPath)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -185,5 +186,67 @@ func TestFinishTransportPreservesHostFields(t *testing.T) {
 	defer response.Body.Close()
 	if response.Header.Get("Server-Timing") != "database;dur=1" || response.Trailer.Get("X-Host") != "completed" {
 		t.Fatalf("宿主字段在框架收尾时丢失：header=%v trailer=%v", response.Header, response.Trailer)
+	}
+
+	// 通过真实传输验证框架和宿主同时写入响应字段时的物理提交结果。
+	for _, h2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "HTTP1", true: "HTTP2"}[h2], func(t *testing.T) {
+			server := serveTransportCase(t, h2, outer)
+			resp, err := server.Client().Get(server.URL + "/sample")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != "response" || (resp.ProtoMajor == 2) != h2 ||
+				resp.Header.Get("Server-Timing") != "database;dur=1" || resp.Trailer.Get("X-Host") != "completed" {
+				t.Fatalf("宿主字段丢失，协议 %s，正文 %q，响应头 %v，尾字段 %v，错误 %v", resp.Proto, body, resp.Header, resp.Trailer, err)
+			}
+		})
+	}
+}
+
+// 撤销原响应或提交钩子失败时，不得把原实体的元数据带到替代响应。
+func TestNativeFieldsAreClearedWhenReplacingResponse(t *testing.T) {
+	for _, mode := range []string{"reset", "commit", "hijack"} {
+		t.Run(mode, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			target := &flusherHijackerCapabilityWriter{optionalCapabilityWriter: &optionalCapabilityWriter{ResponseRecorder: rec}}
+			tracker := newStatusTrackingResponseWriter(target)
+			tracker.Header().Set("X-Draft", "original")
+			writeDraftFields := func() {
+				target.Header().Set("Content-Digest", "sha-256=:original:")
+				target.Header().Set("Content-Encoding", "br")
+				target.Header().Set("Content-Length", "999")
+				target.Header().Set("Trailer", "Repr-Digest")
+			}
+			if mode == "reset" {
+				writeDraftFields()
+				if !tracker.ResetUncommitted() {
+					t.Fatal("未能撤销原实体")
+				}
+				http.Error(tracker, "replacement", http.StatusInternalServerError)
+			} else {
+				if err := tracker.BeforeCommit(func(http.Header) error {
+					writeDraftFields()
+					return errors.New("事务提交失败")
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "hijack" {
+					if _, _, err := tracker.Hijack(); err == nil {
+						t.Fatal("劫持应报告钩子失败")
+					}
+				} else {
+					tracker.CommitEmpty()
+				}
+			}
+			response := rec.Result()
+			defer response.Body.Close()
+			head := response.Header
+			if rec.Code != http.StatusInternalServerError || head.Get("Content-Digest") != "" || head.Get("Content-Encoding") != "" || head.Get("Trailer") != "" || head.Get("Content-Length") == "999" {
+				t.Fatalf("替代响应复用了原实体字段：状态=%d，头=%v", rec.Code, head)
+			}
+		})
 	}
 }

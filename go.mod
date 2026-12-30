@@ -5,13 +5,13 @@ go 1.27.5
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/andybalholm/brotli v1.3.0
-	github.com/getkin/kin-openapi v0.153.0
-	github.com/go-sql-driver/mysql v1.10.1
+	github.com/getkin/kin-openapi v0.154.0
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/godror/godror v0.54.0
 	github.com/hibiken/asynq v0.26.0
 	github.com/klauspost/compress v1.20.5
 	github.com/lib/pq v1.12.3
-	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/microsoft/go-mssqldb v1.12.0
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.6
 	github.com/oasdiff/yaml v0.1.1
@@ -25,8 +25,8 @@ require (
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.12.0
-	golang.org/x/crypto v0.61.0
-	golang.org/x/mod v0.43.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/mod v0.44.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0

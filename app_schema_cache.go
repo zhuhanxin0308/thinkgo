@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/dbconfig"
 )
 
 // DatabaseSchemaIdentity 返回与应用连接配置绑定的结构缓存身份。
@@ -24,14 +25,11 @@ func (app *App) DatabaseSchemaIdentity(connection string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("数据库连接 %q 未配置", connection)
 	}
-	parsed, err := readDatabaseConfig(raw)
+	// 计算缓存身份时只解析配置，生产环境的 TLS 策略由实际建连入口校验。
+	parsed, err := dbconfig.Parse(configuration, raw, false)
 	if err != nil {
 		return "", err
 	}
-	if err := applyThinkPHPDatabaseDefaults(configuration, &parsed); err != nil {
-		return "", err
-	}
-	applyDatabaseFallbacks(&parsed)
 	return db.SchemaCacheIdentity(parsed), nil
 }
 

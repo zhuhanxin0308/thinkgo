@@ -3,11 +3,11 @@ package framework
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
 	"github.com/zhuhanxin0308/thinkgo/v3/internal/cleanup"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/dbconfig"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -57,7 +57,7 @@ func (app *App) initDatabaseConnections(dbConfigData map[string]interface{}, def
 				}
 			}
 			if app.log != nil && app.log.IsLevelEnabled(log.LevelWarning) {
-				connectionError := redactDatabaseConnectionError(result.err)
+				connectionError := dbconfig.RedactConnectionError(result.err)
 				message := fmt.Sprintf("数据库连接 %q 失败（应用仍可启动，但 readiness 将失败，启动策略=%s）: %s", spec.name, app.databaseStartupPolicy, connectionError)
 				if app.databaseStartupPolicy == DatabaseStartupRequired && spec.name == defaultConn {
 					message = fmt.Sprintf("数据库连接 %q 失败（required 策略将阻断启动）: %s", spec.name, connectionError)
@@ -139,13 +139,7 @@ func (app *App) databaseConnectionSpecs(dbConfigData map[string]interface{}, def
 			continue
 		}
 
-		databaseConfig, err := readDatabaseConfig(connConfig)
-		if err == nil {
-			err = applyThinkPHPDatabaseDefaults(dbConfigData, &databaseConfig)
-		}
-		if err == nil && production && strings.EqualFold(strings.TrimSpace(databaseConfig.Type), "mongo") {
-			err = validateMongoProductionTLS(databaseConfig.Params)
-		}
+		databaseConfig, err := dbconfig.Parse(dbConfigData, connConfig, production)
 		if err != nil {
 			if name == defaultConn {
 				app.setDatabaseReadinessError(err)
@@ -153,7 +147,6 @@ func (app *App) databaseConnectionSpecs(dbConfigData map[string]interface{}, def
 			app.recordStartupError(fmt.Errorf("database connection %q invalid: %w", name, err))
 			continue
 		}
-		applyDatabaseFallbacks(&databaseConfig)
 		specs = append(specs, databaseConnectionSpec{name: name, config: databaseConfig})
 	}
 	return specs
@@ -190,7 +183,7 @@ func (app *App) registerDatabaseConnectionFactory(spec databaseConnectionSpec, d
 				app.setDatabaseReadinessError(connectErr)
 			}
 			if app.log != nil && app.log.IsLevelEnabled(log.LevelWarning) {
-				app.log.Warningf("数据库连接 %q 失败（%s 策略将在下次访问或就绪检查时重试）: %s", spec.name, app.databaseStartupPolicy, redactDatabaseConnectionError(connectErr))
+				app.log.Warningf("数据库连接 %q 失败（%s 策略将在下次访问或就绪检查时重试）: %s", spec.name, app.databaseStartupPolicy, dbconfig.RedactConnectionError(connectErr))
 			}
 			return nil, connectErr
 		}
@@ -278,30 +271,4 @@ func connectDatabaseSafely(config db.Config) (database *db.DB, err error) {
 		return fmt.Errorf("数据库连接器 panic: %v", recovered)
 	})
 	return database, err
-}
-
-func readDefaultDatabaseConnection(config map[string]interface{}) (string, error) {
-	if len(config) == 0 {
-		return "", fmt.Errorf("%w: database 配置不能为空", db.ErrInvalidDatabaseConfig)
-	}
-	keys := make([]string, 0, len(config))
-	for key := range config {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if key != "default" && key != "connections" && key != "time_query_rule" &&
-			key != "auto_timestamp" && key != "datetime_format" && key != "datetime_field" {
-			return "", fmt.Errorf("%w: database 包含未知字段 %q", db.ErrInvalidDatabaseConfig, key)
-		}
-	}
-	value, exists := config["default"]
-	defaultConnection, ok := value.(string)
-	if !exists || !ok || strings.TrimSpace(defaultConnection) != defaultConnection || defaultConnection == "" {
-		return "", fmt.Errorf("%w: database.default 必须是非空字符串", db.ErrInvalidDatabaseConfig)
-	}
-	if err := db.ValidateConnectionName(defaultConnection); err != nil {
-		return "", err
-	}
-	return defaultConnection, nil
 }

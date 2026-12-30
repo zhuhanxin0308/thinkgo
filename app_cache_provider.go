@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/cache"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/cacheconfig"
 )
 
 // appCacheProvider 负责在配置加载完成后装配应用级缓存服务。
@@ -27,7 +28,7 @@ func (provider *appCacheProvider) Initialize(app *App) error {
 		return errors.New("应用容器实例不能为空")
 	}
 
-	configuredCache, err := createAppCache(app, app.config.GetMap("cache"))
+	configuredCache, err := cacheconfig.New(app.BasePath, app.ApplicationRuntimePath(), app.config.GetMap("cache"))
 	if err != nil {
 		// 保留非空服务实例，但不安装隐式驱动；任何缓存调用都会返回明确错误。
 		bindErr := app.installManagedService(serviceKeyCache, cache.NewCache(nil, nil))

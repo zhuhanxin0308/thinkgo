@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/logconfig"
 	"github.com/zhuhanxin0308/thinkgo/v3/log"
 )
 
@@ -53,7 +54,7 @@ func (provider *appLogProvider) Initialize(app *App) error {
 	for _, name := range unknown {
 		initializeErrors = append(initializeErrors, fmt.Errorf("日志配置包含未知字段 %q", name))
 	}
-	globalLevels, levelsErr := readLogLevels(logConfig["level"])
+	globalLevels, levelsErr := logconfig.Levels(logConfig["level"])
 	if levelsErr != nil {
 		initializeErrors = append(initializeErrors, levelsErr)
 	}
@@ -85,6 +86,7 @@ func (provider *appLogProvider) Initialize(app *App) error {
 		}
 	}
 
+	factory := app.logFactory(globalLevels)
 	defaultChannelInstalled := false
 	channels, channelsValid := logConfig["channels"].(map[string]interface{})
 	if !channelsValid {
@@ -105,13 +107,10 @@ func (provider *appLogProvider) Initialize(app *App) error {
 		if !exists || !configValid {
 			initializeErrors = append(initializeErrors, fmt.Errorf("默认日志通道 %q 不存在或配置无效", defaultChannel))
 		} else {
-			configuredLog, err := createAppLogChannel(app, channelConfig, app.DebugMode)
+			configuredLog, err := factory.Channel(channelConfig, app.DebugMode)
 			if err != nil {
 				initializeErrors = append(initializeErrors, fmt.Errorf("初始化默认日志通道 %q 失败: %w", defaultChannel, err))
 			} else {
-				if levelsErr == nil {
-					applyEffectiveChannelLogLevels(configuredLog, channelConfig, globalLevels)
-				}
 				previousLog := app.log
 				if err := app.installManagedService(serviceKeyLog, configuredLog); err != nil {
 					return err
@@ -138,13 +137,10 @@ func (provider *appLogProvider) Initialize(app *App) error {
 				initializeErrors = append(initializeErrors, fmt.Errorf("日志通道 %q 的配置必须是对象", name))
 				continue
 			}
-			channel, err := createAppLogChannel(app, channelConfig, false)
+			channel, err := factory.Channel(channelConfig, false)
 			if err != nil {
 				initializeErrors = append(initializeErrors, fmt.Errorf("初始化日志通道 %q 失败: %w", name, err))
 				continue
-			}
-			if levelsErr == nil {
-				applyEffectiveChannelLogLevels(channel, channelConfig, globalLevels)
 			}
 			if err := app.log.RegisterChannel(name, channel); err != nil {
 				_ = channel.Close()
@@ -157,6 +153,15 @@ func (provider *appLogProvider) Initialize(app *App) error {
 		initializeErrors = append(initializeErrors, fmt.Errorf("绑定日志服务失败: %w", err))
 	}
 	return errors.Join(initializeErrors...)
+}
+
+func (app *App) logFactory(levels []string) logconfig.Factory {
+	return logconfig.Factory{
+		DefaultPath:  app.RuntimeLogPath(),
+		ResolvePath:  app.resolveStoragePath,
+		Location:     app.Location(),
+		GlobalLevels: levels,
+	}
 }
 
 // Boot 不在 Provider 启动阶段重复创建日志通道。

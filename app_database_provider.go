@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/zhuhanxin0308/thinkgo/v3/db"
+	"github.com/zhuhanxin0308/thinkgo/v3/internal/dbconfig"
 )
 
 // appDatabaseProvider 负责在配置完成后创建数据库管理器并装配数据库连接。
@@ -72,7 +73,7 @@ func (provider *appDatabaseProvider) Initialize(app *App) error {
 	var databaseConfigErr error
 
 	if databaseConfigured {
-		configuredDefault, err := readDefaultDatabaseConnection(databaseConfig)
+		configuredDefault, err := dbconfig.DefaultConnection(databaseConfig)
 		databaseConfigErr = err
 		if databaseConfigErr == nil {
 			defaultConnection = configuredDefault
@@ -173,4 +174,9 @@ func (provider *appDatabaseProvider) Shutdown(app *App) error {
 	}
 	managerErr := app.closeServiceResources(serviceKeyDBManager)
 	return errors.Join(managerErr, app.closeServiceResources(serviceKeyDB))
+}
+
+// ValidateMongoProductionTLS 使用启动期相同的参数契约审查发布配置。
+func ValidateMongoProductionTLS(rawParams interface{}) error {
+	return dbconfig.ValidateMongoProductionTLS(rawParams)
 }
